@@ -15,7 +15,7 @@ use std::path::Path;
 
 use craft_xtask::runner::{self, RunOptions, Step};
 
-const RP2350_MANIFEST: &str = "firmware/rk-rp2350/Cargo.toml";
+const RP2350_MANIFEST: &str = "firmware-humanoid/rk-rp2350/Cargo.toml";
 const THUMB_TARGET: &str = "thumbv8m.main-none-eabihf";
 
 fn main() {
@@ -90,13 +90,13 @@ fn run_gate(cmd: &str) -> Result<(), runner::Error> {
             c.args([
                 "test",
                 "--manifest-path",
-                "firmware/Cargo.toml",
+                "firmware-humanoid/Cargo.toml",
                 "-p",
                 "rk-fw-core",
             ]);
             runner::run(
                 c,
-                log.command("cargo test --manifest-path firmware/Cargo.toml -p rk-fw-core"),
+                log.command("cargo test --manifest-path firmware-humanoid/Cargo.toml -p rk-fw-core"),
             )
         }));
 

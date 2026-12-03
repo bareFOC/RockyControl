@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "xtask",
-    "firmware/rk-fw-core",
+    "firmware-humanoid/rk-fw-core",
     "crates/rk-proto",
     "crates/rk-robot-profile",
     "crates/rk-control",
@@ -19,8 +19,8 @@ members = [
     "apps/rk-android",
 ]
 exclude = [
-    "firmware/rk-rp2350",
-    "firmware/rk-esp32p4",
+    "firmware-humanoid/rk-rp2350",
+    "firmware-humanoid/rk-esp32p4",
 ]
 
 [workspace.package]
@@ -38,7 +38,7 @@ rk-harness = { path = "crates/rk-harness" }
 # Shared host+MCU control application. Lives in the firmware workspace on disk; it is
 # a workspace dependency here so host crates can use `rk-fw-core = { workspace = true }`
 # and stay no_std-compatible via its default feature flags.
-rk-fw-core = { path = "firmware/rk-fw-core", features = ["std"] }
+rk-fw-core = { path = "firmware-humanoid/rk-fw-core", features = ["std"] }
 rk-sim = { path = "crates/rk-sim" }
 rk-model = { path = "crates/rk-model" }
 rk-link = { path = "crates/rk-link" }
@@ -69,9 +69,10 @@ urdf-rs = "0.10"
 k = "0.32"
 
 # Wire protocol & no_std helpers
-# Read-only path dependency on the sibling bareFOC checkout. Do NOT enable its
+# Path dependency on the sibling bareFOC checkout. Do NOT enable its
 # `defmt` feature: bareFOC uses defmt 0.3 while Rocky firmware uses defmt 1.0.
-barefoc-master = { path = "vendor/barefoc-master" }
+barefoc-master = { path = "../../Firmwares/bareFOC/barefoc-master" }
+barefoc-passthrough = { path = "../../Firmwares/bareFOC/barefoc-comms/barefoc-passthrough" }
 embedded-hal = "1.0"
 embedded-hal-mock = { version = "0.10", default-features = false, features = ["eh1"] }
 serde = { version = "1", default-features = false, features = ["derive"] }

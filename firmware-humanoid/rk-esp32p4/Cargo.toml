@@ -1,0 +1,52 @@
+[package]
+name = "rk-esp32p4"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Rocky Humanoid ESP32-P4 RISC-V board-support crate sharing 100% of rk-fw-core, Embassy runtime, and USB transport"
+
+[workspace]
+
+[features]
+# Wired USB-OTG High-Speed (480 Mbps) CDC-ACM or CDC-NCM networking
+default = ["usb-cdc", "bench-loopback"]
+usb-cdc = []
+usb-net = ["dep:embassy-net"]
+bench-loopback = ["rk-fw-core/bench-plant"]
+uart-servo-bus = []
+i3c-servo-bus = ["dep:rk-multibus"]
+# Native hardware I2C servo buses with statically addressed BareFOC targets.
+i2c-servo-bus = ["dep:rk-multibus", "rk-multibus/static-i2c"]
+passthrough = ["rk-multibus/passthrough"]
+
+[dependencies]
+rk-proto = { path = "../../crates/rk-proto", default-features = false }
+rk-robot-profile = { path = "../../crates/rk-robot-profile", default-features = false }
+rk-control = { path = "../../crates/rk-control", default-features = false }
+rk-fw-core = { path = "../rk-fw-core", default-features = false }
+rk-multibus = { path = "../../crates/rk-multibus", default-features = false, optional = true }
+rk-profile-humanoid = { path = "../rk-profile-humanoid" }
+
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+embedded-hal = "1.0"
+
+# Espressif ESP32-P4 HAL + Embassy executor (RISC-V RV32IMAFC hardware FPU)
+esp-hal = { version = "1.0.0-rc.0", features = ["esp32p4", "unstable"] }
+esp-hal-embassy = { version = "0.9", features = ["esp32p4"] }
+esp-alloc = "0.8"
+esp-backtrace = { version = "0.17", features = ["esp32p4", "panic-handler", "println"] }
+esp-println = { version = "0.15", features = ["esp32p4"] }
+
+embassy-executor = "0.10"
+embassy-time = "0.5"
+embassy-usb = "0.6"
+embassy-net = { version = "0.9", optional = true, features = ["proto-ipv4", "udp", "medium-ethernet", "auto-icmp-echo-reply"] }
+static_cell = "2.1"
+critical-section = "1.2"
+spin = "0.12"
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = "thin"
+panic = "abort"

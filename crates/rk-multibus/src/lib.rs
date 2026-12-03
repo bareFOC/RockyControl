@@ -26,14 +26,20 @@ extern crate std;
 
 pub mod health;
 pub mod joint_map;
+#[cfg(feature = "passthrough")]
+pub mod passthrough;
 pub mod transport;
 
 // Canonical BareFOC vocabulary, re-exported so downstream crates have one
 // import path and cannot drift to a different register profile.
+pub use barefoc_master::registers::{
+    REG_PRESENT_TEMP_MCU, REG_PRESENT_TEMP_MOSFET, REG_PRESENT_TEMP_MOTOR,
+};
 pub use barefoc_master::{
-    ClientError, ControlTableClient, I2cTransport, OperatingMode, Transport, TransportError,
-    BROADCAST_ID, CONTROL_TABLE_SIZE, MAX_I2C_WRITE_FRAME, REG_GOAL_CURRENT, REG_GOAL_POSITION,
-    REG_GOAL_VELOCITY, REG_OPERATING_MODE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION,
+    ClientError, CommandBlock, ControlTableClient, I2cTransport, OperatingMode, ShadowWriter,
+    Transport, TransportError, BROADCAST_ID, COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE,
+    MAX_I2C_WRITE_FRAME, REG_COMMAND_BLOCK, REG_GOAL_CURRENT, REG_GOAL_POSITION, REG_GOAL_VELOCITY,
+    REG_OPERATING_MODE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE,
     REG_PRESENT_VELOCITY, REG_TORQUE_ENABLE,
 };
 
@@ -41,10 +47,10 @@ pub use health::{
     MultibusBusTracker, MAX_CONSECUTIVE_TIMEOUTS,
 };
 pub use joint_map::{
-    bind_joint, decode_feedback_burst, decode_joint_command, encode_feedback_burst, joint_node_addr,
-    read_joint_feedback, write_joint_command, JointCommand, JointFeedback,
-    FEEDBACK_BURST_LEN, FEEDBACK_BURST_REG, MAX_SERVO_JOINTS,
-    REG_PRESENT_TEMP_MCU, REG_PRESENT_TEMP_MOTOR, REG_PRESENT_TEMPERATURE,
+    bind_joint, build_command_block, decode_feedback_burst, decode_joint_command,
+    encode_feedback_burst, joint_node_addr, read_joint_feedback, write_joint_command,
+    write_joint_command_shadow, JointCommand, JointFeedback, FEEDBACK_BURST_LEN,
+    FEEDBACK_BURST_REG, MAX_SERVO_JOINTS,
 };
 pub use rk_robot_profile::{JOINT_NODE_BASE, TorqueConstants};
 pub use transport::{

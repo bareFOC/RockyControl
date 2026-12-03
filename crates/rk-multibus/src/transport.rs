@@ -51,6 +51,12 @@ pub trait PioI3c {
         tx: &[u8],
         rx: &mut [u8],
     ) -> Result<(), PioError>;
+
+    /// Fast single-attempt address probe (no turnaround retries) for bus scanning.
+    fn probe(&mut self, address: u8) -> Result<(), PioError> {
+        let mut buf = [0u8; 2];
+        self.transaction(address, &[0x00, 0x00], &mut buf)
+    }
 }
 
 /// Allow a plain closure to act as the PIO boundary (useful in tests and in

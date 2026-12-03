@@ -470,7 +470,7 @@ impl RobotTransport for SimTransport {
 /// Native desktop wired USB Networking (CDC-NCM) UDP transport (`10.42.0.2:7777`).
 ///
 /// Exchanges identical `postcard` COBS-framed `HostToMcu` / `McuToHost` datagrams with
-/// `firmware/rk-rp2350` (`--no-default-features --features usb-net,bench-loopback`).
+/// `firmware-humanoid/rk-rp2350` (`--no-default-features --features usb-net,bench-loopback`).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct UdpTransport {
     socket: std::net::UdpSocket,

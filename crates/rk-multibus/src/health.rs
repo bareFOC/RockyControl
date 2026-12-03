@@ -1,6 +1,6 @@
 //! Bus-health bookkeeping for the shared multibus servo transport.
 //!
-//! Ported from `firmware/rk-fw-core/src/i3c_bus.rs` with the bespoke 16B/12B
+//! Ported from `firmware-humanoid/rk-fw-core/src/i3c_bus.rs` with the bespoke 16B/12B
 //! codec (packing, CRC8, unpacking) removed. Timeout isolation semantics are
 //! unchanged: a failed joint is counted, becomes degraded after three
 //! consecutive misses, and never stalls transactions to other joints.

@@ -54,5 +54,5 @@ See `scripts/build-android.sh` for SDK/NDK environment overrides. Current APK li
 ## Verification & Hardware Docs
 
 - Full verification suite: `cargo run -p xtask -- sim-verify`
-- Firmware wiring, pinouts, and flashing: [`firmware/README.md`](firmware/README.md)
+- Firmware wiring, pinouts, and flashing: [`firmware-humanoid/README.md`](firmware-humanoid/README.md)
 - Simulation acceptance criteria and replay fixtures: [`docs/SIM_ACCEPTANCE.md`](docs/SIM_ACCEPTANCE.md)

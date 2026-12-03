@@ -211,10 +211,10 @@ impl SceneResources {
                     );
                 } else if j_idx == frame.selected_joint {
                     // Subtle cyan selection highlight
-                    r = (r * 0.65 + 0.08 * 0.35).clamp(0.0, 1.0);
-                    g = (g * 0.65 + 0.78 * 0.35).clamp(0.0, 1.0);
-                    b = (b * 0.65 + 0.94 * 0.35).clamp(0.0, 1.0);
-                    emissive = Srgba::new(10, 52, 68, 255);
+                    r = (r * 0.90 + 0.08 * 0.10).clamp(0.0, 1.0);
+                    g = (g * 0.90 + 0.78 * 0.10).clamp(0.0, 1.0);
+                    b = (b * 0.90 + 0.94 * 0.10).clamp(0.0, 1.0);
+                    emissive = Srgba::new(3, 16, 22, 255);
                 }
             }
 
@@ -510,7 +510,7 @@ fn compute_smooth_stl_normals(cpu_mesh: &mut CpuMesh) {
         groups.entry(key).or_default().push(idx);
     }
 
-    const CREASE_COS: f32 = 0.6428; // cos(50 deg)
+    const CREASE_COS: f32 = 0.8829; // cos(28 deg): smooth curves, crisp flat plates
     let mut smooth = Vec::with_capacity(face_normals.len());
     for (idx, p) in positions.iter().enumerate() {
         let n_self = face_normals[idx];

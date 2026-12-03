@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+passthrough = ["dep:barefoc-passthrough"]
+# Static-I2C builds have no 0x7E broadcast address: scan the full 7-bit range.
+static-i2c = []
+
 [dependencies]
 barefoc-master.workspace = true
+barefoc-passthrough = { workspace = true, optional = true }
 embedded-hal.workspace = true
 rk-proto.workspace = true
 rk-robot-profile.workspace = true

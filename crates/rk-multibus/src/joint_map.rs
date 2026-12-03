@@ -2,21 +2,19 @@
 //! registers, with all unit conversions in one place.
 //!
 //! One BareFOC node serves exactly one Rocky joint: node `0x20 + joint` for
-//! joints `0..21`. `REG_JOINT_TARGET_BASE` / `FishyServoNode` axis slots are
+//! joints `0..36`. `REG_JOINT_TARGET_BASE` / `FishyServoNode` axis slots are
 //! deliberately **not** used — they overlap the canonical thermal registers at
 //! `0x16A`/`0x16E`.
 //!
-//! Temperature channels are defined locally because `barefoc-master` does not
-//! re-export them. They mirror the canonical BareFOC control table:
-//! `0x142` is a whole-degree `u16` MOSFET temperature, `0x16A` is an `f32` MCU
-//! temperature, and `0x16E` is an `f32` motor-winding temperature. The burst
-//! read at [`FEEDBACK_BURST_REG`] covers all four feedback values in one
-//! transaction (`0x142..=0x14F`).
+//! Commands are written as a single 16-byte [`CommandBlock`] burst at
+//! `REG_COMMAND_BLOCK` (`0x12C`). Feedback is a single 14-byte burst read at
+//! [`FEEDBACK_BURST_REG`] (`0x142..=0x14F`: `u16` MOSFET temperature + `f32`
+//! position, velocity, and current).
 
 use barefoc_master::{
-    ClientError, ControlTableClient, OperatingMode, Transport, TransportError,
-    REG_GOAL_CURRENT, REG_GOAL_POSITION, REG_GOAL_VELOCITY, REG_OPERATING_MODE,
-    REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_VELOCITY, REG_TORQUE_ENABLE,
+    ClientError, CommandBlock, ControlTableClient, OperatingMode, ShadowWriter, Transport,
+    TransportError, REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE,
+    REG_PRESENT_VELOCITY,
 };
 use rk_control::{RawServoCommand, RawServoFeedback};
 use rk_proto::{JointCommandMode, MAX_JOINTS};
@@ -24,14 +22,6 @@ use rk_robot_profile::{JOINT_NODE_BASE, TorqueConstants};
 
 /// Maximum number of actuated servo joints supported on the bus.
 pub const MAX_SERVO_JOINTS: usize = 36;
-
-/// Legacy whole-degree MOSFET temperature (`u16`, °C). Mirrors BareFOC
-/// `REG_PRESENT_TEMPERATURE`; not re-exported by `barefoc-master`.
-pub const REG_PRESENT_TEMPERATURE: u16 = 0x142;
-/// MCU silicon temperature (`f32`, °C).
-pub const REG_PRESENT_TEMP_MCU: u16 = 0x16A;
-/// Motor winding temperature (`f32`, °C).
-pub const REG_PRESENT_TEMP_MOTOR: u16 = 0x16E;
 
 /// Register at which the contiguous feedback burst starts (`0x142`).
 pub const FEEDBACK_BURST_REG: u16 = REG_PRESENT_TEMPERATURE;
@@ -99,7 +89,24 @@ pub fn decode_joint_command(
     }
 }
 
-/// Write all goal registers for one joint through a shared BareFOC client.
+/// Build a 16-byte [`CommandBlock`] (`0x12C..=0x13B`) for one joint.
+pub fn build_command_block(
+    cmd: &RawServoCommand,
+    joint: usize,
+    constants: &TorqueConstants,
+) -> CommandBlock {
+    let goal = decode_joint_command(cmd, joint, constants);
+    CommandBlock {
+        torque_enable: goal.torque_enable,
+        operating_mode: goal.operating_mode,
+        goal_position: goal.position_rad,
+        goal_velocity: goal.velocity_rad_s,
+        goal_current: goal.current_amps,
+    }
+}
+
+/// Write all goal registers for one joint as a single 16-byte [`CommandBlock`]
+/// burst at `REG_COMMAND_BLOCK` (`0x12C`).
 ///
 /// The client must be bound to [`joint_node_addr`]`(joint)`. Callers keep
 /// ownership of the transport so firmware can reuse a single bus across joints.
@@ -109,13 +116,22 @@ pub fn write_joint_command<T: Transport>(
     cmd: &RawServoCommand,
     constants: &TorqueConstants,
 ) -> Result<(), ClientError<T::Error>> {
-    let goal = decode_joint_command(cmd, joint, constants);
-    client.write_u8(REG_TORQUE_ENABLE, goal.torque_enable as u8)?;
-    client.write_u8(REG_OPERATING_MODE, goal.operating_mode as u8)?;
-    client.write_f32(REG_GOAL_POSITION, goal.position_rad)?;
-    client.write_f32(REG_GOAL_VELOCITY, goal.velocity_rad_s)?;
-    client.write_f32(REG_GOAL_CURRENT, goal.current_amps)?;
-    Ok(())
+    let block = build_command_block(cmd, joint, constants);
+    client.write_command_block(&block)
+}
+
+/// Write one joint's [`CommandBlock`] through a [`ShadowWriter`], skipping
+/// redundant bus traffic when unchanged while refreshing within the watchdog
+/// heartbeat interval.
+pub fn write_joint_command_shadow<T: Transport, const N: usize>(
+    shadow: &mut ShadowWriter<N>,
+    client: &mut ControlTableClient<T>,
+    joint: usize,
+    cmd: &RawServoCommand,
+    constants: &TorqueConstants,
+) -> Result<bool, ClientError<T::Error>> {
+    let block = build_command_block(cmd, joint, constants);
+    shadow.write_if_changed(joint, client, &block)
 }
 
 /// One decoded joint feedback burst.
@@ -283,13 +299,17 @@ mod tests {
 
     #[test]
     fn write_joint_command_emits_canonical_register_frames() {
-        let expectations = [
-            I2cTx::write(NODE, register_frame(REG_TORQUE_ENABLE, &[1])),
-            I2cTx::write(NODE, register_frame(REG_OPERATING_MODE, &[1])),
-            I2cTx::write(NODE, register_frame(REG_GOAL_POSITION, &0.75_f32.to_le_bytes())),
-            I2cTx::write(NODE, register_frame(REG_GOAL_VELOCITY, &2.5_f32.to_le_bytes())),
-            I2cTx::write(NODE, register_frame(REG_GOAL_CURRENT, &2.0_f32.to_le_bytes())),
-        ];
+        let block = CommandBlock {
+            torque_enable: true,
+            operating_mode: OperatingMode::Velocity,
+            goal_position: 0.75,
+            goal_velocity: 2.5,
+            goal_current: 2.0,
+        };
+        let expectations = [I2cTx::write(
+            NODE,
+            register_frame(barefoc_master::REG_COMMAND_BLOCK, &block.to_bytes()),
+        )];
         let mut bus = I2cMock::new(&expectations);
         {
             let mut client =
@@ -307,6 +327,50 @@ mod tests {
     }
 
     #[test]
+    fn shadow_writer_deduplicates_identical_joint_commands() {
+        let block = CommandBlock {
+            torque_enable: true,
+            operating_mode: OperatingMode::Position,
+            goal_position: 0.5,
+            goal_velocity: 0.0,
+            goal_current: 1.0,
+        };
+        let expectations = [
+            I2cTx::write(
+                NODE,
+                register_frame(barefoc_master::REG_COMMAND_BLOCK, &block.to_bytes()),
+            ),
+            I2cTx::write(
+                NODE,
+                register_frame(barefoc_master::REG_COMMAND_BLOCK, &block.to_bytes()),
+            ),
+        ];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut client =
+                ControlTableClient::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
+            let mut shadow = ShadowWriter::<MAX_SERVO_JOINTS>::new(1);
+            let mut cmd = RawServoCommand::default();
+            cmd.torque_mask = 1;
+            cmd.raw_target_rad[0] = 0.5;
+            cmd.torque_nm[0] = 0.9;
+            assert!(
+                write_joint_command_shadow(&mut shadow, &mut client, 0, &cmd, &TorqueConstants::default())
+                    .unwrap()
+            );
+            assert!(
+                !write_joint_command_shadow(&mut shadow, &mut client, 0, &cmd, &TorqueConstants::default())
+                    .unwrap()
+            );
+            assert!(
+                write_joint_command_shadow(&mut shadow, &mut client, 0, &cmd, &TorqueConstants::default())
+                    .unwrap()
+            );
+        }
+        bus.done();
+    }
+
+    #[test]
     fn read_joint_feedback_burst_reads_and_maps_into_raw_feedback() {
         let sample = JointFeedback {
             position_rad: -0.5,
@@ -315,10 +379,11 @@ mod tests {
             temperature_c: 39.0,
         };
         let payload = encode_feedback_burst(&sample);
-        let expectations = [
-            I2cTx::write(NODE, std::vec![0x01, 0x42]),
-            I2cTx::read(NODE, std::vec::Vec::from(payload)),
-        ];
+        let expectations = [I2cTx::write_read(
+            NODE,
+            std::vec![0x01, 0x42],
+            std::vec::Vec::from(payload),
+        )];
         let mut bus = I2cMock::new(&expectations);
         let mut feedback = RawServoFeedback::default();
         {

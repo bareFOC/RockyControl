@@ -27,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test rk-fw-core
-        run: cargo test --manifest-path firmware/Cargo.toml -p rk-fw-core
+        run: cargo test --manifest-path firmware-humanoid/Cargo.toml -p rk-fw-core
 
   thumb-matrix:
     name: RP2350 thumb feature matrix
@@ -39,11 +39,13 @@ jobs:
           targets: thumbv8m.main-none-eabihf
       - uses: Swatinem/rust-cache@v2
       - name: Default bench build (usb-cdc + bench-loopback)
-        run: cargo check --manifest-path firmware/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf
+        run: cargo check --manifest-path firmware-humanoid/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf
       - name: Hardware feature set (usb-net + i3c-servo-bus + imu-lsm6dsv)
-        run: cargo check --manifest-path firmware/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf --no-default-features --features usb-net,i3c-servo-bus,imu-lsm6dsv
+        run: cargo check --manifest-path firmware-humanoid/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf --no-default-features --features usb-net,robot-humanoid,i3c-servo-bus,imu-lsm6dsv
+      - name: Static I2C two-bus feature set
+        run: cargo check --manifest-path firmware-humanoid/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf --no-default-features --features usb-cdc,robot-humanoid,i2c-servo-bus,passthrough
       - name: USB-Net bench build
-        run: cargo check --manifest-path firmware/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf --no-default-features --features usb-net,bench-loopback
+        run: cargo check --manifest-path firmware-humanoid/rk-rp2350/Cargo.toml --target thumbv8m.main-none-eabihf --no-default-features --features usb-net,robot-humanoid,bench-loopback
 
   wasm-check:
     name: WASM workstation cross-check
