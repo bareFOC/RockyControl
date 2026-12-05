@@ -137,7 +137,7 @@ impl RockyStudioApp {
 
     fn resolve_combat_slots(&self) -> Vec<CombatSlot> {
         let mut used = Vec::new();
-        let mut find_move = |needles: &[&str]| -> Option<usize> {
+        let find_move = |used: &mut Vec<usize>, needles: &[&str], allow_fallback: bool| -> Option<usize> {
             for needle in needles {
                 if let Some((idx, _)) = self.model.moves.iter().enumerate().find(|(i, mv)| {
                     !used.contains(i)
@@ -149,6 +149,13 @@ impl RockyStudioApp {
                     used.push(idx);
                     return Some(idx);
                 }
+            }
+            if allow_fallback {
+                let next = (0..self.model.moves.len()).find(|i| !used.contains(i));
+                if let Some(idx) = next {
+                    used.push(idx);
+                }
+                return next;
             }
             None
         };
@@ -163,13 +170,7 @@ impl RockyStudioApp {
         ];
 
         for (fallback_lbl, needles, role, hint) in presets {
-            let found = find_move(needles).or_else(|| {
-                let next = (0..self.model.moves.len()).find(|i| !used.contains(i));
-                if let Some(idx) = next {
-                    used.push(idx);
-                }
-                next
-            });
+            let found = find_move(&mut used, needles, true);
             let label = match found {
                 Some(idx) => {
                     let raw = self.model.moves[idx].name.as_str();
@@ -190,7 +191,7 @@ impl RockyStudioApp {
             });
         }
 
-        let getup_idx = find_move(&["get up", "neutral zero"]);
+        let getup_idx = find_move(&mut used, &["get up", "neutral zero"], false);
         slots.push(CombatSlot {
             label: if self.fall_event_active {
                 format!("Get Up ({})", self.fall_orientation.label())
