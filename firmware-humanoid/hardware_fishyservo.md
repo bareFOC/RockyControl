@@ -55,8 +55,8 @@ Splitting into **Bus 0 (Lower Body, 14 joints)** and **Bus 1 (Upper Body, 14 joi
 
 | Bus | Subsystem | 7-Bit Addr | Joint Name (`humanoid.rs` Index) |
 | :--- | :--- | :--- | :--- |
-| **Bus 0** (Lower Body) | **Right Leg (7)** | `0x10 – 0x16` | `0x10` `r_hip_pitch` (1), `0x11` `r_hip_roll` (2), `0x12` `r_hip_yaw` (3), `0x13` `r_knee_pitch` (4), `0x14` `r_ankle_roll` (5), `0x15` `r_ankle_pitch` (6), `0x16` `r_toe_pitch` (7) |
-| **Bus 0** (Lower Body) | **Left Leg (7)** | `0x20 – 0x26` | `0x20` `l_hip_pitch` (8), `0x21` `l_hip_roll` (9), `0x22` `l_hip_yaw` (10), `0x23` `l_knee_pitch` (11), `0x24` `l_ankle_roll` (12), `0x25` `l_ankle_pitch` (13), `0x26` `l_toe_pitch` (14) |
+| **Bus 0** (Lower Body) | **Right Leg (7)** | `0x20 – 0x26` | `0x20` `r_hip_pitch` (1), `0x21` `r_hip_roll` (2), `0x22` `r_hip_yaw` (3), `0x23` `r_knee_pitch` (4), `0x24` `r_ankle_roll` (5), `0x25` `r_ankle_pitch` (6), `0x26` `r_toe_pitch` (7) |
+| **Bus 0** (Lower Body) | **Left Leg (7)** | `0x10 – 0x16` | `0x10` `l_hip_pitch` (8), `0x11` `l_hip_roll` (9), `0x12` `l_hip_yaw` (10), `0x13` `l_knee_pitch` (11), `0x14` `l_ankle_roll` (12), `0x15` `l_ankle_pitch` (13), `0x16` `l_toe_pitch` (14) |
 | **Bus 1** (Upper Body) | **Waist (3)** | `0x30 – 0x32` | `0x30` `waist_yaw` (0), `0x31` `waist_roll` (15), `0x32` `waist_pitch` (16) |
 | **Bus 1** (Upper Body) | **Head (3)** | `0x34 – 0x36` | `0x34` `head_roll` (17), `0x35` `head_pitch` (18), `0x36` `head_yaw` (19) |
 | **Bus 1** (Upper Body) | **Right Arm (4)** | `0x40 – 0x43` | `0x40` `r_shoulder_pitch` (20), `0x41` `r_shoulder_roll` (21), `0x42` `r_shoulder_yaw` (22), `0x43` `r_elbow_pitch` (23) |
@@ -114,3 +114,43 @@ Each FishyServo board supports 4 independent `1dof` kinematic channels (`j0..j3`
 - **Per-Joint Electrical & Mechanical Limits (`humanoid.rs`)**:
   - Active joints `0..=27`: `NM_PER_AMP = 0.25 N·m/A`, `MAX_TORQUE_NM = 0.25 N·m`, `MAX_VELOCITY_RAD_S = 8.0 rad/s`.
   - Spare slots `28..=35`: `NM_PER_AMP = 0.9 N·m/A`, `MAX_TORQUE_NM = 1.8 N·m`, `MAX_VELOCITY_RAD_S = 8.0 rad/s`.
+
+---
+
+## 5. Right Lower Leg (`0x21`) Bench Mapping & NVM Recovery Settings
+
+Verified on hardware (`I2C2` static address `0x21`, `PB6` SCL / `PB7` SDA sensor bus):
+
+### 5.1 Motor & Sensor Mapping (`0x21`)
+| Motor Channel | Joint | Mapped Sensor (`TMAG5273`) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Motor 0** | 2-DOF Ankle (Axis A) | `0x35` (`Sensor1`) | Coupled with Motor 2 (`CouplingMask = 0x08`); 3D sphere `||B|| = [8.13, 35.36] mT` |
+| **Motor 1** | **1-DOF Toe Joint** | **`0x22` (`Sensor0`)** | Verified via `±4.8 V` sweep (`160.63 deg` travel) |
+| **Motor 2** | 2-DOF Ankle (Axis B) | `0x35` (`Sensor1`) | Coupled with Motor 0 on 2-DOF ankle (`CouplingMask = 0x08`) |
+| **Motor 3** | Unused | — | No motor connected (`0.0 mA`) |
+
+### 5.2 Saved `BareFOC` NVM Settings (`0x21`)
+If `BareFOC` NVM (Sector 15) is reset/erased on `0x21`, restore these MultiBus registers and trigger `SaveConfig` (`0x02E8 = 0x55`):
+- **`Sensor0BusAddr`:** `0x22`
+- **`Sensor1BusAddr`:** `0x35`
+- **`SensorMap` (4 bytes):** `[1, 0, 1, 3]` (`Motor 0 → Sensor 1`, `Motor 1 → Sensor 0`, `Motor 2 → Sensor 1`, `Motor 3 → Sensor 3`)
+- **`CouplingMask` (`0x02EC`):** `0x08` (2-DOF coupled pair: Motors 0 & 2)
+- **`BoundaryEnabled` (`0x0290`):** `1` (2-DOF `BoundaryLut2D` populated via `CalibCommand = 9`)
+
+### 5.3 1-DOF Toe Joint Calibration (`Motor 1 ↔ 0x22`)
+- **Topmost (`+4.8 V`):** `-3.3227 rad` (`-190.37 deg`)
+- **Center:** `-4.7244 rad` (`-270.69 deg`)
+- **Lowermost (`-4.8 V`):** `-6.1261 rad` (`-351.00 deg`)
+- **Total travel:** `2.8034 rad` (`160.63 deg`)
+
+### 5.4 2-DOF Ankle Joint Calibration (`Motors 0 & 2 ↔ 0x35`)
+Calibrated via `CalibCommand = 9` (`prog = 16/16`, `BoundaryEnabled = 1`, `margin = 0.0200 rad`):
+- **Center:** `(+137.01, -123.99) deg`
+- **Swept Range:** `alpha = [+59.66, +161.95] deg` (span `102.30 deg`), `beta = [-149.17, -58.83] deg` (span `90.34 deg`)
+- **Magnetic Field Magnitude:** `||B|| = [8.13, 35.36] mT`
+
+### 5.5 2-DOF Closed-Loop Control, Slew Limiting & Recovery Notes (`0x21`)
+- **Native Joint Slew-Rate Limiter (`step_2dof_pair`):** Controlled via `OuterPidAlpha_Lim` (`0x01B4`) and `OuterPidBeta_Lim` (`0x01C8`) in `rad/s` (`0.0` disables slew limiting; `1.50 rad/s` used for half-speed endurance testing).
+- **Brushed DC Stiction & Deadband (`ControlMode = 2`):** `foc.rs` configures `joint_deadband = 0.04 rad` and `stiction_ff = 3.2 V` to overcome the `~3.8 V` geared-motor breakaway threshold outside the deadband while coasting inside it.
+- **Software Overcurrent Trip:** Scaled to `(CurrentLimit * 1000.0).max(600.0) mA` via register `0x00F0` (`CurrentLimit`).
+- **Soft-Reboot `TMAG5273` I2C Lockup Note:** Soft-rebooting `0x21` via BareBoot (`0x0063 = 0xF0` followed by `COMPLETE 0x15`) can leave the internal `TMAG5273` I2C sensor bus (`0x22` / `0x35`) unresponsive (`B = (0.000, 0.000, 0.000) mT`, `||B|| = 0.000 mT`). Power-cycle `0x21` to recover sensor readings before running closed-loop control.

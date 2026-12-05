@@ -57,6 +57,16 @@ pub trait PioI3c {
         let mut buf = [0u8; 2];
         self.transaction(address, &[0x00, 0x00], &mut buf)
     }
+
+    /// Reconfigure the bus clock frequency at runtime (in Hz).
+    fn set_frequency_hz(&mut self, _freq_hz: u32) -> Result<u32, PioError> {
+        Err(PioError::Bus)
+    }
+
+    /// Current bus clock frequency in Hz (`0` if fixed/unknown).
+    fn frequency_hz(&self) -> u32 {
+        0
+    }
 }
 
 /// Allow a plain closure to act as the PIO boundary (useful in tests and in

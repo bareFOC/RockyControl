@@ -16,8 +16,15 @@ use rk_multibus::passthrough::{
 };
 
 use crate::i3c_simplefoc::{
-    MAX_I3C_BUSES, is_fc_armed, set_passthrough_active, with_passthrough_buses,
+    MAX_I3C_BUSES, bus_frequency_hz, is_fc_armed, set_bus_frequency_hz, set_passthrough_active,
+    with_passthrough_buses,
 };
+
+/// Local passthrough register: read/write I2C bus clock in Hz (`u32` LE, `400_000..=1_000_000`).
+/// `0x0020` applies to all buses (reads bus 0); `0x0021` = bus 0, `0x0022` = bus 1.
+const LOCAL_REG_I2C_FREQ_ALL: u16 = 0x0020;
+const LOCAL_REG_I2C_FREQ_BUS0: u16 = 0x0021;
+const LOCAL_REG_I2C_FREQ_BUS1: u16 = 0x0022;
 
 /// UDP port exposed on `usb-net` for BareFOC passthrough datagrams.
 #[allow(dead_code)]
@@ -49,14 +56,45 @@ impl BusAccess for RpPassthroughBus {
     fn local_read(&mut self, reg: u16, out: &mut [u8]) -> Result<(), StatusCode> {
         #[cfg(feature = "i3c-servo-bus")]
         self.local.set_error_flags(crate::pio_i3c::last_arb_diag());
-        self.local.read(reg, out)
+        #[cfg(feature = "i2c-servo-bus")]
+        self.local.set_error_flags(embassy_rp::pac::SIO.gpio_in(0).read());
+        match reg {
+            LOCAL_REG_I2C_FREQ_ALL | LOCAL_REG_I2C_FREQ_BUS0 | LOCAL_REG_I2C_FREQ_BUS1 => {
+                if out.len() < 4 {
+                    return Err(StatusCode::InvalidLength);
+                }
+                let bus = if reg == LOCAL_REG_I2C_FREQ_BUS1 { 1 } else { 0 };
+                let hz = bus_frequency_hz(bus).map_err(|_| StatusCode::InvalidBus)?;
+                out[..4].copy_from_slice(&hz.to_le_bytes());
+                Ok(())
+            }
+            _ => self.local.read(reg, out),
+        }
     }
 
     fn local_write(&mut self, reg: u16, bytes: &[u8]) -> Result<(), StatusCode> {
-        self.local.write(reg, bytes)
+        match reg {
+            LOCAL_REG_I2C_FREQ_ALL | LOCAL_REG_I2C_FREQ_BUS0 | LOCAL_REG_I2C_FREQ_BUS1 => {
+                if bytes.len() != 4 {
+                    return Err(StatusCode::InvalidLength);
+                }
+                let hz = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let target = match reg {
+                    LOCAL_REG_I2C_FREQ_BUS0 => Some(0),
+                    LOCAL_REG_I2C_FREQ_BUS1 => Some(1),
+                    _ => None,
+                };
+                set_bus_frequency_hz(target, hz).map_err(|_| StatusCode::InvalidLength)?;
+                Ok(())
+            }
+            _ => self.local.write(reg, bytes),
+        }
     }
 
     fn write(&mut self, bus: u8, node: u8, reg: u16, bytes: &[u8]) -> Result<(), StatusCode> {
+        if bus == rk_multibus::passthrough::BUS_LOCAL {
+            return self.local_write(reg, bytes);
+        }
         with_passthrough_buses(|buses| {
             let mut adapter = PioPassthroughBus::<MAX_I3C_BUSES>::new(
                 FW_VERSION,

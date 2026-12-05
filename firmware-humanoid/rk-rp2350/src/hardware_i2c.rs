@@ -16,7 +16,8 @@
 #![cfg(feature = "i2c-servo-bus")]
 
 use defmt::warn;
-use embassy_rp::i2c::{AbortReason, Blocking, Error, I2c, Instance};
+use embassy_embedded_hal::SetConfig;
+use embassy_rp::i2c::{AbortReason, Blocking, Config, Error, I2c, Instance};
 use embedded_hal::i2c::{I2c as HalI2c, Operation};
 use rk_multibus::{PioError, PioI3c};
 
@@ -35,6 +36,7 @@ pub struct Rp2350I2cMaster<T: Instance + 'static> {
     i2c: I2c<'static, T, Blocking>,
     scl_pin: u32,
     sda_pin: u32,
+    freq_hz: u32,
 }
 
 impl<T: Instance + 'static> Rp2350I2cMaster<T> {
@@ -43,7 +45,20 @@ impl<T: Instance + 'static> Rp2350I2cMaster<T> {
             i2c,
             scl_pin,
             sda_pin,
+            freq_hz: SERVO_I2C_FREQ_HZ,
         }
+    }
+
+    /// Reconfigure the I2C bus clock at runtime (`400_000..=1_000_000` Hz).
+    pub fn set_frequency(&mut self, freq_hz: u32) -> Result<u32, PioError> {
+        if !(SERVO_I2C_MIN_FREQ_HZ..=SERVO_I2C_MAX_FREQ_HZ).contains(&freq_hz) {
+            return Err(PioError::Bus);
+        }
+        let mut config = Config::default();
+        config.frequency = freq_hz;
+        self.i2c.set_config(&config).map_err(|_| PioError::Bus)?;
+        self.freq_hz = freq_hz;
+        Ok(freq_hz)
     }
 
     /// Validate a compile-time-selected Fm+ clock before handing it to the HAL.
@@ -134,6 +149,17 @@ impl<T: Instance + 'static> PioI3c for Rp2350I2cMaster<T> {
             return Err(PioError::NoAcknowledge);
         }
 
+        // Guard against a target holding SDA/SCL low: `embassy_rp::i2c::I2c` in
+        // blocking mode can wait indefinitely if the bus is wedged, starving
+        // `usb_task` and 1200-baud BOOTSEL. Clear first and bail if still stuck.
+        let line_mask = (1u32 << self.scl_pin) | (1u32 << self.sda_pin);
+        if (embassy_rp::pac::SIO.gpio_in(0).read() & line_mask) != line_mask {
+            self.bus_clear();
+            if (embassy_rp::pac::SIO.gpio_in(0).read() & line_mask) != line_mask {
+                return Err(PioError::Bus);
+            }
+        }
+
         // `[0xFF, 0xFF]` is the established "no pointer" sentinel used by
         // barefoc passthrough reads (and by the PIO I3C driver): BareBoot's
         // native I2C target expects a bare read of its raw frame mailbox.
@@ -161,5 +187,13 @@ impl<T: Instance + 'static> PioI3c for Rp2350I2cMaster<T> {
                 Err(mapped)
             }
         }
+    }
+
+    fn set_frequency_hz(&mut self, freq_hz: u32) -> Result<u32, PioError> {
+        self.set_frequency(freq_hz)
+    }
+
+    fn frequency_hz(&self) -> u32 {
+        self.freq_hz
     }
 }

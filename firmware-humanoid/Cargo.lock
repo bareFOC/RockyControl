@@ -1406,6 +1406,7 @@ dependencies = [
  "critical-section",
  "defmt 1.2.0",
  "defmt-rtt",
+ "embassy-embedded-hal",
  "embassy-executor",
  "embassy-futures",
  "embassy-net",

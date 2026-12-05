@@ -196,6 +196,12 @@ impl<const N: usize> BusAccess for PioPassthroughBus<'_, N> {
             return self.local.read(reg, out);
         }
         let pio = self.i2c_bus(bus)?;
+        if reg == 0xFFFF {
+            return pio.transaction(node, &[0xFF, 0xFF], out).map_err(|err| match err {
+                PioError::NoAcknowledge => StatusCode::BusNak,
+                _ => StatusCode::BusTimeout,
+            });
+        }
         let mut i2c = PioI3cBus::new(DynPioRef(pio));
         I2cTransport::<_, PT_I2C_FRAME_CAP>::new(&mut i2c)
             .read(node, reg, out)

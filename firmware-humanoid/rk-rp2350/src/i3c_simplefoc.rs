@@ -132,6 +132,39 @@ pub fn with_passthrough_buses<R>(
     result
 }
 
+/// Reconfigure the clock frequency (in Hz) of one bus (`Some(idx)`) or all registered buses (`None`).
+#[cfg(feature = "passthrough")]
+pub fn set_bus_frequency_hz(bus: Option<u8>, freq_hz: u32) -> Result<u32, PioError> {
+    with_passthrough_buses(|buses| match bus {
+        Some(idx) => {
+            let slot = buses
+                .get_mut(idx as usize)
+                .and_then(|s| s.as_deref_mut())
+                .ok_or(PioError::Bus)?;
+            slot.set_frequency_hz(freq_hz)
+        }
+        None => {
+            let mut applied = None;
+            for t in buses.iter_mut().flatten() {
+                applied = Some(t.set_frequency_hz(freq_hz)?);
+            }
+            applied.ok_or(PioError::Bus)
+        }
+    })
+}
+
+/// Query the current clock frequency (in Hz) of a registered bus.
+#[cfg(feature = "passthrough")]
+pub fn bus_frequency_hz(bus: u8) -> Result<u32, PioError> {
+    with_passthrough_buses(|buses| {
+        let slot = buses
+            .get(bus as usize)
+            .and_then(|s| s.as_deref())
+            .ok_or(PioError::Bus)?;
+        Ok(slot.frequency_hz())
+    })
+}
+
 /// Active joint count from the compile-time robot profile.
 const JOINT_COUNT: usize = {
     let profile_joints = crate::active_profile().joint_count;
