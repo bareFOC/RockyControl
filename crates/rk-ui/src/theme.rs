@@ -16,11 +16,11 @@ pub const BG_CODE: Color32 = Color32::from_rgb(241, 245, 249);
 pub const BG_PANEL: Color32 = Color32::from_rgb(255, 255, 255);
 pub const BG_SUBTLE: Color32 = Color32::from_rgb(236, 240, 246);
 pub const BG_RECESSED: Color32 = Color32::from_rgb(226, 232, 240);
-pub const BG_HUD: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 238);
+pub const BG_HUD: Color32 = Color32::from_rgba_premultiplied(238, 238, 238, 238);
 
 pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(209, 218, 229);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(176, 190, 208);
-pub const BORDER_HUD: Color32 = Color32::from_rgba_unmultiplied(186, 198, 214, 230);
+pub const BORDER_HUD: Color32 = Color32::from_rgba_premultiplied(168, 179, 193, 230);
 
 // ── High-Contrast Typography Ink ──────────────────────────────────────────────
 pub const INK_PRIMARY: Color32 = Color32::from_rgb(15, 23, 42);
