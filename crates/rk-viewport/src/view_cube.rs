@@ -449,17 +449,17 @@ pub fn paint_view_cube(painter: &egui::Painter, frame: &ViewCubeFrame) {
 
         let fill = if is_hovered {
             match proj.kind {
-                RegionKind::Face => Color32::from_rgba_unmultiplied(18, 126, 162, 255),
-                RegionKind::Edge => Color32::from_rgba_unmultiplied(14, 152, 194, 255),
-                RegionKind::Corner => Color32::from_rgba_unmultiplied(56, 189, 248, 255),
+                RegionKind::Face => Color32::from_rgba_unmultiplied(2, 132, 199, 255),
+                RegionKind::Edge => Color32::from_rgba_unmultiplied(3, 105, 161, 255),
+                RegionKind::Corner => Color32::from_rgba_unmultiplied(14, 165, 233, 255),
             }
         } else {
             let (base_r, base_g, base_b) = match proj.kind {
-                RegionKind::Face => (42.0, 54.0, 74.0),
-                RegionKind::Edge => (28.0, 38.0, 54.0),
-                RegionKind::Corner => (50.0, 64.0, 86.0),
+                RegionKind::Face => (226.0, 233.0, 242.0),
+                RegionKind::Edge => (202.0, 212.0, 226.0),
+                RegionKind::Corner => (236.0, 241.0, 248.0),
             };
-            let shade = 0.72 + 0.56 * ndotl;
+            let shade = 0.80 + 0.25 * ndotl;
             Color32::from_rgba_unmultiplied(
                 (base_r * shade).min(255.0) as u8,
                 (base_g * shade).min(255.0) as u8,
@@ -469,15 +469,15 @@ pub fn paint_view_cube(painter: &egui::Painter, frame: &ViewCubeFrame) {
         };
 
         let stroke = if is_hovered {
-            Stroke::new(1.4, Color32::from_rgb(125, 240, 255))
+            Stroke::new(1.4, Color32::from_rgb(3, 105, 161))
         } else {
             Stroke::new(
                 1.0,
                 Color32::from_rgba_unmultiplied(
-                    104,
-                    126,
-                    156,
-                    if frame.widget_hot { 235 } else { 195 },
+                    148,
+                    163,
+                    184,
+                    if frame.widget_hot { 245 } else { 205 },
                 ),
             )
         };
@@ -490,7 +490,7 @@ pub fn paint_view_cube(painter: &egui::Painter, frame: &ViewCubeFrame) {
             let text_col = if is_hovered {
                 Color32::WHITE
             } else {
-                Color32::from_rgba_unmultiplied(238, 245, 255, label_alpha.max(115))
+                Color32::from_rgba_unmultiplied(15, 23, 42, label_alpha.max(135))
             };
             let font_size = if proj.label.len() >= 6 {
                 8.8 * scale
@@ -517,24 +517,24 @@ pub fn paint_view_cube(painter: &egui::Painter, frame: &ViewCubeFrame) {
 
 fn paint_home_button(painter: &egui::Painter, rect: Rect, hovered: bool, visible: bool) {
     let alpha = if hovered {
-        245
+        255
     } else if visible {
-        210
+        240
     } else {
-        130
+        195
     };
     let bg = if hovered {
-        Color32::from_rgba_unmultiplied(14, 116, 144, alpha)
+        Color32::from_rgba_unmultiplied(2, 132, 199, alpha)
     } else {
-        Color32::from_rgba_unmultiplied(20, 27, 38, alpha)
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
     };
     let border = if hovered {
-        Color32::from_rgb(103, 232, 249)
+        Color32::from_rgb(3, 105, 161)
     } else {
-        Color32::from_rgba_unmultiplied(64, 82, 108, alpha)
+        Color32::from_rgba_unmultiplied(186, 198, 214, alpha)
     };
-    painter.rect_filled(rect, 4.0, bg);
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, 6.0, bg);
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 
     // Crisp vector house roof + walls
     let c = rect.center();
@@ -542,19 +542,19 @@ fn paint_home_button(painter: &egui::Painter, rect: Rect, hovered: bool, visible
     let col = if hovered {
         Color32::WHITE
     } else {
-        Color32::from_rgba_unmultiplied(203, 213, 225, alpha)
+        Color32::from_rgba_unmultiplied(30, 41, 59, alpha)
     };
     let roof = vec![
         pos2(c.x - r * 1.15, c.y + r * 0.05),
         pos2(c.x, c.y - r * 1.05),
         pos2(c.x + r * 1.15, c.y + r * 0.05),
     ];
-    painter.add(Shape::line(roof, Stroke::new(1.5, col)));
+    painter.add(Shape::line(roof, Stroke::new(1.6, col)));
     let walls = Rect::from_min_max(
         pos2(c.x - r * 0.72, c.y + r * 0.02),
         pos2(c.x + r * 0.72, c.y + r * 0.95),
     );
-    painter.rect_stroke(walls, 1.0, Stroke::new(1.3, col), egui::StrokeKind::Inside);
+    painter.rect_stroke(walls, 1.0, Stroke::new(1.4, col), egui::StrokeKind::Inside);
 }
 
 fn paint_axis_triad(
@@ -565,9 +565,9 @@ fn paint_axis_triad(
 ) {
     let inv_rot = orientation.inverse();
     let mut axes = [
-        ("X", Vector3::x(), Color32::from_rgb(239, 68, 68)),
-        ("Y", Vector3::y(), Color32::from_rgb(34, 197, 94)),
-        ("Z", Vector3::z(), Color32::from_rgb(59, 130, 246)),
+        ("X", Vector3::x(), Color32::from_rgb(220, 38, 38)),
+        ("Y", Vector3::y(), Color32::from_rgb(21, 128, 61)),
+        ("Z", Vector3::z(), Color32::from_rgb(2, 132, 199)),
     ]
     .map(|(label, vec, color)| {
         let cam = inv_rot * vec;
@@ -575,10 +575,10 @@ fn paint_axis_triad(
     });
 
     axes.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
-    painter.circle_filled(origin, 2.2, Color32::from_rgb(148, 163, 184));
+    painter.circle_filled(origin, 2.2, Color32::from_rgb(100, 116, 139));
     for (label, cam, color) in axes {
         let end = origin + vec2(cam.x * len, -cam.y * len);
-        painter.line_segment([origin, end], Stroke::new(1.7, color));
+        painter.line_segment([origin, end], Stroke::new(1.8, color));
         let lbl_pos = origin + vec2(cam.x * (len + 7.5), -cam.y * (len + 7.5));
         painter.text(
             lbl_pos,

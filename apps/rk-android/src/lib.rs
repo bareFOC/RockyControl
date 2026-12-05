@@ -58,11 +58,17 @@ impl AndroidWrapper {
 impl eframe::App for AndroidWrapper {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Reserve space at the top so the toolbar isn't hidden behind the
-        // Android status bar. TODO: use winit safe-area when available
+        // Android status bar. Styled to match the Daylight paper-white top bar.
+        // TODO: use winit safe-area when available
         // (https://github.com/rust-windowing/winit/issues/3910).
-        egui::Panel::top("status_bar_space").show(ui, |ui| {
-            ui.set_height(32.0);
-        });
+        egui::Panel::top("status_bar_space")
+            .exact_size(32.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::WHITE)
+                    .stroke(egui::Stroke::NONE),
+            )
+            .show(ui, |_ui| {});
 
         self.inner.update_frame(ui);
     }

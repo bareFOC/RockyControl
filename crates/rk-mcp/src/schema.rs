@@ -90,10 +90,10 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "studio_navigate",
             "Navigate Studio Screen",
-            "Switches the active Rocky Studio screen between dashboard, control, and config.",
+            "Switches the active Rocky Studio screen between dashboard and control.",
             object(
                 json!({
-                    "screen": enum_str("Target screen", &["dashboard", "control", "config"])
+                    "screen": enum_str("Target screen", &["dashboard", "control"])
                 }),
                 &["screen"],
             ),

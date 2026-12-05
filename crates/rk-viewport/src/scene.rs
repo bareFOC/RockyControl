@@ -95,22 +95,22 @@ impl SceneResources {
             PhysicalMaterial::new_opaque(
                 &td_ctx,
                 &CpuMaterial {
-                    albedo: Srgba::new(22, 28, 38, 255),
-                    roughness: 0.78,
-                    metallic: 0.15,
+                    albedo: Srgba::new(220, 227, 236, 255),
+                    roughness: 0.85,
+                    metallic: 0.04,
                     ..Default::default()
                 },
             ),
         );
 
-        // 3-point warm/cool robotics studio lighting
+        // 3-point daylight robotics studio lighting
         let key_light =
-            DirectionalLight::new(&td_ctx, 2.3, Srgba::new(255, 245, 232, 255), vec3(-1.4, -2.2, -1.6));
+            DirectionalLight::new(&td_ctx, 2.1, Srgba::new(255, 250, 242, 255), vec3(-1.4, -2.2, -1.6));
         let fill_light =
-            DirectionalLight::new(&td_ctx, 1.0, Srgba::new(175, 210, 255, 255), vec3(1.8, -0.8, 1.0));
+            DirectionalLight::new(&td_ctx, 1.05, Srgba::new(205, 224, 250, 255), vec3(1.8, -0.8, 1.0));
         let rim_light =
-            DirectionalLight::new(&td_ctx, 1.25, Srgba::new(110, 215, 245, 255), vec3(0.3, -0.7, 2.0));
-        let ambient_light = AmbientLight::new(&td_ctx, 0.45, Srgba::new(195, 210, 230, 255));
+            DirectionalLight::new(&td_ctx, 1.15, Srgba::new(180, 218, 245, 255), vec3(0.3, -0.7, 2.0));
+        let ambient_light = AmbientLight::new(&td_ctx, 0.62, Srgba::new(240, 245, 252, 255));
 
         Ok(Self {
             td_ctx,
@@ -210,11 +210,11 @@ impl SceneResources {
                         255,
                     );
                 } else if j_idx == frame.selected_joint {
-                    // Subtle cyan selection highlight
-                    r = (r * 0.90 + 0.08 * 0.10).clamp(0.0, 1.0);
-                    g = (g * 0.90 + 0.78 * 0.10).clamp(0.0, 1.0);
-                    b = (b * 0.90 + 0.94 * 0.10).clamp(0.0, 1.0);
-                    emissive = Srgba::new(3, 16, 22, 255);
+                    // Subtle cerulean selection highlight for daylight legibility
+                    r = (r * 0.86 + 0.01 * 0.14).clamp(0.0, 1.0);
+                    g = (g * 0.86 + 0.52 * 0.14).clamp(0.0, 1.0);
+                    b = (b * 0.86 + 0.78 * 0.14).clamp(0.0, 1.0);
+                    emissive = Srgba::new(2, 22, 36, 255);
                 }
             }
 
@@ -237,9 +237,9 @@ impl SceneResources {
         }
 
         let clear = if frame.estop_active {
-            ClearState::color_and_depth(0.095, 0.052, 0.060, 1.0, 1.0)
+            ClearState::color_and_depth(0.973, 0.902, 0.910, 1.0, 1.0)
         } else {
-            ClearState::color_and_depth(0.055, 0.070, 0.098, 1.0, 1.0)
+            ClearState::color_and_depth(0.914, 0.933, 0.957, 1.0, 1.0)
         };
 
         let lights: [&dyn three_d::Light; 4] = [
@@ -282,9 +282,9 @@ impl SceneResources {
                     )) * Mat4::from_scale(r),
                 );
                 self.joint_markers[slot].material.color = if is_sel {
-                    Srgba::new(56, 224, 248, 255)
+                    Srgba::new(2, 132, 199, 255)
                 } else {
-                    Srgba::new(245, 158, 11, 230)
+                    Srgba::new(217, 119, 6, 235)
                 };
             }
             let marker_objs: Vec<&dyn Object> = self.joint_markers[..count]
@@ -366,7 +366,7 @@ fn build_visual_items(
         let mut ghost_mat = ColorMaterial::new_transparent(
             ctx,
             &CpuMaterial {
-                albedo: Srgba::new(34, 211, 238, 48),
+                albedo: Srgba::new(2, 132, 199, 44),
                 ..Default::default()
             },
         );
@@ -380,7 +380,7 @@ fn build_visual_items(
         let mut ghost_wire_mat = ColorMaterial::new_transparent(
             ctx,
             &CpuMaterial {
-                albedo: Srgba::new(103, 232, 249, 215),
+                albedo: Srgba::new(2, 132, 199, 220),
                 ..Default::default()
             },
         );
@@ -597,21 +597,21 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
     let grid_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
-            albedo: Srgba::new(42, 54, 72, 255),
+            albedo: Srgba::new(186, 198, 214, 255),
             ..Default::default()
         },
     );
     let x_axis_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
-            albedo: Srgba::new(220, 72, 72, 255),
+            albedo: Srgba::new(220, 38, 38, 255),
             ..Default::default()
         },
     );
     let z_axis_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
-            albedo: Srgba::new(56, 189, 248, 255),
+            albedo: Srgba::new(2, 132, 199, 255),
             ..Default::default()
         },
     );

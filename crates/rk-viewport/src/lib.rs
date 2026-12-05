@@ -911,18 +911,18 @@ impl HumanoidViewport {
                 let intensity = (grf / GRF_FULL_SCALE_N).clamp(0.25, 1.0);
                 (
                     Color32::from_rgba_unmultiplied(
-                        (26.0 + 60.0 * (1.0 - intensity)) as u8,
-                        (140.0 + 82.0 * intensity) as u8,
-                        (60.0 + 40.0 * (1.0 - intensity)) as u8,
-                        200,
+                        (18.0 + 48.0 * (1.0 - intensity)) as u8,
+                        (128.0 + 52.0 * intensity) as u8,
+                        (58.0 + 36.0 * (1.0 - intensity)) as u8,
+                        195,
                     ),
-                    Color32::from_rgba_unmultiplied(74, 222, 128, 230),
+                    Color32::from_rgba_unmultiplied(21, 128, 61, 240),
                 )
             } else {
-                // Swinging / unmeasured foot: dim slate outline.
+                // Swinging / unmeasured foot: crisp light slate outline.
                 (
-                    Color32::from_rgba_unmultiplied(24, 32, 44, 140),
-                    Color32::from_rgba_unmultiplied(96, 124, 156, 170),
+                    Color32::from_rgba_unmultiplied(241, 245, 249, 150),
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 195),
                 )
             };
             painter.circle_filled(pos, px, fill);
@@ -1086,7 +1086,7 @@ impl HumanoidViewport {
         if full_ring.len() >= 2 {
             painter.add(egui::Shape::line(
                 full_ring,
-                Stroke::new(1.2, Color32::from_rgba_unmultiplied(100, 128, 164, 110)),
+                Stroke::new(1.3, Color32::from_rgba_unmultiplied(100, 116, 139, 135)),
             ));
         }
 
@@ -1095,7 +1095,7 @@ impl HumanoidViewport {
         if limit_arc.len() >= 2 {
             painter.add(egui::Shape::line(
                 limit_arc,
-                Stroke::new(2.4, Color32::from_rgba_unmultiplied(245, 158, 11, 210)),
+                Stroke::new(2.6, Color32::from_rgba_unmultiplied(217, 119, 6, 225)),
             ));
         }
 
@@ -1107,49 +1107,49 @@ impl HumanoidViewport {
                 self.project_world_to_screen(p_in, rect),
                 self.project_world_to_screen(p_out, rect),
             ) {
-                painter.line_segment([a, b], Stroke::new(2.2, Color32::from_rgb(251, 191, 36)));
+                painter.line_segment([a, b], Stroke::new(2.4, Color32::from_rgb(180, 83, 9)));
             }
         }
 
-        // 4. Active cyan angle arc (0 -> target) and needle
+        // 4. Active cerulean angle arc (0 -> target) and needle
         let active_arc = sample_arc(0.0, tgt_rad, 20);
         if active_arc.len() >= 2 {
             painter.add(egui::Shape::line(
                 active_arc,
-                Stroke::new(3.0, Color32::from_rgb(56, 224, 248)),
+                Stroke::new(3.2, Color32::from_rgb(2, 132, 199)),
             ));
         }
         let tip_world = pivot + (u * tgt_rad.cos() + v * tgt_rad.sin()) * (ring_r * 1.05);
         if let Some(tip_2d) = self.project_world_to_screen(tip_world, rect) {
             painter.line_segment(
                 [center_2d, tip_2d],
-                Stroke::new(2.2, Color32::from_rgb(56, 224, 248)),
+                Stroke::new(2.4, Color32::from_rgb(2, 132, 199)),
             );
-            painter.circle_filled(tip_2d, 4.5, Color32::from_rgb(56, 224, 248));
+            painter.circle_filled(tip_2d, 5.0, Color32::from_rgb(2, 132, 199));
         }
 
-        // 5. Crisp floating angle readout pill beside the pivot
-        let badge_text = format!("{}  {:+.1} deg", jm.label, cur_rad.to_degrees());
-        let font = FontId::monospace(11.5);
-        let galley = painter.layout_no_wrap(badge_text, font, Color32::from_rgb(232, 244, 255));
-        let pad = vec2(7.0, 4.0);
+        // 5. Crisp floating daylight angle readout beside the pivot
+        let badge_text = format!("{}  {:+.1}°", jm.label, cur_rad.to_degrees());
+        let font = FontId::monospace(12.0);
+        let galley = painter.layout_no_wrap(badge_text, font, Color32::from_rgb(15, 23, 42));
+        let pad = vec2(8.0, 4.5);
         let pill_pos = pos2(
             (center_2d.x + 14.0).clamp(rect.left() + 8.0, rect.right() - galley.size().x - 24.0),
-            (center_2d.y - 26.0).clamp(rect.top() + 8.0, rect.bottom() - 32.0),
+            (center_2d.y - 28.0).clamp(rect.top() + 8.0, rect.bottom() - 34.0),
         );
         let pill_rect = Rect::from_min_size(pill_pos, galley.size() + pad * 2.0);
         painter.rect_filled(
             pill_rect,
-            CornerRadius::same(5),
-            Color32::from_rgba_unmultiplied(12, 18, 28, 228),
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 242),
         );
         painter.rect_stroke(
             pill_rect,
-            CornerRadius::same(5),
-            Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
+            CornerRadius::same(6),
+            Stroke::new(1.2, Color32::from_rgb(2, 132, 199)),
             egui::StrokeKind::Inside,
         );
-        painter.galley(pill_rect.min + pad, galley, Color32::WHITE);
+        painter.galley(pill_rect.min + pad, galley, Color32::from_rgb(15, 23, 42));
     }
 }
 

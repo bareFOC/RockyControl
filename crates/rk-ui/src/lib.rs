@@ -1,22 +1,21 @@
 //! Layer 5 — Rocky Studio GUI (`rk-ui`).
 //!
-//! Unified touch-first 3-screen app shared identically across Desktop, Browser WASM, and Tablet:
-//! - [`dashboard_screen`]: Home screen (Connect to Robot -> Live Robot Stats + Control / Config Launchers)
-//! - [`control_screen`]: Full-bleed 3D robot with Walk Pad, WASD/Gamepad, MCU Upper-Body Vertical Balance, and Combat Shove tests
-//! - [`config_screen`]: Visual 3D direct joint/arm dragging (FK & `k` Limb IK), 3D protractor arc, floating visual joint config bar, and on-demand 3-tab setup drawer
-//! - [`top_bar`]: Contextual navigation, Teach/Drive authority toggle, and always-pinned E-Stop (safety alerts appear as transient toasts)
-//! - [`urdf_panel`], [`calibration_tab`], [`sim_tab`]: Focused engineering tabs inside the Config & Calibration drawer
-//! - [`responsive`]: Unified touch-first ergonomics adapting automatically between Landscape and Portrait
+//! Unified touch-first 2-screen Daylight Engineering Studio app shared identically
+//! across Android tablets, Desktop, and Browser WASM:
+//! - [`dashboard_screen`]: Home Dashboard (Transport selection + live 3D robot preview -> connects directly to Control)
+//! - [`control_screen`]: Unified Control Workspace (Clean Pilot 3D view + Adaptive Tool Rail + Docked Workbenches: Joints, Actions, Tune, Telemetry, Setup)
+//! - [`top_bar`]: Single-row command bar (`< Home`, tabular telemetry, segmented Teach/Drive toggle, always-pinned E-Stop)
+//! - [`theme`] & [`responsive`]: Daylight Engineering Studio palette and touch-first (>= 44 dp) responsive metrics
 
 mod action_studio;
 mod calibration_tab;
-mod config_screen;
 mod control_screen;
 mod dashboard_screen;
 mod mcp_bridge;
 mod mcp_drawer;
 mod responsive;
 mod sim_tab;
+mod theme;
 mod top_bar;
 mod urdf_panel;
 
@@ -25,7 +24,6 @@ use std::collections::VecDeque;
 use action_studio::ActionCategoryFilter;
 
 use craft_keymap::{Active, Bindable, Binding, Keymap, Scope, Scopes};
-use craft_ui::theme::WidgetPalette;
 use egui::{Color32, CornerRadius, Key, RichText, Stroke, Vec2};
 pub use mcp_bridge::McpUiState;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -112,25 +110,44 @@ thread_local! {
 pub enum AppScreen {
     Dashboard,
     Control,
-    Config,
 }
 
-/// Focused 4-tab engineering drawer inside the Config & Calibration screen.
+/// Docked engineering workbenches toggled from the Control page Tool Rail / Thumb Bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigDrawerTab {
-    BalanceGait,
-    Actions,
+pub enum ControlTool {
     Joints,
+    Actions,
+    Tune,
+    Telemetry,
     Setup,
 }
 
-impl ConfigDrawerTab {
+impl ControlTool {
+    pub const ALL: [Self; 5] = [
+        Self::Joints,
+        Self::Actions,
+        Self::Tune,
+        Self::Telemetry,
+        Self::Setup,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
-            Self::BalanceGait => "Balance",
-            Self::Actions => "Actions",
             Self::Joints => "Joints",
+            Self::Actions => "Actions",
+            Self::Tune => "Tune",
+            Self::Telemetry => "Telemetry",
             Self::Setup => "Setup",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Joints => "Joint Calibration & Direct Pose",
+            Self::Actions => "Keyframe Action Studio",
+            Self::Tune => "Balance, Gait & Live Plots",
+            Self::Telemetry => "Telemetry, Recovery & Faults",
+            Self::Setup => "Robot Setup & MCU Sync",
         }
     }
 }
@@ -241,10 +258,10 @@ pub struct RockyStudioApp {
     pub viewport: HumanoidViewport,
     pub connected: bool,
     pub active_screen: AppScreen,
-    pub config_drawer_tab: ConfigDrawerTab,
-    pub show_config_drawer: bool,
-    pub show_quick_balance_tune: bool,
-    pub show_action_studio: bool,
+    /// Active docked workbench inside the Control screen (`None` = Clean Pilot View).
+    pub active_tool: Option<ControlTool>,
+    /// Whether the 3D orientation ViewCube is displayed in the Control viewport.
+    pub show_view_cube: bool,
     pub(crate) action_category_filter: ActionCategoryFilter,
     pub push_strength: PushStrength,
     keymap: Keymap,
@@ -281,7 +298,7 @@ pub struct RockyStudioApp {
     pub(crate) staged_sim_model: Option<(String, ModelFormat, Vec<u8>, u8)>,
     pub(crate) ui_metrics: UiMetrics,
     applied_form_factor: Option<FormFactor>,
-    pub(crate) viewport_hud_rects: [egui::Rect; 5],
+    pub(crate) viewport_hud_rects: [egui::Rect; 6],
     pub(crate) saver: Box<dyn PlatformSaver>,
     pub(crate) selected_transport_ui: TransportKind,
     pub mcp: McpUiState,
@@ -336,10 +353,8 @@ impl RockyStudioApp {
             viewport,
             connected: false,
             active_screen: AppScreen::Dashboard,
-            config_drawer_tab: ConfigDrawerTab::BalanceGait,
-            show_config_drawer: false,
-            show_quick_balance_tune: false,
-            show_action_studio: false,
+            active_tool: None,
+            show_view_cube: true,
             action_category_filter: ActionCategoryFilter::All,
             push_strength: PushStrength::Shove,
             keymap,
@@ -372,7 +387,7 @@ impl RockyStudioApp {
             staged_sim_model: None,
             ui_metrics: default_metrics,
             applied_form_factor: None,
-            viewport_hud_rects: [egui::Rect::NOTHING; 5],
+            viewport_hud_rects: [egui::Rect::NOTHING; 6],
             saver,
             selected_transport_ui: TransportKind::SimKernel,
             mcp: McpUiState::default(),
@@ -432,6 +447,8 @@ impl RockyStudioApp {
                 }
                 self.control_rate_hz = self.transport.stats().packet_rate_hz;
                 self.viewport.fit_to_rig(&self.model.rig);
+                self.active_screen = AppScreen::Control;
+                self.active_tool = None;
                 self.model.status_message =
                     "Connected to Simulated Rocky MCU Twin in safe Teach mode.".to_string();
             }
@@ -442,6 +459,8 @@ impl RockyStudioApp {
                         self.transport = Box::new(udp);
                         self.connected = true;
                         self.query_mcu_model_info();
+                        self.active_screen = AppScreen::Control;
+                        self.active_tool = None;
                         self.model.status_message =
                             "Connected RP2350 USB-Net UDP -> 10.42.0.2:7777 (Teach mode)."
                                 .to_string();
@@ -473,8 +492,8 @@ impl RockyStudioApp {
         self.clear_fall_recovery_state();
         self.connected = false;
         self.active_screen = AppScreen::Dashboard;
-        self.show_config_drawer = false;
-        self.model.status_message = "Disconnected from robot. Returned to Dashboard.".to_string();
+        self.active_tool = None;
+        self.model.status_message = "Disconnected from robot. Returned to Home.".to_string();
     }
 
     /// Injects a deterministic directional shove strong enough to knock Rocky into
@@ -667,39 +686,59 @@ impl RockyStudioApp {
         };
 
         let (fill, stroke) = if toast.is_error {
-            (
-                Color32::from_rgb(138, 22, 30),
-                Color32::from_rgb(248, 113, 113),
-            )
+            (theme::ACCENT_DANGER, theme::ACCENT_DANGER_INK)
         } else {
-            (
-                Color32::from_rgb(92, 54, 14),
-                Color32::from_rgb(245, 158, 11),
-            )
+            (theme::ACCENT_DRIVE, theme::ACCENT_DRIVE_INK)
         };
         let mut open = true;
         egui::Area::new(egui::Id::new("rocky_safety_toast"))
-            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 16.0))
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                Vec2::new(-16.0, self.ui_metrics.top_bar_height + 10.0),
+            )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(fill)
-                    .stroke(Stroke::new(1.0, stroke))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .stroke(Stroke::new(1.2, stroke))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
                             ui.label(
                                 RichText::new(&toast.text)
                                     .strong()
-                                    .size(12.5)
+                                    .size(13.0)
                                     .color(Color32::WHITE),
                             );
-                            if toast.allow_reset && ui.button("Reset Upright → Teach").clicked() {
-                                self.manual_reset_upright_and_clear();
-                                open = false;
+                            if toast.allow_reset {
+                                let reset_btn = egui::Button::new(
+                                    RichText::new("Reset Upright → Teach")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(theme::INK_PRIMARY),
+                                )
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(0.0, 34.0))
+                                .corner_radius(CornerRadius::same(7));
+                                if ui.add(reset_btn).clicked() {
+                                    self.manual_reset_upright_and_clear();
+                                    open = false;
+                                }
                             }
-                            if ui.button("✕").clicked() {
+                            let close_btn = egui::Button::new(
+                                RichText::new("Dismiss")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_black_alpha(48))
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(0.0, 34.0))
+                            .corner_radius(CornerRadius::same(7));
+                            if ui.add(close_btn).clicked() {
                                 open = false;
                             }
                         });
@@ -714,7 +753,7 @@ impl RockyStudioApp {
         let ctx = ui.ctx().clone();
 
         if !self.theme_applied {
-            apply_rocky_theme(&ctx);
+            theme::apply_daylight_theme(&ctx);
             self.keymap_platform = craft_keymap::egui::platform(&ctx);
             self.keymap = build_rocky_keymap(self.keymap_platform);
             self.theme_applied = true;
@@ -897,15 +936,15 @@ impl RockyStudioApp {
         #[cfg(target_arch = "wasm32")]
         self.pump_mcp_bridge(&ctx);
 
-        // 4. Contextual Top Toolbar
+        // 4. Contextual Top Command Bar (Daylight paper-white with 1 px hairline divider)
         let top_h = self.ui_metrics.top_bar_height;
         egui::Panel::top("rocky_top_toolbar")
             .exact_size(top_h)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(13, 18, 26))
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 40, 56))),
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
             )
             .show(ui, |ui| {
                 self.render_top_toolbar(ui);
@@ -917,65 +956,70 @@ impl RockyStudioApp {
             .exact_size(status_h)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(12, 16, 23))
+                    .fill(theme::BG_CANVAS)
                     .inner_margin(egui::Margin::symmetric(12, 2))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50))),
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new(&self.model.status_message)
                             .size(11.5)
-                            .color(Color32::from_rgb(168, 184, 205)),
+                            .color(theme::INK_SECONDARY),
                     );
-                    // Honest control-rate indicator: achieved fixed ticks per
-                    // second, with an explicit warning when catch-up is capped.
                     if self.connected && viewport_size.x >= 560.0 {
                         let shortfall = self.sim_catchup_cap_hit || self.control_rate_hz < 190.0;
                         let color = if shortfall {
-                            Color32::from_rgb(251, 191, 36)
+                            theme::ACCENT_DRIVE
                         } else {
-                            Color32::from_rgb(74, 222, 128)
+                            theme::ACCENT_NOMINAL
                         };
                         let text = if self.sim_catchup_cap_hit {
                             format!(
-                                "CTRL {:.0} Hz  ·  CATCH-UP CAP (frames < 200 Hz)",
+                                "Ctrl {:.0} Hz · Catch-Up Cap",
                                 self.control_rate_hz
                             )
                         } else {
-                            format!("CTRL {:.0} Hz", self.control_rate_hz)
+                            format!("Ctrl {:.0} Hz", self.control_rate_hz)
                         };
-                        ui.label(RichText::new(text).size(11.0).color(color));
+                        ui.label(RichText::new(text).monospace().size(11.0).color(color));
                     }
                     if viewport_size.x >= 720.0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let screen_tag = match self.active_screen {
-                                AppScreen::Dashboard => "DASHBOARD",
-                                AppScreen::Control => "CONTROL",
-                                AppScreen::Config => "CONFIG & CAL",
+                                AppScreen::Dashboard => "Home",
+                                AppScreen::Control => match self.active_tool {
+                                    Some(t) => t.label(),
+                                    None => "Control",
+                                },
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "{screen_tag}  ·  {} ({} DoF)  ·  {}",
+                                    "{screen_tag} · {} ({} DoF) · {}",
                                     self.model.rig.robot_name,
                                     self.model.rig.joints.len(),
                                     self.ui_metrics.form_factor.badge()
                                 ))
                                 .size(11.0)
-                                .color(Color32::from_rgb(115, 132, 156)),
+                                .color(theme::INK_MUTED),
                             );
                         });
                     }
                 });
             });
 
-        // 6. Central Workspace: Dedicated 3-Screen Router (Dashboard | Control | Config & Calibration)
+        // 6. Adaptive Docked Tool Rail + Inspector Sheet (Control Screen only, docked before CentralPanel
+        //    so opening any workbench cleanly resizes and re-centers the 3D viewport instead of overlapping it)
+        if self.active_screen == AppScreen::Control {
+            self.render_control_tool_chrome(ui, viewport_size.y);
+        }
+
+        // 7. Central Workspace: 2-Screen Router (Home Dashboard | Unified Control)
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(11, 14, 20)))
+            .frame(egui::Frame::new().fill(theme::BG_CANVAS))
             .show(ui, |ui| match self.active_screen {
                 AppScreen::Dashboard => self.render_dashboard_screen(ui),
                 AppScreen::Control => self.render_control_screen(ui),
-                AppScreen::Config => self.render_config_screen(ui),
             });
 
         // Optional Calibration JSON import modal
@@ -1028,19 +1072,23 @@ impl RockyStudioApp {
                 egui::Order::Foreground,
                 ui.scope_id().with("rocky_drop_overlay"),
             ));
-            painter.rect_filled(screen_rect, 0.0, Color32::from_black_alpha(180));
+            painter.rect_filled(
+                screen_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(244, 246, 249, 232),
+            );
             painter.rect_stroke(
-                screen_rect.shrink(18.0),
-                CornerRadius::same(10),
-                Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                screen_rect.shrink(20.0),
+                CornerRadius::same(14),
+                Stroke::new(2.2, theme::ACCENT_PRIMARY),
                 egui::StrokeKind::Inside,
             );
             painter.text(
                 screen_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop .urdf / .xml / .zip robot file to parse & render in 3D Canvas",
+                "Drop .urdf / .xml / .zip robot file to load into 3D Studio",
                 egui::FontId::proportional(20.0),
-                Color32::from_rgb(224, 242, 254),
+                theme::INK_PRIMARY,
             );
         }
 
@@ -1383,33 +1431,6 @@ fn build_rocky_keymap(platform: craft_keymap::Platform) -> Keymap {
     Keymap::new(catalog, Scopes::new(), platform)
 }
 
-fn apply_rocky_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(13, 17, 25);
-    visuals.window_fill = Color32::from_rgb(17, 23, 33);
-    visuals.extreme_bg_color = Color32::from_rgb(9, 12, 18);
-    visuals.faint_bg_color = Color32::from_rgb(19, 25, 36);
-    visuals.selection.bg_fill = Color32::from_rgb(14, 116, 144);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(103, 232, 249));
-
-    let palette = WidgetPalette {
-        noninteractive: Color32::from_rgb(16, 22, 32),
-        inactive: Color32::from_rgb(24, 32, 46),
-        hovered: Color32::from_rgb(33, 45, 64),
-        active: Color32::from_rgb(14, 116, 144),
-        open: Color32::from_rgb(28, 38, 54),
-    };
-    palette.apply_to(
-        &mut visuals.widgets,
-        CornerRadius::same(5),
-        Stroke::new(1.0, Color32::from_rgb(218, 228, 242)),
-    );
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(34, 46, 64));
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(44, 58, 80));
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(56, 189, 248));
-
-    ctx.set_visuals(visuals);
-}
 
 #[cfg(test)]
 mod fall_recovery_tests {

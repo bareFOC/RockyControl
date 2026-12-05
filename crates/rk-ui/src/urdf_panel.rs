@@ -1,10 +1,10 @@
 //! URDF Upload, Kinematics Tree Inspector, Paste-XML Modal & MCU Onboard Model Sync UI.
 
-use egui::{Color32, CornerRadius, RichText, Stroke};
+use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use rk_model::{AssetBundle, ModelSource, UpAxis, samples};
 use rk_proto::{MODEL_CHUNK_BYTES, ModelFormat, ModelInfo, ModelRequest, ModelResponse};
 
-use crate::RockyStudioApp;
+use crate::{RockyStudioApp, theme};
 
 /// RP2350 Pico 2 reference flash capacity (4 MiB) for footprint budgeting readout.
 const RP2350_FLASH_BYTES: f32 = 4.0 * 1024.0 * 1024.0;
@@ -193,419 +193,406 @@ impl RockyStudioApp {
             self.model.rig.bounds_max[2] - self.model.rig.bounds_min[2],
         ];
 
-        // 1. URDF Upload & Sample Presets Card
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 24, 34))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 52, 72)))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("URDF Robot Loader (3D Canvas)")
-                                .strong()
-                                .size(13.0)
-                                .color(Color32::from_rgb(103, 232, 249)),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Upload a .urdf/.xml file or a .zip bundle with STL/OBJ meshes, or drag-and-drop directly onto the 3D canvas.",
-                            )
+        // 1. URDF Upload & Sample Presets
+        theme::section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_heading(ui, "URDF Robot Loader");
+            theme::muted_caption(
+                ui,
+                "Upload a .urdf/.xml file or .zip bundle with STL/OBJ meshes, or drag-and-drop onto the viewport.",
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let upload_btn = egui::Button::new(
+                    RichText::new("Upload .urdf / .zip")
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(theme::ACCENT_PRIMARY)
+                .stroke(Stroke::new(1.0, theme::ACCENT_PRIMARY_DARK))
+                .min_size(Vec2::new(0.0, 38.0))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(upload_btn).clicked() {
+                    if let Err(err) = self.saver.request_open_urdf_file() {
+                        self.model.status_message = err;
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Paste XML").size(12.5))
+                            .min_size(Vec2::new(0.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    self.paste_urdf_buf = self.model.bundle.urdf_xml.clone();
+                    self.show_paste_urdf_dialog = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Export .urdf").size(12.5))
+                            .min_size(Vec2::new(0.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    let fname = format!("{}.urdf", self.model.rig.robot_name);
+                    match self.saver.save_file(
+                        &fname,
+                        "application/xml",
+                        self.model.bundle.urdf_xml.as_bytes(),
+                    ) {
+                        Ok(msg) => self.model.status_message = msg,
+                        Err(err) => self.model.status_message = err,
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            theme::muted_caption(ui, "Quick Sample Robots");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Rocky Mk1").size(12.5))
+                            .min_size(Vec2::new(0.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    self.apply_loaded_bundle(AssetBundle::bundled_humanoid());
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Striker Biped (8 DoF)").size(12.5))
+                            .min_size(Vec2::new(0.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    match AssetBundle::from_sample(
+                        "Striker Biped Z-Up",
+                        samples::STRIKER_BIPED_ZUP_URDF,
+                    ) {
+                        Ok(b) => self.apply_loaded_bundle(b),
+                        Err(e) => self.model.status_message = e,
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Combat Arm (6 DoF)").size(12.5))
+                            .min_size(Vec2::new(0.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    match AssetBundle::from_sample("Combat Arm 6-DoF", samples::COMBAT_ARM_6DOF_URDF)
+                    {
+                        Ok(b) => self.apply_loaded_bundle(b),
+                        Err(e) => self.model.status_message = e,
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            egui::Grid::new("urdf_meta_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Robot")
                             .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                        ui.add_space(6.0);
-
-                        ui.horizontal_wrapped(|ui| {
-                            let upload_btn = egui::Button::new(
-                                RichText::new("Upload .urdf / .zip")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(14, 116, 144));
-                            if ui.add(upload_btn).clicked() {
-                                if let Err(err) = self.saver.request_open_urdf_file() {
-                                    self.model.status_message = err;
-                                }
-                            }
-                            if ui.button("Paste URDF XML").clicked() {
-                                self.paste_urdf_buf = self.model.bundle.urdf_xml.clone();
-                                self.show_paste_urdf_dialog = true;
-                            }
-                            if ui.button("Export Active .urdf").clicked() {
-                                let fname = format!("{}.urdf", self.model.rig.robot_name);
-                                match self.saver.save_file(
-                                    &fname,
-                                    "application/xml",
-                                    self.model.bundle.urdf_xml.as_bytes(),
-                                ) {
-                                    Ok(msg) => self.model.status_message = msg,
-                                    Err(err) => self.model.status_message = err,
-                                }
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Quick Sample Robots")
-                                .size(11.5)
-                                .color(Color32::from_rgb(156, 172, 194)),
-                        );
-                        let sample_h = 30.0;
-                        let sample_sz = 12.0;
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Rocky Mk1 (17 DoF)").size(sample_sz),
-                                    )
-                                    .min_size(egui::vec2(0.0, sample_h)),
-                                )
-                                .clicked()
-                            {
-                                self.apply_loaded_bundle(AssetBundle::bundled_humanoid());
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Striker Biped (8 DoF Z-Up)").size(sample_sz),
-                                    )
-                                    .min_size(egui::vec2(0.0, sample_h)),
-                                )
-                                .clicked()
-                            {
-                                match AssetBundle::from_sample(
-                                    "Striker Biped Z-Up",
-                                    samples::STRIKER_BIPED_ZUP_URDF,
-                                ) {
-                                    Ok(b) => self.apply_loaded_bundle(b),
-                                    Err(e) => self.model.status_message = e,
-                                }
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Combat Arm (6 DoF Prismatic)")
-                                            .size(sample_sz),
-                                    )
-                                    .min_size(egui::vec2(0.0, sample_h)),
-                                )
-                                .clicked()
-                            {
-                                match AssetBundle::from_sample(
-                                    "Combat Arm 6-DoF",
-                                    samples::COMBAT_ARM_6DOF_URDF,
-                                ) {
-                                    Ok(b) => self.apply_loaded_bundle(b),
-                                    Err(e) => self.model.status_message = e,
-                                }
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-
-                        egui::Grid::new("urdf_meta_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 3.0])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Robot")
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.label(
-                                    RichText::new(&self.model.rig.robot_name)
-                                        .monospace()
-                                        .strong()
-                                        .size(12.0),
-                                );
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Source")
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.label(RichText::new(&source_label).size(11.5));
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Topology")
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} links · {} movable DoF · {} visuals",
-                                        diag.total_links, diag.movable_joints, diag.visual_count
-                                    ))
-                                    .monospace()
-                                    .size(11.5),
-                                );
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Bounds (m)")
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "W {:.2} × H {:.2} × D {:.2}  ({})",
-                                        dims[0],
-                                        dims[1],
-                                        dims[2],
-                                        self.model.rig.up_axis.label()
-                                    ))
-                                    .monospace()
-                                    .size(11.5),
-                                );
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("URDF Size")
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                                let deflated_est = self
-                                    .model
-                                    .bundle
-                                    .to_deflated_urdf_bytes()
-                                    .map(|b| b.len())
-                                    .unwrap_or(diag.urdf_bytes);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.1} KB raw · {:.1} KB deflate · CRC32 {:#010x}",
-                                        diag.urdf_bytes as f32 / 1024.0,
-                                        deflated_est as f32 / 1024.0,
-                                        diag.crc32
-                                    ))
-                                    .monospace()
-                                    .size(11.5),
-                                );
-                                ui.end_row();
-                            });
-
-                        if !diag.missing_meshes.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Missing CAD meshes ({}): upload a .zip containing these STL/OBJ files:",
-                                    diag.missing_meshes.len()
-                                ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(251, 191, 36)),
-                            );
-                            for m in diag.missing_meshes.iter().take(4) {
-                                ui.label(
-                                    RichText::new(format!("  - {m}"))
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(254, 243, 199)),
-                                );
-                            }
-                        } else if !diag.resolved_meshes.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Loaded {} CAD mesh file(s) from archive.",
-                                    diag.resolved_meshes.len()
-                                ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(134, 239, 172)),
-                            );
-                        }
-                    });
-
-                ui.add_space(8.0);
-
-                // 2. MCU Onboard Kinematics Storage Card
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 24, 34))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 52, 72)))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("MCU Onboard Kinematics Storage (RP2350 / ESP32-P4 Flash)")
-                                .strong()
-                                .size(13.0)
-                                .color(Color32::from_rgb(134, 239, 172)),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Stores the URDF in MCU XIP flash (0 B SRAM) and streams 256 B COBS chunks on UDP :7778 / Sim so any Rocky Studio loads the robot model automatically.",
-                            )
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                        ui.add_space(6.0);
-
-                        if let Some(info) = self.mcu_sync.remote_info {
-                            let flash_pct = (info.total_bytes as f32 / RP2350_FLASH_BYTES) * 100.0;
-                            let chunks =
-                                (info.total_bytes as usize).div_ceil(MODEL_CHUNK_BYTES);
-                            let in_sync = matches!(
-                                self.model.bundle.source,
-                                ModelSource::McuFlash { crc32, .. } if crc32 == info.crc32
-                            ) || diag.crc32 == info.crc32;
-
-                            ui.label(
-                                RichText::new(format!(
-                                    "Flash Blob: '{}' · {} DoF · {} B ({:.3}% of 4 MB) · {} chunks",
-                                    info.name_str(),
-                                    info.joint_count,
-                                    info.total_bytes,
-                                    flash_pct,
-                                    chunks
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(Color32::from_rgb(212, 224, 240)),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Format: {} · CRC32: {:#010x} · {}",
-                                    info.format.label(),
-                                    info.crc32,
-                                    if in_sync {
-                                        "SYNCED WITH CANVAS"
-                                    } else {
-                                        "DIFFERS FROM CANVAS"
-                                    }
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(if in_sync {
-                                    Color32::from_rgb(134, 239, 172)
-                                } else {
-                                    Color32::from_rgb(251, 191, 36)
-                                }),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("MCU flash info not queried yet.")
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let pull_btn = egui::Button::new(
-                                RichText::new("Pull Model from MCU")
-                                    .strong()
-                                    .color(Color32::from_rgb(14, 18, 24)),
-                            )
-                            .fill(Color32::from_rgb(134, 239, 172));
-                            if ui.add_enabled(!self.mcu_sync.pulling, pull_btn).clicked() {
-                                self.start_pull_mcu_model();
-                            }
-                            if ui.button("Query MCU Info").clicked() {
-                                self.query_mcu_model_info();
-                            }
-                        });
-
-                        if self.transport.sim_faults().is_some() {
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Stage Active URDF to Sim MCU").clicked() {
-                                    self.stage_active_urdf_to_sim_mcu();
-                                }
-                                ui.checkbox(
-                                    &mut self.mcu_sync.stage_deflated,
-                                    "Deflate (~5x smaller)",
-                                );
-                            });
-                        }
-
-                        if self.mcu_sync.pulling {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::ProgressBar::new(self.mcu_sync.progress())
-                                    .text(format!(
-                                        "Downloading chunks ({} / {} B)",
-                                        self.mcu_sync.pull_buffer.len(),
-                                        self.mcu_sync
-                                            .pull_target_info
-                                            .map(|i| i.total_bytes)
-                                            .unwrap_or(0)
-                                    ))
-                                    .fill(Color32::from_rgb(56, 189, 248)),
-                            );
-                        } else if !self.mcu_sync.last_message.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(&self.mcu_sync.last_message)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                        }
-                    });
-
-                ui.add_space(8.0);
-
-                // 3. Parsed Kinematics Tree Inspector
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 24, 34))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 52, 72)))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Kinematics Chain ({} Links · {} Movable Joints)",
-                                self.model.rig.links.len(),
-                                self.model.rig.joints.len()
-                            ))
+                            .color(theme::INK_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(&self.model.rig.robot_name)
+                            .monospace()
                             .strong()
-                            .size(13.0)
-                            .color(Color32::from_rgb(226, 232, 240)),
-                        );
-                        ui.add_space(4.0);
+                            .size(12.0)
+                            .color(theme::INK_PRIMARY),
+                    );
+                    ui.end_row();
 
-                        for j in &self.model.rig.joints {
-                            let is_sel = self.model.selected_joint == j.index;
-                            let unit_range = if j.kind == rk_model::JointKind::Prismatic {
-                                format!("[{:.2}..{:.2} m]", j.default_min_rad, j.default_max_rad)
-                            } else {
-                                format!(
-                                    "[{:.0}°..{:.0}°]",
-                                    j.default_min_rad.to_degrees(),
-                                    j.default_max_rad.to_degrees()
-                                )
-                            };
-                            let text = format!(
-                                "#{:02} {} ({}) : {} -> {}  {}",
-                                j.index,
-                                j.name,
-                                j.kind.label(),
-                                j.parent_link,
-                                j.child_link,
-                                unit_range
-                            );
-                            if ui
-                                .selectable_label(
-                                    is_sel,
-                                    RichText::new(text).monospace().size(11.0),
-                                )
-                                .clicked()
-                            {
-                                self.model.selected_joint = j.index;
-                            }
-                        }
+                    ui.label(
+                        RichText::new("Source")
+                            .size(11.5)
+                            .color(theme::INK_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(&source_label)
+                            .size(11.5)
+                            .color(theme::INK_SECONDARY),
+                    );
+                    ui.end_row();
 
-                        if self.model.rig.joints.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "Static URDF (0 movable joints) — rendering fixed link visuals only.",
-                                )
-                                .size(11.5)
-                                .color(Color32::from_rgb(148, 163, 184)),
-                            );
+                    ui.label(
+                        RichText::new("Topology")
+                            .size(11.5)
+                            .color(theme::INK_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} links · {} movable DoF · {} visuals",
+                            diag.total_links, diag.movable_joints, diag.visual_count
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::INK_PRIMARY),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Bounds (m)")
+                            .size(11.5)
+                            .color(theme::INK_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "W {:.2} × H {:.2} × D {:.2} ({})",
+                            dims[0],
+                            dims[1],
+                            dims[2],
+                            self.model.rig.up_axis.label()
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::INK_PRIMARY),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("URDF Size")
+                            .size(11.5)
+                            .color(theme::INK_MUTED),
+                    );
+                    let deflated_est = self
+                        .model
+                        .bundle
+                        .to_deflated_urdf_bytes()
+                        .map(|b| b.len())
+                        .unwrap_or(diag.urdf_bytes);
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} KB raw · {:.1} KB deflate · CRC32 {:#010x}",
+                            diag.urdf_bytes as f32 / 1024.0,
+                            deflated_est as f32 / 1024.0,
+                            diag.crc32
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::INK_PRIMARY),
+                    );
+                    ui.end_row();
+                });
+
+            if !diag.missing_meshes.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Missing CAD meshes ({}): upload a .zip containing these STL/OBJ files:",
+                        diag.missing_meshes.len()
+                    ))
+                    .strong()
+                    .size(11.5)
+                    .color(theme::ACCENT_DRIVE_INK),
+                );
+                for m in diag.missing_meshes.iter().take(4) {
+                    ui.label(
+                        RichText::new(format!("  - {m}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::INK_SECONDARY),
+                    );
+                }
+            } else if !diag.resolved_meshes.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Loaded {} CAD mesh file(s) from archive.",
+                        diag.resolved_meshes.len()
+                    ))
+                    .size(11.5)
+                    .color(theme::ACCENT_NOMINAL),
+                );
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 2. MCU Onboard Kinematics Storage
+        theme::section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_heading(ui, "MCU Onboard Kinematics Flash");
+            theme::muted_caption(
+                ui,
+                "Streams 256 B COBS chunks from RP2350 / ESP32-P4 XIP flash so Rocky Studio loads the exact hardware model automatically.",
+            );
+            ui.add_space(6.0);
+
+            if let Some(info) = self.mcu_sync.remote_info {
+                let flash_pct = (info.total_bytes as f32 / RP2350_FLASH_BYTES) * 100.0;
+                let chunks = (info.total_bytes as usize).div_ceil(MODEL_CHUNK_BYTES);
+                let in_sync = matches!(
+                    self.model.bundle.source,
+                    ModelSource::McuFlash { crc32, .. } if crc32 == info.crc32
+                ) || diag.crc32 == info.crc32;
+
+                ui.label(
+                    RichText::new(format!(
+                        "'{}' · {} DoF · {} B ({:.3}% of 4 MB) · {} chunks",
+                        info.name_str(),
+                        info.joint_count,
+                        info.total_bytes,
+                        flash_pct,
+                        chunks
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(theme::INK_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} · CRC32 {:#010x} · {}",
+                        info.format.label(),
+                        info.crc32,
+                        if in_sync {
+                            "Synced with Canvas"
+                        } else {
+                            "Differs from Canvas"
                         }
-                    });
+                    ))
+                    .monospace()
+                    .strong()
+                    .size(11.0)
+                    .color(if in_sync {
+                        theme::ACCENT_NOMINAL
+                    } else {
+                        theme::ACCENT_DRIVE_INK
+                    }),
+                );
+            } else {
+                theme::muted_caption(ui, "MCU flash info not queried yet.");
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let pull_btn = egui::Button::new(
+                    RichText::new("Pull Model from MCU")
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(theme::ACCENT_NOMINAL)
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(0.0, 38.0))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add_enabled(!self.mcu_sync.pulling, pull_btn).clicked() {
+                    self.start_pull_mcu_model();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Query MCU Info").size(12.5))
+                            .min_size(Vec2::new(0.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    self.query_mcu_model_info();
+                }
+            });
+
+            if self.transport.sim_faults().is_some() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Stage Active URDF to Sim MCU").size(12.0))
+                                .min_size(Vec2::new(0.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        self.stage_active_urdf_to_sim_mcu();
+                    }
+                    ui.checkbox(&mut self.mcu_sync.stage_deflated, "Deflate (~5x smaller)");
+                });
+            }
+
+            if self.mcu_sync.pulling {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new(self.mcu_sync.progress())
+                        .desired_height(16.0)
+                        .text(format!(
+                            "Downloading chunks ({} / {} B)",
+                            self.mcu_sync.pull_buffer.len(),
+                            self.mcu_sync
+                                .pull_target_info
+                                .map(|i| i.total_bytes)
+                                .unwrap_or(0)
+                        ))
+                        .fill(theme::ACCENT_PRIMARY),
+                );
+            } else if !self.mcu_sync.last_message.is_empty() {
+                ui.add_space(4.0);
+                theme::muted_caption(ui, &self.mcu_sync.last_message);
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 3. Parsed Kinematics Tree Inspector
+        theme::section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Kinematics Chain ({} Links · {} Movable Joints)",
+                    self.model.rig.links.len(),
+                    self.model.rig.joints.len()
+                ))
+                .strong()
+                .size(13.5)
+                .color(theme::INK_PRIMARY),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                for j in &self.model.rig.joints {
+                    let is_sel = self.model.selected_joint == j.index;
+                    let unit_range = if j.kind == rk_model::JointKind::Prismatic {
+                        format!("[{:.2}..{:.2} m]", j.default_min_rad, j.default_max_rad)
+                    } else {
+                        format!(
+                            "[{:.0}°..{:.0}°]",
+                            j.default_min_rad.to_degrees(),
+                            j.default_max_rad.to_degrees()
+                        )
+                    };
+                    let text = format!(
+                        "#{:02} {} ({}) : {} → {} {}",
+                        j.index, j.name, j.kind.label(), j.parent_link, j.child_link, unit_range
+                    );
+                    let col = if is_sel {
+                        Color32::WHITE
+                    } else {
+                        theme::INK_PRIMARY
+                    };
+                    if ui
+                        .selectable_label(is_sel, RichText::new(text).monospace().size(11.0).color(col))
+                        .clicked()
+                    {
+                        self.model.selected_joint = j.index;
+                    }
+                }
+
+                if self.model.rig.joints.is_empty() {
+                    theme::muted_caption(
+                        ui,
+                        "Static URDF (0 movable joints) — rendering fixed link visuals only.",
+                    );
+                }
+            });
+        });
     }
 
     /// Modal window allowing quick paste/edit of URDF XML directly inside Rocky Studio.
@@ -623,14 +610,11 @@ impl RockyStudioApp {
             .default_width(560.0)
             .default_height(420.0)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Paste any valid URDF XML (<robot>...</robot>) to parse and render immediately in the 3D canvas:",
-                    )
-                    .size(12.0)
-                    .color(Color32::from_rgb(168, 184, 205)),
+                theme::muted_caption(
+                    ui,
+                    "Paste any valid URDF XML (<robot>...</robot>) to parse and render immediately in the 3D canvas:",
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.paste_urdf_buf)
@@ -639,7 +623,7 @@ impl RockyStudioApp {
                             .desired_width(f32::INFINITY),
                     );
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -648,13 +632,18 @@ impl RockyStudioApp {
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(Color32::from_rgb(14, 116, 144)),
+                            .fill(theme::ACCENT_PRIMARY)
+                            .min_size(Vec2::new(0.0, 40.0))
+                            .corner_radius(CornerRadius::same(8)),
                         )
                         .clicked()
                     {
                         load_clicked = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(Vec2::new(82.0, 40.0)))
+                        .clicked()
+                    {
                         cancel_clicked = true;
                     }
                 });

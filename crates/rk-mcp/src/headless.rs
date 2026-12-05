@@ -147,6 +147,7 @@ impl McpHost for HeadlessHost {
                 );
                 self.transport = Box::new(sim);
                 self.connected = true;
+                self.screen = "control";
                 self.step_ticks(2, 0.01);
                 Ok("Connected to Simulated Rocky MCU Twin in safe Teach mode.".to_string())
             }
@@ -156,6 +157,7 @@ impl McpHost for HeadlessHost {
                     .map_err(|e| format!("USB-Net UDP bind failed: {e}"))?;
                 self.transport = Box::new(udp);
                 self.connected = true;
+                self.screen = "control";
                 Ok("Connected RP2350 USB-Net UDP -> 10.42.0.2:7777 (Teach mode).".to_string())
             }
             _ => Err(format!("Transport '{}' is not available in this build.", kind.label())),
@@ -203,7 +205,6 @@ impl McpHost for HeadlessHost {
         self.screen = match screen {
             "dashboard" => "dashboard",
             "control" => "control",
-            "config" => "config",
             other => return Err(format!("unknown screen `{other}`")),
         };
         Ok(())

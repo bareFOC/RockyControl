@@ -573,7 +573,6 @@ impl McpHost for RockyStudioApp {
         match self.active_screen {
             AppScreen::Dashboard => "dashboard",
             AppScreen::Control => "control",
-            AppScreen::Config => "config",
         }
     }
 
@@ -581,12 +580,11 @@ impl McpHost for RockyStudioApp {
         let target = match screen {
             "dashboard" => AppScreen::Dashboard,
             "control" => AppScreen::Control,
-            "config" => AppScreen::Config,
             other => return Err(format!("unknown screen `{other}`")),
         };
         if target != AppScreen::Dashboard && !self.connected {
             return Err(
-                "Connect to a robot first via robot_connect before navigating to Control or Config."
+                "Connect to a robot first via robot_connect before navigating to Control."
                     .to_string(),
             );
         }
