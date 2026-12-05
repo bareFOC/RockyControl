@@ -42,13 +42,9 @@ pub struct UiMetrics {
     pub scroll_bar_width: f32,
     pub compact_toolbar: bool,
     pub viewport_pick_scale: f32,
-    /// Width of the right-edge Tool Rail in Landscape mode.
-    pub tool_rail_width: f32,
-    /// Height of the bottom thumb Tool Bar in Portrait mode.
-    pub bottom_rail_height: f32,
-    /// Width of the collapsible docked side sheet in Landscape mode.
+    /// Width of the unified collapsible Tools Drawer in Landscape mode.
     pub side_sheet_width: f32,
-    /// Diameter of the circular touch Walk Pad joystick.
+    /// Diameter of the circular touch Walk Joystick in Game Control mode.
     pub walk_pad_diam: f32,
 }
 
@@ -63,42 +59,38 @@ impl UiMetrics {
             Self {
                 form_factor: FormFactor::Portrait,
                 top_bar_height: 56.0,
-                status_bar_height: 26.0,
+                status_bar_height: 24.0,
                 min_button_height: 44.0,
-                estop_size: Vec2::new(104.0, 44.0),
-                authority_btn_height: 44.0,
+                estop_size: Vec2::new(96.0, 42.0),
+                authority_btn_height: 42.0,
                 slider_rail_height: 16.0,
-                slider_width: 180.0,
-                button_padding: Vec2::new(14.0, 9.0),
-                item_spacing: Vec2::new(10.0, 10.0),
-                scroll_bar_width: 13.0,
+                slider_width: 140.0,
+                button_padding: Vec2::new(12.0, 8.0),
+                item_spacing: Vec2::new(9.0, 9.0),
+                scroll_bar_width: 12.0,
                 compact_toolbar: true,
                 viewport_pick_scale: 1.55,
-                tool_rail_width: 66.0,
-                bottom_rail_height: 60.0,
-                side_sheet_width: (w - 24.0).min(380.0),
+                side_sheet_width: (w - 20.0).min(420.0),
                 walk_pad_diam: 120.0,
             }
         } else {
-            let side_sheet_width = (w * 0.31).clamp(320.0, 388.0);
+            let side_sheet_width = (w * 0.35).clamp(328.0, 420.0);
             Self {
                 form_factor: FormFactor::Landscape,
                 top_bar_height: 54.0,
                 status_bar_height: 24.0,
                 min_button_height: 42.0,
-                estop_size: Vec2::new(if compact { 112.0 } else { 142.0 }, 42.0),
+                estop_size: Vec2::new(if compact { 108.0 } else { 136.0 }, 42.0),
                 authority_btn_height: 40.0,
                 slider_rail_height: 15.0,
-                slider_width: 170.0,
-                button_padding: Vec2::new(13.0, 8.0),
+                slider_width: 148.0,
+                button_padding: Vec2::new(12.0, 8.0),
                 item_spacing: Vec2::new(9.0, 8.0),
                 scroll_bar_width: 12.0,
                 compact_toolbar: compact,
                 viewport_pick_scale: 1.35,
-                tool_rail_width: 68.0,
-                bottom_rail_height: 58.0,
                 side_sheet_width,
-                walk_pad_diam: if compact { 120.0 } else { 132.0 },
+                walk_pad_diam: if compact { 126.0 } else { 142.0 },
             }
         }
     }

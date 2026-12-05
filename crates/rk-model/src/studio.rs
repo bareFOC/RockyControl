@@ -22,7 +22,7 @@ impl KinematicRig {
     pub fn pose_from_overrides(&self, overrides: &[(&str, f32)]) -> [f32; MAX_JOINTS] {
         let mut arr = self.default_pose();
         for (name, val) in overrides {
-            if let Some(j) = self.joints.iter().find(|jm| jm.name == *name) {
+            if let Some(j) = self.find_joint_with_alias(name) {
                 arr[j.index] = val.clamp(j.default_min_rad, j.default_max_rad);
             }
         }

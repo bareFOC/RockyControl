@@ -9,7 +9,7 @@ use rk_proto::{HEAT_TINT_THRESHOLD_MA, MAX_JOINTS, RATED_CURRENT_MA};
 use three_d::{
     AmbientLight, Blend, Camera, ClearState, ColorMaterial, Context, CpuMaterial, CpuMesh, Cull,
     DepthTest, DirectionalLight, Gm, Mat4, Mesh, Object, PhysicalMaterial, RenderStates,
-    RenderTarget, ScissorBox, Srgba, Viewport, WriteMask, degrees, vec3,
+    RenderTarget, ScissorBox, Srgba, Viewport, WriteMask, degrees, radians, vec3,
 };
 
 use crate::camera::OrbitState;
@@ -36,6 +36,11 @@ pub struct ViewportFrameData {
     /// telemetry. Applied as a root transform after the body tilt so the robot
     /// visibly moves across the world-fixed floor grid while walking.
     pub world_offset: [f32; 3],
+    /// Live robot world yaw heading (radians, CCW from above). Because the robot
+    /// itself stays locked facing Front (`+Z`) in Control UI world coordinates,
+    /// the arena floor ring and heading markings rotate by `-heading_yaw_rad`
+    /// beneath the robot so turning is unmistakably clear.
+    pub heading_yaw_rad: f32,
 }
 
 /// Composes the world root translation *after* the tilt/body transform.
@@ -83,11 +88,11 @@ impl SceneResources {
         let joint_markers = build_joint_marker_pool(&td_ctx, MAX_JOINTS);
         let floor_grid = build_floor_grid(&td_ctx);
 
-        // Grounding studio platform disc under the robot (cylinder axis +X -> rotate +90 deg Z to +Y)
-        let mut disc_cpu = CpuMesh::cylinder(48);
+        // Grounding Robo-One arena mat disc under the robot (cylinder axis +X -> rotate +90 deg Z to +Y)
+        let mut disc_cpu = CpuMesh::cylinder(64);
         let disc_mat = Mat4::from_translation(vec3(0.0, -0.014, 0.0))
             * Mat4::from_angle_z(degrees(90.0))
-            * Mat4::from_nonuniform_scale(0.012, 0.85, 0.85);
+            * Mat4::from_nonuniform_scale(0.012, 0.94, 0.94);
         disc_cpu.transform(disc_mat).ok();
         disc_cpu.compute_normals();
         let floor_plate = Gm::new(
@@ -95,8 +100,8 @@ impl SceneResources {
             PhysicalMaterial::new_opaque(
                 &td_ctx,
                 &CpuMaterial {
-                    albedo: Srgba::new(220, 227, 236, 255),
-                    roughness: 0.85,
+                    albedo: Srgba::new(224, 230, 238, 255),
+                    roughness: 0.86,
                     metallic: 0.04,
                     ..Default::default()
                 },
@@ -159,15 +164,20 @@ impl SceneResources {
             frame.world_offset,
         ));
 
-        // Keep the studio floor grid centred under the robot. Only the horizontal
-        // world offset is applied: the grid stays on the ground plane (y = 0) and
-        // simply follows the robot's x/z translation, so walking never slides the
-        // robot off its reference grid.
-        let grid_translation =
-            Mat4::from_translation(vec3(frame.world_offset[0], 0.0, frame.world_offset[2]));
-        self.floor_plate.set_transformation(grid_translation);
+        // Keep the Robo-One competition arena floor centered beneath the robot
+        // on y = 0 and rotate it by `-heading_yaw_rad` around +Y so turning the
+        // robot visibly rotates the arena ring while Rocky stays locked facing Front (+Z).
+        let heading = if frame.heading_yaw_rad.is_finite() {
+            frame.heading_yaw_rad
+        } else {
+            0.0
+        };
+        let floor_transform =
+            Mat4::from_translation(vec3(frame.world_offset[0], 0.0, frame.world_offset[2]))
+                * Mat4::from_angle_y(radians(-heading));
+        self.floor_plate.set_transformation(floor_transform);
         for line in &mut self.floor_grid {
-            line.set_transformation(grid_translation);
+            line.set_transformation(floor_transform);
         }
 
         // Update solid measured transforms + current heat-tinting + selection highlight
@@ -597,14 +607,35 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
     let grid_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
-            albedo: Srgba::new(186, 198, 214, 255),
+            albedo: Srgba::new(194, 205, 220, 255),
+            ..Default::default()
+        },
+    );
+    let ring_outer_mat = ColorMaterial::new_opaque(
+        ctx,
+        &CpuMaterial {
+            albedo: Srgba::new(15, 118, 178, 255),
+            ..Default::default()
+        },
+    );
+    let ring_inner_mat = ColorMaterial::new_opaque(
+        ctx,
+        &CpuMaterial {
+            albedo: Srgba::new(148, 163, 184, 255),
+            ..Default::default()
+        },
+    );
+    let north_mat = ColorMaterial::new_opaque(
+        ctx,
+        &CpuMaterial {
+            albedo: Srgba::new(234, 88, 12, 255),
             ..Default::default()
         },
     );
     let x_axis_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
-            albedo: Srgba::new(220, 38, 38, 255),
+            albedo: Srgba::new(210, 82, 82, 255),
             ..Default::default()
         },
     );
@@ -616,16 +647,17 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
         },
     );
 
+    // Subtle studio reference grid
     for i in -count..=count {
         let offset = i as f32 * step;
         let is_origin = i == 0;
-        let thickness = if is_origin { 0.004 } else { 0.0018 };
+        let thickness = if is_origin { 0.0032 } else { 0.0014 };
 
         // Line parallel to X
         let mut lx = CpuMesh::cube();
         let _ = lx.transform(
-            Mat4::from_translation(vec3(0.0, 0.001, offset))
-                * Mat4::from_nonuniform_scale(half, 0.001, thickness),
+            Mat4::from_translation(vec3(0.0, 0.0008, offset))
+                * Mat4::from_nonuniform_scale(half, 0.0008, thickness),
         );
         lines.push(Gm::new(
             Mesh::new(ctx, &lx),
@@ -639,8 +671,8 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
         // Line parallel to Z
         let mut lz = CpuMesh::cube();
         let _ = lz.transform(
-            Mat4::from_translation(vec3(offset, 0.001, 0.0))
-                * Mat4::from_nonuniform_scale(thickness, 0.001, half),
+            Mat4::from_translation(vec3(offset, 0.0008, 0.0))
+                * Mat4::from_nonuniform_scale(thickness, 0.0008, half),
         );
         lines.push(Gm::new(
             Mesh::new(ctx, &lz),
@@ -651,6 +683,52 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
             },
         ));
     }
+
+    // Robo-One competition outer boundary ring (r = 0.88) & inner stance circle (r = 0.34)
+    let mut push_ring = |radius: f32, half_width: f32, segments: usize, mat: &ColorMaterial| {
+        let seg_len = std::f32::consts::TAU * radius / segments as f32;
+        for s in 0..segments {
+            let a0 = (s as f32 + 0.5) * std::f32::consts::TAU / segments as f32;
+            let cx = radius * a0.sin();
+            let cz = radius * a0.cos();
+            let mut seg = CpuMesh::cube();
+            let _ = seg.transform(
+                Mat4::from_translation(vec3(cx, 0.0018, cz))
+                    * Mat4::from_angle_y(radians(a0))
+                    * Mat4::from_nonuniform_scale(seg_len * 0.54, 0.0012, half_width),
+            );
+            lines.push(Gm::new(Mesh::new(ctx, &seg), mat.clone()));
+        }
+    };
+    push_ring(0.88, 0.012, 48, &ring_outer_mat);
+    push_ring(0.34, 0.0045, 36, &ring_inner_mat);
+
+    // 8 radial heading ticks around the competition ring; +Z (0 deg) is highlighted in arena orange
+    for k in 0..8 {
+        let angle = k as f32 * std::f32::consts::FRAC_PI_4;
+        let is_cardinal = k % 2 == 0;
+        let is_front = k == 0;
+        let r_mid = if is_front { 0.80 } else if is_cardinal { 0.82 } else { 0.84 };
+        let half_len = if is_front { 0.075 } else if is_cardinal { 0.055 } else { 0.032 };
+        let half_w = if is_front { 0.015 } else if is_cardinal { 0.009 } else { 0.005 };
+        let cx = r_mid * angle.sin();
+        let cz = r_mid * angle.cos();
+        let mut tick = CpuMesh::cube();
+        let _ = tick.transform(
+            Mat4::from_translation(vec3(cx, 0.0024, cz))
+                * Mat4::from_angle_y(radians(angle))
+                * Mat4::from_nonuniform_scale(half_w, 0.0015, half_len),
+        );
+        lines.push(Gm::new(
+            Mesh::new(ctx, &tick),
+            if is_front {
+                north_mat.clone()
+            } else {
+                ring_outer_mat.clone()
+            },
+        ));
+    }
+
     lines
 }
 

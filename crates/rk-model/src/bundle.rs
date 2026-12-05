@@ -69,6 +69,7 @@ impl AssetBundle {
     pub fn bundled_humanoid() -> Self {
         let mut bundle = Self::from_bytes("humanoid_bundle.zip", BUNDLED_HUMANOID_ZIP)
             .expect("bundled humanoid_bundle.zip must be valid");
+        bundle.urdf_xml = BUNDLED_URDF_XML.to_string();
         bundle.source = ModelSource::Bundled;
         bundle
     }

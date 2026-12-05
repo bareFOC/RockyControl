@@ -1512,8 +1512,8 @@ impl SimulatedServoPlant {
         let walking = self.walk_cmd.walk_enabled
             && (self.walk_cmd.vx.abs() + self.walk_cmd.vy.abs() + self.walk_cmd.yaw_rate.abs())
                 > 0.04_f32;
-        let catch_stepping =
-            self.last_balance.uvc_phase == rk_proto::uvc_phase::ACTIVE_CATCH_STEP;
+        let catch_stepping = self.last_balance.uvc_phase == rk_proto::uvc_phase::ACTIVE_CATCH_STEP
+            || self.last_balance.uvc_phase == rk_proto::uvc_phase::WALKING;
         let support = (self.last_balance.support_foot & 1) as usize;
         if (walking || catch_stepping) && support != self.last_support_foot as usize {
             self.last_support_foot = support as u8;
@@ -2496,13 +2496,8 @@ impl WalkQualityRecorder {
         if telem.estimator.foot_margin_m < 0.0_f32 {
             self.margin_negative_ticks += 1;
         }
-        // `uvc_phase` has no distinct WALKING wire code (rk-proto is not owned
-        // by this phase), so steady walking reports ACTIVE_CATCH_STEP. Discriminate
-        // genuine disturbance catch steps with `walk_active` + the reach margin
-        // instead of counting every walking tick as a catch step.
-        if telem.balance.uvc_phase == rk_proto::uvc_phase::ACTIVE_CATCH_STEP
-            && (!telem.balance.walk_active || telem.estimator.foot_margin_m < 0.0_f32)
-        {
+        // Genuine disturbance catch steps report ACTIVE_CATCH_STEP; steady walking reports WALKING.
+        if telem.balance.uvc_phase == rk_proto::uvc_phase::ACTIVE_CATCH_STEP {
             self.catch_step_ticks += 1;
         }
     }

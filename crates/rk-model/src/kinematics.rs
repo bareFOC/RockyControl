@@ -26,13 +26,21 @@ impl UpAxis {
     }
 
     /// Root rotation aligning the URDF frame into the Y-up 3D viewport frame.
+    ///
+    /// For standard ROS Z-Up (`+X` forward, `+Y` left, `+Z` up), maps:
+    /// - URDF `+X` (front) -> Viewport `+Z` (Front camera side)
+    /// - URDF `+Y` (left)  -> Viewport `+X` (viewer's right when facing Front)
+    /// - URDF `+Z` (up)    -> Viewport `+Y` (world vertical up)
     pub fn root_rotation(self) -> UnitQuaternion<f32> {
         match self {
             Self::YUp => UnitQuaternion::identity(),
-            Self::ZUp => UnitQuaternion::from_axis_angle(
-                &Vector3::x_axis(),
-                -std::f32::consts::FRAC_PI_2,
-            ),
+            Self::ZUp => {
+                UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -std::f32::consts::FRAC_PI_2)
+                    * UnitQuaternion::from_axis_angle(
+                        &Vector3::x_axis(),
+                        -std::f32::consts::FRAC_PI_2,
+                    )
+            }
         }
     }
 }
@@ -775,6 +783,25 @@ impl KinematicRig {
         }
         pose
     }
+
+    /// Resolves a joint by exact URDF name or canonical limb alias (e.g. `l_knee_pitch` -> `l_knee_upper`).
+    pub fn find_joint_with_alias(&self, name: &str) -> Option<&JointMeta> {
+        if let Some(j) = self.joints.iter().find(|jm| jm.name == name) {
+            return Some(j);
+        }
+        let alias = match name {
+            "l_knee_pitch" => Some("l_knee_upper"),
+            "r_knee_pitch" => Some("r_knee_upper"),
+            "l_elbow_pitch" => Some("l_elbow_upper"),
+            "r_elbow_pitch" => Some("r_elbow_upper"),
+            "l_knee_upper" => Some("l_knee_pitch"),
+            "r_knee_upper" => Some("r_knee_pitch"),
+            "l_elbow_upper" => Some("l_elbow_pitch"),
+            "r_elbow_upper" => Some("r_elbow_pitch"),
+            _ => None,
+        };
+        alias.and_then(|alt| self.joints.iter().find(|jm| jm.name == alt))
+    }
 }
 
 /// Automatically detects whether a URDF was authored in standard ROS Z-Up or Y-Up.
@@ -850,17 +877,50 @@ fn prettify_joint_name(name: &str) -> String {
 
 fn default_stance_angle(name: &str) -> f32 {
     match name {
-        "l_shoulder_pitch" | "r_shoulder_pitch" => -0.22,
-        "l_shoulder_roll" => 0.14,
-        "r_shoulder_roll" => -0.14,
-        "l_elbow_pitch" | "r_elbow_pitch" => -0.52,
-        "l_hip_pitch" | "r_hip_pitch" => -0.22,
-        "l_hip_roll" => 0.04,
-        "r_hip_roll" => -0.04,
-        "l_knee_pitch" | "r_knee_pitch" => 0.44,
-        "l_ankle_pitch" | "r_ankle_pitch" => -0.22,
-        "l_ankle_roll" => -0.04,
-        "r_ankle_roll" => 0.04,
+        "l_shoulder_pitch" | "r_shoulder_pitch" => -0.14,
+        "l_shoulder_roll" => 0.12,
+        "r_shoulder_roll" => -0.12,
+        // Coupled elbow/knee upper hinges are doubled in `KinematicRig::from_urdf_xml` when a mimic
+        // follower is present, so half-angles here yield the exact natural total bend.
+        "l_elbow_pitch" | "r_elbow_pitch" => -0.36,
+        "l_elbow_upper" | "r_elbow_upper" => -0.18,
+        "l_hip_pitch" | "r_hip_pitch" => -0.15,
+        "l_hip_roll" => 0.03,
+        "r_hip_roll" => -0.03,
+        "l_knee_pitch" | "r_knee_pitch" => 0.30,
+        "l_knee_upper" | "r_knee_upper" => 0.15,
+        "l_ankle_pitch" | "r_ankle_pitch" => -0.15,
+        "l_ankle_roll" => -0.03,
+        "r_ankle_roll" => 0.03,
         _ => 0.0,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AssetBundle;
+
+    #[test]
+    fn zup_root_rotation_faces_viewport_front_plus_z() {
+        let rot = UpAxis::ZUp.root_rotation();
+        let fwd = rot * Vector3::x();
+        let left = rot * Vector3::y();
+        let up = rot * Vector3::z();
+
+        assert!((fwd - Vector3::z()).norm() < 1e-5, "URDF +X forward must map to viewport +Z Front, got {fwd:?}");
+        assert!((left - Vector3::x()).norm() < 1e-5, "URDF +Y left must map to viewport +X, got {left:?}");
+        assert!((up - Vector3::y()).norm() < 1e-5, "URDF +Z up must map to viewport +Y, got {up:?}");
+    }
+
+    #[test]
+    fn bundled_humanoid_resolves_knee_and_elbow_aliases() {
+        let bundle = AssetBundle::bundled_humanoid();
+        let rig = KinematicRig::from_urdf_xml(&bundle.urdf_xml).expect("bundled humanoid URDF parses");
+        assert!(rig.find_joint_with_alias("l_knee_pitch").is_some());
+        assert!(rig.find_joint_with_alias("r_knee_pitch").is_some());
+        assert!(rig.find_joint_with_alias("l_elbow_pitch").is_some());
+        assert!(rig.find_joint_with_alias("r_elbow_pitch").is_some());
+    }
+}
+

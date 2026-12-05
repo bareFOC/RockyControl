@@ -399,6 +399,8 @@ impl RockyStudioApp {
                             imu_available: telem.imu.available,
                             imu_pitch_rad: telem.imu.pitch_rad,
                             imu_roll_rad: telem.imu.roll_rad,
+                            imu_yaw_rad: telem.imu.yaw_rad,
+                            front_lock: true,
                             fall_event_active: self.fall_event_active
                                 || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
                                     && telem.imu.available),

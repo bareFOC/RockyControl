@@ -141,6 +141,16 @@ impl ControlTool {
         }
     }
 
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Joints => "Joints",
+            Self::Actions => "Moves",
+            Self::Tune => "Tune",
+            Self::Telemetry => "Tele",
+            Self::Setup => "Setup",
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::Joints => "Joint Calibration & Direct Pose",
@@ -258,9 +268,14 @@ pub struct RockyStudioApp {
     pub viewport: HumanoidViewport,
     pub connected: bool,
     pub active_screen: AppScreen,
-    /// Active docked workbench inside the Control screen (`None` = Clean Pilot View).
+    /// Active workbench inside the collapsible Control Tools Drawer (`None` = Clean Robo-One Game HUD).
     pub active_tool: Option<ControlTool>,
-    /// Whether the 3D orientation ViewCube is displayed in the Control viewport.
+    /// Last opened workbench tab so toggling the top-bar Tools button re-opens the user's tab.
+    pub last_tool: ControlTool,
+    /// When true, locks the Control viewport squarely to Front (`+Z`) so the robot always faces Front
+    /// even while turning (rotating the arena floor & compass dial instead).
+    pub front_lock: bool,
+    /// Whether the 3D orientation ViewCube is displayed when `front_lock` is disabled.
     pub show_view_cube: bool,
     pub(crate) action_category_filter: ActionCategoryFilter,
     pub push_strength: PushStrength,
@@ -343,7 +358,8 @@ impl RockyStudioApp {
         let gilrs = gilrs::Gilrs::new().ok();
 
         let mut viewport = HumanoidViewport::new();
-        viewport.fit_to_rig(&model.rig);
+        viewport.apply_preset_for_rig(rk_viewport::CameraPreset::Front, &model.rig);
+        viewport.orbit.apply_preset(rk_viewport::CameraPreset::Front);
 
         let default_metrics = UiMetrics::resolve(Vec2::new(1440.0, 900.0));
 
@@ -354,6 +370,8 @@ impl RockyStudioApp {
             connected: false,
             active_screen: AppScreen::Dashboard,
             active_tool: None,
+            last_tool: ControlTool::Tune,
+            front_lock: true,
             show_view_cube: true,
             action_category_filter: ActionCategoryFilter::All,
             push_strength: PushStrength::Shove,
@@ -446,7 +464,12 @@ impl RockyStudioApp {
                     self.model.ingest_telemetry(telem);
                 }
                 self.control_rate_hz = self.transport.stats().packet_rate_hz;
-                self.viewport.fit_to_rig(&self.model.rig);
+                self.front_lock = true;
+                self.viewport
+                    .apply_preset_for_rig(rk_viewport::CameraPreset::Front, &self.model.rig);
+                self.viewport
+                    .orbit
+                    .apply_preset(rk_viewport::CameraPreset::Front);
                 self.active_screen = AppScreen::Control;
                 self.active_tool = None;
                 self.model.status_message =
@@ -459,6 +482,14 @@ impl RockyStudioApp {
                         self.transport = Box::new(udp);
                         self.connected = true;
                         self.query_mcu_model_info();
+                        self.front_lock = true;
+                        self.viewport.apply_preset_for_rig(
+                            rk_viewport::CameraPreset::Front,
+                            &self.model.rig,
+                        );
+                        self.viewport
+                            .orbit
+                            .apply_preset(rk_viewport::CameraPreset::Front);
                         self.active_screen = AppScreen::Control;
                         self.active_tool = None;
                         self.model.status_message =
@@ -1008,13 +1039,9 @@ impl RockyStudioApp {
                 });
             });
 
-        // 6. Adaptive Docked Tool Rail + Inspector Sheet (Control Screen only, docked before CentralPanel
-        //    so opening any workbench cleanly resizes and re-centers the 3D viewport instead of overlapping it)
-        if self.active_screen == AppScreen::Control {
-            self.render_control_tool_chrome(ui, viewport_size.y);
-        }
-
-        // 7. Central Workspace: 2-Screen Router (Home Dashboard | Unified Control)
+        // 6. Full-bleed Central Workspace: 2-Screen Router (Home Dashboard | Robo-One Game Control)
+        //    The unified collapsible Tools Drawer renders as a clean non-crushing overlay inside
+        //    `render_control_screen` so the 3D arena never clips or collides on tablets.
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_CANVAS))
             .show(ui, |ui| match self.active_screen {

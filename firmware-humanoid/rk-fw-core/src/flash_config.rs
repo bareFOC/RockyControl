@@ -8,11 +8,11 @@ use rk_control::{DirectServoKernel, JointCalibration};
 use rk_proto::{BalanceGains, ImpactWireConfig, MAX_JOINTS, UvcGaitConfig, crc32};
 
 pub const FLASH_CONFIG_MAGIC: [u8; 4] = *b"RKCF";
-pub const FLASH_CONFIG_VERSION: u16 = 1;
+pub const FLASH_CONFIG_VERSION: u16 = 2;
 pub const FLASH_SECTOR_BYTES: usize = 4096;
 /// Fixed serialized payload size before the 4-byte trailing CRC-32.
-/// 8 (header) + 36 * 21 (calibration) + 56 (BalanceGains) + 40 (UvcGaitConfig) + 26 (ImpactWireConfig) = 886
-pub const FLASH_PAYLOAD_BYTES: usize = 8 + MAX_JOINTS * 21 + 14 * 4 + 10 * 4 + 26;
+/// 8 (header) + 36 * 21 (calibration) + 56 (BalanceGains) + 64 (UvcGaitConfig) + 26 (ImpactWireConfig) = 910
+pub const FLASH_PAYLOAD_BYTES: usize = 8 + MAX_JOINTS * 21 + 14 * 4 + 16 * 4 + 26;
 pub const FLASH_RECORD_BYTES: usize = FLASH_PAYLOAD_BYTES + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,6 +88,12 @@ impl PersistedConfig {
             u.toe_push_off_gain,
             u.waist_balance_gain,
             u.arm_swing_gain,
+            u.double_support_ratio,
+            u.heel_strike_rad,
+            u.toe_off_rad,
+            u.vertical_vault_m,
+            u.elbow_swing_gain,
+            u.head_stabilize_gain,
         ] {
             w.write_f32(f);
         }
@@ -179,6 +185,12 @@ impl PersistedConfig {
             toe_push_off_gain: r.read_finite_f32()?,
             waist_balance_gain: r.read_finite_f32()?,
             arm_swing_gain: r.read_finite_f32()?,
+            double_support_ratio: r.read_finite_f32()?,
+            heel_strike_rad: r.read_finite_f32()?,
+            toe_off_rad: r.read_finite_f32()?,
+            vertical_vault_m: r.read_finite_f32()?,
+            elbow_swing_gain: r.read_finite_f32()?,
+            head_stabilize_gain: r.read_finite_f32()?,
         };
 
         let impact = ImpactWireConfig {

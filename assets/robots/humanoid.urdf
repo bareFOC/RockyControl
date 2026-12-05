@@ -1285,7 +1285,7 @@
     <child link="Lower_Forearm_Left_1" />
     <axis xyz="0.0 1.0 0.0" />
     <limit upper="0.0" lower="-1.48353" effort="100" velocity="100" />
-    <mimic joint="l_elbow_upper" multiplier="-1.0" offset="0.0" />
+    <mimic joint="l_elbow_upper" multiplier="1.0" offset="0.0" />
   </joint>
   <joint name="l_forearm_to_hand" type="fixed">
     <origin xyz="0 0 -0.05" rpy="0 0 0" />

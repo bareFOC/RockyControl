@@ -77,7 +77,8 @@ pub const MAX_COBS_FRAME_BYTES: usize = 1024;
 /// and the matching `estimator_valid::WORLD` validity bit (viewport + gait HUD).
 /// v7 widens `MAX_JOINTS` to 36 and `torque_mask` to `u64` for 28-DoF humanoid profiles.
 /// v8 adds runtime tuning `ConfigCmd` variants (`SetUvcGait`, `SetActuatorLimits`, `SetImpactConfig`).
-pub const PROTOCOL_VERSION: u16 = 8;
+/// v9 adds `uvc_phase::WALKING` and natural human-like gait parameters on [`UvcGaitConfig`].
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const MODEL_CHUNK_BYTES: usize = 256;
 pub const MAX_MODEL_NAME_BYTES: usize = 32;
 pub const MAX_MODEL_COBS_FRAME_BYTES: usize = 384;
@@ -376,7 +377,7 @@ impl Default for WalkCmd {
             vx: 0.0,
             vy: 0.0,
             yaw_rate: 0.0,
-            stance_crouch: 0.30,
+            stance_crouch: 0.12,
             step_height: 0.55,
             cadence_hz: 1.55,
             running: RunningConfig::default(),
@@ -530,6 +531,7 @@ pub mod uvc_phase {
     pub const RETURN_TO_NEUTRAL: u8 = 6;
     pub const RECOVERY_SETTLE: u8 = 7;
     pub const FALL_TUCK: u8 = 8;
+    pub const WALKING: u8 = 9;
 
     pub const fn label(phase: u8) -> &'static str {
         match phase {
@@ -542,6 +544,7 @@ pub mod uvc_phase {
             RETURN_TO_NEUTRAL => "RETURN",
             RECOVERY_SETTLE => "RECOVER",
             FALL_TUCK => "TUCK",
+            WALKING => "WALK",
             _ => "UNKNOWN",
         }
     }
@@ -596,7 +599,7 @@ pub struct BalanceTelemetry {
     pub world_vel_m_s: [f32; 3],
 }
 
-/// Runtime-configurable UVC gait, swing clearance, and upper-body assist parameters.
+/// Runtime-configurable UVC gait, swing clearance, natural foot-roll, and upper-body assist parameters.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct UvcGaitConfig {
     pub max_foot_lift: f32,
@@ -609,6 +612,18 @@ pub struct UvcGaitConfig {
     pub toe_push_off_gain: f32,
     pub waist_balance_gain: f32,
     pub arm_swing_gain: f32,
+    /// Fraction of each walking half-cycle spent in double-support weight transfer (`[0.05, 0.35]`).
+    pub double_support_ratio: f32,
+    /// Swing-foot dorsiflexion angle at heel-strike landing in radians (`[0.0, 0.30]`).
+    pub heel_strike_rad: f32,
+    /// Trailing-foot plantarflexion roll angle at toe-off in radians (`[0.0, 0.35]`).
+    pub toe_off_rad: f32,
+    /// Mid-stance inverted-pendulum vertical hip vault in meters (`[0.0, 0.015]`).
+    pub vertical_vault_m: f32,
+    /// Contralateral elbow flexion coupling gain during natural arm swing (`[0.0, 1.0]`).
+    pub elbow_swing_gain: f32,
+    /// Active head gaze counter-stabilization gain against IMU tilt & waist twist (`[0.0, 1.0]`).
+    pub head_stabilize_gain: f32,
 }
 
 impl Default for UvcGaitConfig {
@@ -624,6 +639,12 @@ impl Default for UvcGaitConfig {
             toe_push_off_gain: 0.18,
             waist_balance_gain: 0.25,
             arm_swing_gain: 1.25,
+            double_support_ratio: 0.20,
+            heel_strike_rad: 0.16,
+            toe_off_rad: 0.22,
+            vertical_vault_m: 0.004,
+            elbow_swing_gain: 0.45,
+            head_stabilize_gain: 0.65,
         }
     }
 }
@@ -640,6 +661,12 @@ impl UvcGaitConfig {
             && self.toe_push_off_gain.is_finite()
             && self.waist_balance_gain.is_finite()
             && self.arm_swing_gain.is_finite()
+            && self.double_support_ratio.is_finite()
+            && self.heel_strike_rad.is_finite()
+            && self.toe_off_rad.is_finite()
+            && self.vertical_vault_m.is_finite()
+            && self.elbow_swing_gain.is_finite()
+            && self.head_stabilize_gain.is_finite()
     }
 
     pub fn sanitized(&self) -> Self {
@@ -656,6 +683,14 @@ impl UvcGaitConfig {
             toe_push_off_gain: f(self.toe_push_off_gain, d.toe_push_off_gain).clamp(0.0, 0.60),
             waist_balance_gain: f(self.waist_balance_gain, d.waist_balance_gain).clamp(0.0, 1.0),
             arm_swing_gain: f(self.arm_swing_gain, d.arm_swing_gain).clamp(0.0, 2.0),
+            double_support_ratio: f(self.double_support_ratio, d.double_support_ratio)
+                .clamp(0.05, 0.35),
+            heel_strike_rad: f(self.heel_strike_rad, d.heel_strike_rad).clamp(0.0, 0.30),
+            toe_off_rad: f(self.toe_off_rad, d.toe_off_rad).clamp(0.0, 0.35),
+            vertical_vault_m: f(self.vertical_vault_m, d.vertical_vault_m).clamp(0.0, 0.015),
+            elbow_swing_gain: f(self.elbow_swing_gain, d.elbow_swing_gain).clamp(0.0, 1.0),
+            head_stabilize_gain: f(self.head_stabilize_gain, d.head_stabilize_gain)
+                .clamp(0.0, 1.0),
         }
     }
 }

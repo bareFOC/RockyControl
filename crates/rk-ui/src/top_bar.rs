@@ -1,24 +1,28 @@
-//! Single-row Daylight Command Bar shared across Home Dashboard and Unified Control Workspace.
+//! Single-row Robo-One Competition HUD Bar shared across Home Dashboard and Control Screen.
 //!
-//! Keeps tablet piloting uncluttered: `< Home`, wordmark, unboxed tabular voltage/rate,
-//! segmented `Teach | Drive` authority toggle, and always-pinned `E-STOP`.
+//! Keeps competition piloting sharp and legible:
+//! - Left: `< Home`, wordmark, segmented `Teach | Drive` authority toggle, and unboxed tabular
+//!   gait phase / battery voltage / foot-load / control-rate readouts
+//! - Right: `Front Lock` toggle, `Tools` collapsible drawer button (with fault/playback dot),
+//!   and always-pinned high-visibility `E-STOP` (+ `Reset` when active)
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rk_proto::{ControlMode, FaultFlags};
+use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2, pos2};
+use rk_proto::{ControlMode, FaultFlags, estimator_valid, uvc_phase};
 
 use crate::{AppScreen, RockyStudioApp, theme};
 
 impl RockyStudioApp {
     pub(crate) fn render_top_toolbar(&mut self, ui: &mut egui::Ui) {
         let estop = self.model.is_estop_active();
-        let volts = (self.model.latest_telemetry.bus_voltage_mv as f32) / 1000.0;
+        let telem = self.model.latest_telemetry;
+        let volts = (telem.bus_voltage_mv as f32) / 1000.0;
         let m = self.ui_metrics;
         let is_portrait = m.form_factor.is_portrait();
 
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
 
-            // Left Zone: Navigation + Wordmark + Tabular Telemetry
+            // Left Zone: Navigation + Wordmark + Authority Toggle + Tabular Match Readout
             if self.active_screen == AppScreen::Control {
                 let back_btn = egui::Button::new(
                     RichText::new("< Home")
@@ -28,7 +32,7 @@ impl RockyStudioApp {
                 )
                 .fill(theme::BG_SUBTLE)
                 .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                .min_size(Vec2::new(78.0, m.authority_btn_height))
+                .min_size(Vec2::new(74.0, m.authority_btn_height))
                 .corner_radius(CornerRadius::same(8));
                 if ui.add(back_btn).clicked() {
                     self.active_screen = AppScreen::Dashboard;
@@ -43,52 +47,13 @@ impl RockyStudioApp {
                         "Rocky Studio"
                     })
                     .strong()
-                    .size(16.0)
+                    .size(15.5)
                     .color(theme::INK_PRIMARY),
                 );
             }
 
             if self.connected && self.active_screen == AppScreen::Control {
-                // Unboxed tabular live bus voltage & control rate (zero-pill discipline)
-                let under_v = self
-                    .model
-                    .latest_telemetry
-                    .faults
-                    .contains(FaultFlags::UNDER_VOLTAGE);
-                let volt_color = if under_v {
-                    theme::ACCENT_DANGER
-                } else {
-                    theme::ACCENT_NOMINAL
-                };
-
-                if !is_portrait {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("{volts:.1} V"))
-                            .monospace()
-                            .strong()
-                            .size(13.0)
-                            .color(volt_color),
-                    );
-                    if !m.compact_toolbar {
-                        let shortfall = self.sim_catchup_cap_hit || self.control_rate_hz < 190.0;
-                        let hz_col = if shortfall {
-                            theme::ACCENT_DRIVE
-                        } else {
-                            theme::INK_MUTED
-                        };
-                        ui.label(
-                            RichText::new(format!("· {:.0} Hz", self.control_rate_hz))
-                                .monospace()
-                                .size(12.5)
-                                .color(hz_col),
-                        );
-                    }
-                }
-
-                ui.separator();
-
-                // Segmented Authority Toggle: Teach | Drive (recessed daylight tray)
+                // Segmented Authority Toggle: Teach | Drive
                 egui::Frame::new()
                     .fill(theme::BG_SUBTLE)
                     .corner_radius(CornerRadius::same(9))
@@ -96,16 +61,16 @@ impl RockyStudioApp {
                     .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!estop, |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             let is_teach = self.model.requested_mode == ControlMode::Teach;
                             let is_drive = self.model.requested_mode == ControlMode::Drive;
-                            let seg_h = (m.authority_btn_height - 6.0).max(34.0);
-                            let seg_w = if is_portrait { 64.0 } else { 74.0 };
+                            let seg_h = (m.authority_btn_height - 6.0).max(32.0);
+                            let seg_w = if is_portrait { 56.0 } else { 66.0 };
 
                             let teach_btn = egui::Button::new(
                                 RichText::new("Teach")
                                     .strong()
-                                    .size(13.0)
+                                    .size(12.5)
                                     .color(if is_teach {
                                         Color32::WHITE
                                     } else {
@@ -127,7 +92,7 @@ impl RockyStudioApp {
                             let drive_btn = egui::Button::new(
                                 RichText::new("Drive")
                                     .strong()
-                                    .size(13.0)
+                                    .size(12.5)
                                     .color(if is_drive {
                                         Color32::WHITE
                                     } else {
@@ -147,11 +112,84 @@ impl RockyStudioApp {
                             }
                         });
                     });
+
+                // Unboxed tabular live match status (Landscape)
+                if !is_portrait {
+                    ui.separator();
+
+                    let fallen = telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF);
+                    let phase = telem.balance.uvc_phase;
+                    let (phase_txt, phase_col) = if fallen {
+                        ("FALL", theme::ACCENT_DANGER)
+                    } else if phase == uvc_phase::FALL_TUCK {
+                        ("TUCK", theme::ACCENT_DANGER)
+                    } else if phase == uvc_phase::WALKING {
+                        ("WALK", theme::ACCENT_PRIMARY)
+                    } else if phase == uvc_phase::ACTIVE_CATCH_STEP {
+                        ("CATCH", theme::ACCENT_DRIVE)
+                    } else if phase == uvc_phase::READY_WATCH {
+                        ("READY", theme::ACCENT_NOMINAL)
+                    } else {
+                        (uvc_phase::label(phase), theme::INK_SECONDARY)
+                    };
+                    ui.label(
+                        RichText::new(phase_txt)
+                            .monospace()
+                            .strong()
+                            .size(12.5)
+                            .color(phase_col),
+                    );
+
+                    let under_v = telem.faults.contains(FaultFlags::UNDER_VOLTAGE);
+                    let volt_color = if under_v {
+                        theme::ACCENT_DANGER
+                    } else {
+                        theme::ACCENT_NOMINAL
+                    };
+                    ui.label(
+                        RichText::new(format!("· {volts:.1} V"))
+                            .monospace()
+                            .strong()
+                            .size(12.5)
+                            .color(volt_color),
+                    );
+
+                    if !m.compact_toolbar {
+                        let grf_valid = telem.estimator.valid_mask & estimator_valid::GRF != 0;
+                        if grf_valid {
+                            let l_on = telem.estimator.contact_mask & 0b10 != 0;
+                            let r_on = telem.estimator.contact_mask & 0b01 != 0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "· L{} R{}",
+                                    if l_on { "●" } else { "○" },
+                                    if r_on { "●" } else { "○" }
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(theme::INK_SECONDARY),
+                            );
+                        }
+
+                        let shortfall = self.sim_catchup_cap_hit || self.control_rate_hz < 190.0;
+                        let hz_col = if shortfall {
+                            theme::ACCENT_DRIVE
+                        } else {
+                            theme::INK_MUTED
+                        };
+                        ui.label(
+                            RichText::new(format!("· {:.0} Hz", self.control_rate_hz))
+                                .monospace()
+                                .size(12.0)
+                                .color(hz_col),
+                        );
+                    }
+                }
             }
 
-            // Right Zone: Always-pinned E-Stop (+ Reset when active) on Control, or utility actions on Home
+            // Right Zone: Always-pinned E-STOP (+ Reset), Tools Drawer toggle, Front Lock toggle
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 7.0;
 
                 if self.connected || estop {
                     let estop_text = if m.compact_toolbar {
@@ -162,7 +200,7 @@ impl RockyStudioApp {
                     let estop_btn = egui::Button::new(
                         RichText::new(estop_text)
                             .strong()
-                            .size(13.5)
+                            .size(13.0)
                             .color(Color32::WHITE),
                     )
                     .fill(theme::ACCENT_DANGER)
@@ -176,21 +214,17 @@ impl RockyStudioApp {
                     }
 
                     if estop {
-                        let reset_lbl = if is_portrait {
-                            "Reset"
-                        } else {
-                            "Reset → Teach"
-                        };
+                        let reset_lbl = if is_portrait { "Reset" } else { "Reset → Teach" };
                         let reset_btn = egui::Button::new(
                             RichText::new(reset_lbl)
                                 .strong()
-                                .size(13.0)
+                                .size(12.5)
                                 .color(Color32::WHITE),
                         )
                         .fill(theme::ACCENT_DRIVE)
                         .stroke(Stroke::new(1.0, theme::ACCENT_DRIVE_INK))
                         .min_size(Vec2::new(
-                            if is_portrait { 76.0 } else { 118.0 },
+                            if is_portrait { 68.0 } else { 110.0 },
                             m.estop_size.y,
                         ))
                         .corner_radius(CornerRadius::same(8));
@@ -201,7 +235,109 @@ impl RockyStudioApp {
                     }
                 }
 
-                // Desktop/Web MCP button kept accessible from Home Dashboard (and Setup workbench in Control)
+                // Control Screen quick toggles: Tools Drawer + Front Lock
+                if self.connected && self.active_screen == AppScreen::Control {
+                    let drawer_open = self.active_tool.is_some();
+                    let has_fault =
+                        self.fall_event_active || !self.model.latest_telemetry.faults.is_empty();
+                    let has_playback = self.model.playback.is_some();
+                    let tools_lbl = if drawer_open { "Tools ✕" } else { "Tools" };
+                    let tools_btn = egui::Button::new(
+                        RichText::new(tools_lbl)
+                            .strong()
+                            .size(12.5)
+                            .color(if drawer_open {
+                                Color32::WHITE
+                            } else {
+                                theme::INK_PRIMARY
+                            }),
+                    )
+                    .fill(if drawer_open {
+                        theme::ACCENT_PRIMARY
+                    } else {
+                        theme::BG_SUBTLE
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if drawer_open {
+                            theme::ACCENT_PRIMARY_DARK
+                        } else {
+                            theme::BORDER_STRONG
+                        },
+                    ))
+                    .min_size(Vec2::new(if is_portrait { 68.0 } else { 82.0 }, m.authority_btn_height))
+                    .corner_radius(CornerRadius::same(8));
+
+                    let resp = ui
+                        .add(tools_btn)
+                        .on_hover_text("Open collapsible engineering drawer (Joints, Moves, Tune, Telemetry, Setup)");
+                    if !drawer_open && (has_fault || has_playback) {
+                        let dot_col = if has_fault {
+                            theme::ACCENT_DANGER
+                        } else {
+                            theme::ACCENT_NOMINAL
+                        };
+                        ui.painter().circle_filled(
+                            pos2(resp.rect.right() - 8.0, resp.rect.top() + 8.0),
+                            4.0,
+                            dot_col,
+                        );
+                    }
+                    if resp.clicked() {
+                        if drawer_open {
+                            self.active_tool = None;
+                        } else {
+                            self.active_tool = Some(self.last_tool);
+                        }
+                    }
+
+                    if !is_portrait {
+                        let fl = self.front_lock;
+                        let fl_lbl = if fl { "Front Lock" } else { "Free Cam" };
+                        let fl_btn = egui::Button::new(
+                            RichText::new(fl_lbl)
+                                .strong()
+                                .size(12.0)
+                                .color(if fl {
+                                    theme::ACCENT_PRIMARY_DARK
+                                } else {
+                                    theme::INK_SECONDARY
+                                }),
+                        )
+                        .fill(if fl {
+                            theme::ACCENT_PRIMARY_SOFT
+                        } else {
+                            theme::BG_SUBTLE
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if fl {
+                                theme::ACCENT_PRIMARY
+                            } else {
+                                theme::BORDER_HAIRLINE
+                            },
+                        ))
+                        .min_size(Vec2::new(88.0, m.authority_btn_height))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui
+                            .add(fl_btn)
+                            .on_hover_text(
+                                "Lock robot facing Front (+Z) while arena floor rotates with heading, or switch to Free Camera orbit",
+                            )
+                            .clicked()
+                        {
+                            self.front_lock = !fl;
+                            if self.front_lock {
+                                self.viewport.apply_preset_for_rig(
+                                    rk_viewport::CameraPreset::Front,
+                                    &self.model.rig,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Desktop/Web MCP & Fullscreen kept accessible from Home Dashboard (and Setup tab in Control)
                 #[cfg(not(target_os = "android"))]
                 if self.active_screen == AppScreen::Dashboard {
                     let is_fs = self.saver.is_fullscreen(ui.ctx());

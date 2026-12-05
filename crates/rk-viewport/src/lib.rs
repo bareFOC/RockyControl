@@ -132,6 +132,12 @@ pub struct ViewportOptions {
     pub imu_available: bool,
     pub imu_pitch_rad: f32,
     pub imu_roll_rad: f32,
+    /// Live robot heading yaw (radians, CCW from above) used to rotate the arena floor
+    /// ring beneath the robot while the robot itself remains facing Front (`+Z`).
+    pub imu_yaw_rad: f32,
+    /// When true, locks the camera to the Front (`+Z`) facing view and disables accidental
+    /// empty-space orbit drags so the robot always faces front in Game Control mode.
+    pub front_lock: bool,
     /// True while a fall event is active; drives the pulsing red fall highlight.
     pub fall_event_active: bool,
     /// Ground-plane world translation `[x, y, z]` of the robot root from plant
@@ -148,6 +154,15 @@ impl ViewportOptions {
             (self.imu_pitch_rad, self.imu_roll_rad)
         } else {
             (0.0, 0.0)
+        }
+    }
+
+    /// Finite-only world heading yaw (radians) for the rotating Robo-One arena floor.
+    pub fn effective_heading_yaw(self) -> f32 {
+        if self.imu_yaw_rad.is_finite() {
+            self.imu_yaw_rad
+        } else {
+            0.0
         }
     }
 
@@ -170,6 +185,8 @@ impl Default for ViewportOptions {
             imu_available: false,
             imu_pitch_rad: 0.0,
             imu_roll_rad: 0.0,
+            imu_yaw_rad: 0.0,
+            front_lock: false,
             fall_event_active: false,
             world_offset: [0.0; 3],
         }
@@ -355,11 +372,18 @@ impl HumanoidViewport {
         let size = egui::vec2(desired_size.x.max(120.0), desired_size.y.max(120.0));
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
 
-        // Advance any smooth 220 ms ViewCube slerp transition
-        self.orbit.advance(dt_sec);
+        // Keep camera squarely on Front (+Z) when Front Lock is enabled (unless custom agent framing is set)
+        if opts.front_lock && !self.orbit.custom_framing && self.orbit.transition.is_none() && self.orbit.yaw_rad.abs() > 1e-3 {
+            self.orbit.animate_to_yaw(0.0);
+        }
+
+        // Advance any smooth 220 ms ViewCube / Front-Lock horizontal transition
+        if self.orbit.advance(dt_sec) {
+            ui.ctx().request_repaint();
+        }
 
         // 1. Interact with top-right 26-region ViewCube (dedicated camera orientation control)
-        let vc_frame = if !opts.show_view_cube {
+        let vc_frame = if !opts.show_view_cube || opts.front_lock {
             None
         } else {
             interact_view_cube(
@@ -395,7 +419,8 @@ impl HumanoidViewport {
         }
 
         let (eff_pitch_rad, eff_roll_rad) = opts.effective_imu_tilt();
-        // Heading is not yet threaded into viewport options; pass 0.0 until fall visuals land.
+        // Robot always faces Front (+Z) in Control UI world coordinates even while turning;
+        // live heading yaw rotates the Robo-One arena ring beneath the robot instead.
         let eff_yaw_rad = 0.0_f32;
         let measured_transforms =
             rig.compute_link_transforms_with_tilt(measured_rad, eff_pitch_rad, eff_roll_rad, eff_yaw_rad);
@@ -551,22 +576,22 @@ impl HumanoidViewport {
                                     current_angle: start_angle,
                                 });
                             }
-                        } else if !self.hits_any_robot_part(ptr, rect) {
+                        } else if !opts.front_lock && !self.hits_any_robot_part(ptr, rect) {
                             self.active_drag = Some(ActiveViewportDrag::Orbit {
                                 button: egui::PointerButton::Primary,
                             });
                         }
-                    } else if !self.hits_any_robot_part(ptr, rect) {
+                    } else if !opts.front_lock && !self.hits_any_robot_part(ptr, rect) {
                         self.active_drag = Some(ActiveViewportDrag::Orbit {
                             button: egui::PointerButton::Primary,
                         });
                     }
                 }
-            } else if response.drag_started_by(egui::PointerButton::Secondary) {
+            } else if !opts.front_lock && response.drag_started_by(egui::PointerButton::Secondary) {
                 self.active_drag = Some(ActiveViewportDrag::Orbit {
                     button: egui::PointerButton::Secondary,
                 });
-            } else if response.drag_started_by(egui::PointerButton::Middle) {
+            } else if !opts.front_lock && response.drag_started_by(egui::PointerButton::Middle) {
                 self.active_drag = Some(ActiveViewportDrag::Orbit {
                     button: egui::PointerButton::Middle,
                 });
@@ -718,6 +743,7 @@ impl HumanoidViewport {
             orbit: self.orbit.clone(),
             marker_radius,
             world_offset,
+            heading_yaw_rad: opts.effective_heading_yaw(),
         };
 
         let viewport_id = self.viewport_id;

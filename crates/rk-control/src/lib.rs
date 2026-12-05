@@ -919,7 +919,7 @@ impl DirectServoKernel {
                     set_lerp(&mut desired_rad, ji.r_ankle_roll, uvc_out.right_leg.ankle_roll);
                     set_lerp(&mut desired_rad, ji.r_toe_pitch, uvc_out.right_leg.toe_pitch);
 
-                    // Waist coupling + upper-body arm counter-spread (`armCont`)
+                    // Waist coupling + contralateral arm/elbow swing + head gaze stabilization
                     add_delta(&mut desired_rad, ji.waist_yaw, uvc_out.waist_yaw);
                     add_delta(&mut desired_rad, ji.waist_pitch, uvc_out.waist_pitch);
                     add_delta(&mut desired_rad, ji.waist_roll, uvc_out.waist_roll);
@@ -927,6 +927,11 @@ impl DirectServoKernel {
                     add_delta(&mut desired_rad, ji.l_shoulder_roll, uvc_out.l_shoulder_roll_delta);
                     add_delta(&mut desired_rad, ji.r_shoulder_pitch, uvc_out.r_shoulder_pitch_delta);
                     add_delta(&mut desired_rad, ji.r_shoulder_roll, uvc_out.r_shoulder_roll_delta);
+                    add_delta(&mut desired_rad, ji.l_elbow_pitch, uvc_out.l_elbow_pitch_delta);
+                    add_delta(&mut desired_rad, ji.r_elbow_pitch, uvc_out.r_elbow_pitch_delta);
+                    add_delta(&mut desired_rad, ji.head_yaw, uvc_out.head_yaw);
+                    add_delta(&mut desired_rad, ji.head_pitch, uvc_out.head_pitch);
+                    add_delta(&mut desired_rad, ji.head_roll, uvc_out.head_roll);
                 }
 
                 balance_telem = BalanceTelemetry {
