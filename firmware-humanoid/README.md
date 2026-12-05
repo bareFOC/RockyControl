@@ -82,7 +82,8 @@ These are **off by default** — the default `bench-loopback` build is unchanged
 > expose the canonical 512-byte BareFOC multibus control table at node
 > `0x20 + joint` — the old 16-byte command / 12-byte feedback I3C frame codec is
 > gone. Flashing the servos is a deployment step outside this repository. `barefoc-master`
-> is consumed directly via path dependency (`../../Firmwares/bareFOC/barefoc-master`).
+> is consumed as a revision-pinned git dependency on
+> `https://github.com/bareFOC/barefoc-master` (pinned in the root `Cargo.toml`).
 
 Example — LSM6DSV + I3C hardware with USB CDC transport:
 

@@ -36,11 +36,11 @@ Per-joint timeout and degraded-mask accounting SHALL be preserved when a registe
 - **THEN** only that joint is marked degraded and the cumulative timeout count increases
 
 ### Requirement: No upstream modification
-The BareFOC `barefoc-master` / `barefoc-multibus` crates SHALL be consumed as read-only path dependencies. No source files in the sibling bareFOC repository SHALL be modified by this change.
+The BareFOC `barefoc-master` / `barefoc-multibus` crates SHALL be consumed as read-only, revision-pinned git dependencies from the `bareFOC` GitHub organization. No source files in the bareFOC repositories SHALL be modified by this change.
 
 #### Scenario: Read-only dependency
 - **WHEN** the change is built
-- **THEN** bareFOC crates are referenced via path dependencies and their source tree is untouched
+- **THEN** bareFOC crates are resolved from pinned git revisions and their source trees are untouched
 
 ### Requirement: Compile-Time Hardware I2C Master Transport
 `RockyControl` firmware (`rk-rp2350`, `rk-esp32p4`) SHALL support compile-time selection of native hardware I2C master buses (`400 kHz – 1 MHz`) alongside existing I3C support, communicating with static-addressed `BareBoot` and `BareFOC` nodes without issuing `0x7E`, `RSTDAA`, or `ENTDAA`.

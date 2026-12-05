@@ -165,6 +165,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "barefoc-master"
 version = "0.1.0"
+source = "git+https://github.com/bareFOC/barefoc-master.git?rev=6c3d27634505b017e7a074738751edf55dffaf80#6c3d27634505b017e7a074738751edf55dffaf80"
 dependencies = [
  "barefoc-registers",
  "embedded-hal 1.0.0",
@@ -175,6 +176,7 @@ dependencies = [
 [[package]]
 name = "barefoc-passthrough"
 version = "0.1.0"
+source = "git+https://github.com/bareFOC/barefoc-comms.git?rev=fca26e446728311ee6e946c67eaf19afdcba6455#fca26e446728311ee6e946c67eaf19afdcba6455"
 dependencies = [
  "barefoc-master",
  "embedded-hal 1.0.0",
@@ -184,6 +186,7 @@ dependencies = [
 [[package]]
 name = "barefoc-registers"
 version = "0.1.0"
+source = "git+https://github.com/bareFOC/barefoc-registers.git?rev=79e6d96b9230a523e3a2f83e0d8c21fd1c583deb#79e6d96b9230a523e3a2f83e0d8c21fd1c583deb"
 
 [[package]]
 name = "bit-set"

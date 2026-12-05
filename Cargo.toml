@@ -69,10 +69,10 @@ urdf-rs = "0.10"
 k = "0.32"
 
 # Wire protocol & no_std helpers
-# Path dependency on the sibling bareFOC checkout. Do NOT enable its
+# Pinned bareFOC organization crates (immutable commit SHA). Do NOT enable their
 # `defmt` feature: bareFOC uses defmt 0.3 while Rocky firmware uses defmt 1.0.
-barefoc-master = { path = "../../Firmwares/bareFOC/barefoc-master" }
-barefoc-passthrough = { path = "../../Firmwares/bareFOC/barefoc-comms/barefoc-passthrough" }
+barefoc-master = { git = "https://github.com/bareFOC/barefoc-master.git", rev = "6c3d27634505b017e7a074738751edf55dffaf80" }
+barefoc-passthrough = { git = "https://github.com/bareFOC/barefoc-comms.git", rev = "fca26e446728311ee6e946c67eaf19afdcba6455" }
 embedded-hal = "1.0"
 embedded-hal-mock = { version = "0.10", default-features = false, features = ["eh1"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
