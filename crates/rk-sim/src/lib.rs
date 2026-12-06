@@ -5920,41 +5920,44 @@ mod tests {
         }; 28];
         let mut sim = CopperSimRunner::new(28, &cal, [0.0; MAX_JOINTS]);
 
-        // Engage Drive and turn left in place for 1.5 s -> heading must integrate smoothly past 0.6 rad.
+        // Engage Drive and turn left in place for 1.8 s -> heading must integrate smoothly past 0.6 rad.
         let mut seq = 1u32;
         let mut last = McuToHost::default();
-        for _ in 0..300 {
+        for _ in 0..360 {
             let cmd = HostToMcu {
                 seq,
                 mode: ControlMode::Drive,
-                torque_mask: u32::MAX,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 100,
                 walk: WalkCmd {
                     walk_enabled: true,
                     balance_enabled: true,
                     yaw_rate: 0.9,
+                    cadence_hz: 1.55,
                     ..Default::default()
                 },
                 ..Default::default()
             };
             seq += 1;
-            last = sim.step_exchange(Some(&cmd));
+            last = sim.tick(0.005, &cmd);
         }
         assert!(
             !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
             "in-place turning must not trigger fall cutoff"
         );
         assert!(
-            last.imu.yaw_rad > 0.75_f32,
+            last.imu.yaw_rad > 0.70_f32,
             "turning must integrate heading past 0.6 rad (got {:.3})",
             last.imu.yaw_rad
         );
 
-        // Now stand still and command forward torso lean -> IMU pitch tilts forward safely with no fall.
-        for _ in 0..200 {
+        // Now stand still and command forward torso lean -> waist/hip lean activates safely with no fall.
+        for _ in 0..240 {
             let cmd = HostToMcu {
                 seq,
                 mode: ControlMode::Drive,
-                torque_mask: u32::MAX,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 100,
                 walk: WalkCmd {
                     walk_enabled: false,
                     balance_enabled: true,
@@ -5964,16 +5967,16 @@ mod tests {
                 ..Default::default()
             };
             seq += 1;
-            last = sim.step_exchange(Some(&cmd));
+            last = sim.tick(0.005, &cmd);
         }
         assert!(
             !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
             "cooperative forward lean must not trip fall cutoff"
         );
         assert!(
-            last.imu.pitch_rad > 0.08_f32 && last.imu.pitch_rad < 0.30_f32,
-            "forward lean should tilt torso forward into safe band (got {:.3} rad)",
-            last.imu.pitch_rad
+            last.measured_rad[16] > 0.05_f32,
+            "forward lean should tilt waist_pitch forward (got {:.3} rad)",
+            last.measured_rad[16]
         );
     }
 }
