@@ -27,7 +27,22 @@ Requires Android SDK 35, NDK 27.1.12297006, `cargo-apk` 0.10+, JDK 21, and `aarc
 bash scripts/build-android.sh --install
 ```
 
-See `scripts/build-android.sh` for SDK/NDK environment overrides. Current APK limitations: no in-app MCP TCP listener, no gamepad input (`gilrs`), single simulator process, and debug signing only.
+See `scripts/build-android.sh` for SDK/NDK environment overrides. Current APK limitations: no in-app MCP TCP listener, no gamepad input (`gilrs`), and a single simulator process.
+
+### Install via Obtainium
+
+[Obtainium](https://github.com/ImranR98/Obtainium) can install Rocky Studio and keep it updated from GitHub releases:
+
+1. Install Obtainium from its official GitHub release or F-Droid/IzzyOnDroid.
+2. Add this app with the source URL `https://github.com/bareFOC/RockyControl`. Obtainium detects the **GitHub** source automatically; a `releases/latest` URL is also accepted.
+3. Tap the direct link: [Add Rocky Studio to Obtainium](obtainium://add/https://github.com/bareFOC/RockyControl).
+4. If Obtainium asks which APK to use, set the APK filter regex to `rocky-studio-.*-arm64-v8a\.apk` so it selects the arm64-v8a release asset.
+
+Release tags are `vX.Y.Z` and the APK `versionName` is `X.Y.Z`, so Obtainium's version detection compares correctly. Leave **Include prereleases** off for stable updates; turn it on only for pre-release builds.
+
+Published APKs are signed with the long-lived release key configured by the `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD` GitHub secrets. **Do not replace that key** — Android refuses updates when the signing certificate changes, and Obtainium cannot update an app installed from a different key. Local builds made with `scripts/build-android.sh` use the debug keystore and cannot be updated in place by Obtainium; uninstall them before installing a release build.
+
+The [Android Release workflow](.github/workflows/release-android.yml) builds and attaches the signed APK to a GitHub release when a `v*` tag is pushed, or when it is run manually with a version input. The [Android APK workflow](.github/workflows/android.yml) runs a fast `cargo check` gate on every push/PR and a best-effort full APK build.
 
 ## Using Rocky Studio
 

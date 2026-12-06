@@ -1,0 +1,155 @@
+name: Android Release
+
+# Produces a signed, versioned arm64-v8a APK attached to a GitHub release.
+# Obtainium tracks the repository URL and picks up the APK asset from the
+# latest release, so the tag must match the Android versionName.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (semver, e.g. 0.1.0); tag will be v<version>"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish signed APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version and tag
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VERSION="$INPUT_VERSION"
+            TAG="v$VERSION"
+          else
+            TAG="$REF_NAME"
+            VERSION="${TAG#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid version '$VERSION' (expected x.y or x.y.z)" >&2
+            exit 1
+          fi
+          # Cargo requires a three-component semver; `v0.1` builds as 0.1.0.
+          SEMVER="$VERSION"
+          [[ "$SEMVER" == *.*.* ]] || SEMVER="$SEMVER.0"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "semver=$SEMVER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # Hosted runners ship the Android SDK; android-actions/setup-android@v3
+      # is deliberately avoided because it installs the retired `tools` package.
+      - name: Install Android SDK packages
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -path '*/bin/sdkmanager' -type f | head -n 1)"
+          fi
+          [[ -n "$SDKMANAGER" ]] || { echo "sdkmanager not found under $ANDROID_HOME" >&2; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;36.0.0" "ndk;27.1.12297006"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust stable + aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-apk 0.10
+        run: cargo install cargo-apk --version 0.10.0 --locked
+
+      # The tag is authoritative: align the workspace version so cargo-apk
+      # derives the same Android versionName/versionCode for every release.
+      - name: Align workspace version with release tag
+        env:
+          VERSION: ${{ steps.release.outputs.semver }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          path = Path("Cargo.toml")
+          text = path.read_text()
+          updated, count = re.subn(
+              r'(?m)^version = "[0-9]+\.[0-9]+\.[0-9]+"$',
+              f'version = "{version}"',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("workspace version line not found in Cargo.toml")
+          path.write_text(updated)
+          print(f"workspace version set to {version}")
+          PY
+
+      # Obtainium can only update an installed APK when the signing
+      # certificate stays identical across releases. These secrets hold the
+      # long-lived release key; never replace it with the debug keystore.
+      - name: Decode release signing keystore
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$RELEASE_KEYSTORE_B64" || -z "$RELEASE_KEYSTORE_PASSWORD" ]]; then
+            echo "Missing ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD secrets; refusing to publish an unsigned or debug-signed APK." >&2
+            exit 1
+          fi
+          STORE="$RUNNER_TEMP/rocky-release.keystore"
+          printf '%s' "$RELEASE_KEYSTORE_B64" | base64 --decode > "$STORE"
+          chmod 600 "$STORE"
+          echo "CARGO_APK_RELEASE_KEYSTORE=$STORE" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        run: bash scripts/build-android.sh --release
+
+      - name: Stage versioned APK asset
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          APK="$(find target -type f -name 'rocky-studio.apk' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+          [[ -n "$APK" ]] || { echo "rocky-studio.apk not found" >&2; exit 1; }
+          mkdir -p dist/android
+          ASSET="dist/android/rocky-studio-${VERSION}-arm64-v8a.apk"
+          cp "$APK" "$ASSET"
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          ls -lh "$ASSET"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          SEMVER: ${{ steps.release.outputs.semver }}
+        run: |
+          NOTES="Install with Obtainium: https://github.com/bareFOC/RockyControl (source: GitHub; APK filter: \`rocky-studio-.*-arm64-v8a\\.apk\`). Direct link: obtainium://add/https://github.com/bareFOC/RockyControl. APK versionName: $SEMVER."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "Rocky Studio $VERSION" \
+              --notes "$NOTES"
+          fi

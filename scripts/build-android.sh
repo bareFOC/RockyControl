@@ -39,7 +39,7 @@ set -euo pipefail
 
 TRIPLE="aarch64-linux-android"
 PACKAGE="rk-android"
-APK_NAME="rk-android"
+APK_NAME="rocky-studio"
 
 die() {
   echo "[android] ERROR: $*" >&2

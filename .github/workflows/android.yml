@@ -40,14 +40,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # GitHub-hosted ubuntu runners already ship the Android SDK and
+      # cmdline-tools. Do not use android-actions/setup-android@v3 here: it
+      # runs `sdkmanager tools`, a package that no longer exists, and fails
+      # the job before any build starts.
       - name: Install platform 35, build-tools 36 and NDK 27
-        run: sdkmanager "platforms;android-35" "build-tools;36.0.0" "ndk;27.1.12297006"
-
-      - name: Export ANDROID_HOME for the build script
-        run: echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -path '*/bin/sdkmanager' -type f | head -n 1)"
+          fi
+          [[ -n "$SDKMANAGER" ]] || { echo "sdkmanager not found under $ANDROID_HOME" >&2; exit 1; }
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;36.0.0" "ndk;27.1.12297006"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
