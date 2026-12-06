@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use rk_control::com_fk::compute_state;
 use rk_proto::MAX_JOINTS;
-use rk_robot_profile::generated::{humanoid, striker_biped};
+use rk_robot_profile::generated::humanoid;
 
 const HUMANOID_URDF: &str = include_str!("../../../assets/robots/humanoid.urdf");
 const TOL: f32 = 1e-5;
@@ -90,17 +90,4 @@ fn humanoid_com_fk_coupled_double_joints_preserve_symmetry() {
         bent_fk.left_foot[2] > zero_fk.left_foot[2],
         "bending knee must raise foot Z toward pelvis"
     );
-}
-
-#[test]
-fn striker_biped_profile_has_8_joints_and_valid_tree() {
-    let prof = &striker_biped::PROFILE;
-    assert_eq!(prof.joint_count, 8);
-    assert_eq!(prof.urdf_joint_count, 8);
-    for (i, lm) in prof.links.iter().enumerate() {
-        assert!((lm.parent as usize) < prof.links.len());
-        if i != prof.pelvis_index {
-            assert!((lm.parent as usize) < i, "must be parent-first");
-        }
-    }
 }

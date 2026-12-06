@@ -272,11 +272,10 @@ pub struct RockyStudioApp {
     pub active_tool: Option<ControlTool>,
     /// Last opened workbench tab so toggling the top-bar Tools button re-opens the user's tab.
     pub last_tool: ControlTool,
-    /// When true, locks the Control viewport squarely to Front (`+Z`) so the robot always faces Front
-    /// even while turning (rotating the arena floor & compass dial instead).
-    pub front_lock: bool,
-    /// Whether the 3D orientation ViewCube is displayed when `front_lock` is disabled.
+    /// Whether the interactive 26-region 3D ViewCube is displayed in the top-right corner.
     pub show_view_cube: bool,
+    /// Opt-in translucent cyan target pose ghost overlay (off by default in Game Control).
+    pub show_target_ghost: bool,
     pub(crate) action_category_filter: ActionCategoryFilter,
     pub push_strength: PushStrength,
     keymap: Keymap,
@@ -299,9 +298,11 @@ pub struct RockyStudioApp {
     gamepad_vx: f32,
     gamepad_vy: f32,
     gamepad_yaw: f32,
+    gamepad_lean: f32,
     pub(crate) pad_vx: f32,
     pub(crate) pad_vy: f32,
     pub(crate) pad_yaw: f32,
+    pub(crate) pad_lean: f32,
     pub(crate) replay_result: Option<ReplayVerification>,
     /// Serialized stopped replay log, ready for platform export (download on WASM).
     pub(crate) copper_export_json: Option<String>,
@@ -313,7 +314,7 @@ pub struct RockyStudioApp {
     pub(crate) staged_sim_model: Option<(String, ModelFormat, Vec<u8>, u8)>,
     pub(crate) ui_metrics: UiMetrics,
     applied_form_factor: Option<FormFactor>,
-    pub(crate) viewport_hud_rects: [egui::Rect; 6],
+    pub(crate) viewport_hud_rects: [egui::Rect; 7],
     pub(crate) saver: Box<dyn PlatformSaver>,
     pub(crate) selected_transport_ui: TransportKind,
     pub mcp: McpUiState,
@@ -371,8 +372,8 @@ impl RockyStudioApp {
             active_screen: AppScreen::Dashboard,
             active_tool: None,
             last_tool: ControlTool::Tune,
-            front_lock: true,
             show_view_cube: true,
+            show_target_ghost: false,
             action_category_filter: ActionCategoryFilter::All,
             push_strength: PushStrength::Shove,
             keymap,
@@ -392,9 +393,11 @@ impl RockyStudioApp {
             gamepad_vx: 0.0,
             gamepad_vy: 0.0,
             gamepad_yaw: 0.0,
+            gamepad_lean: 0.0,
             pad_vx: 0.0,
             pad_vy: 0.0,
             pad_yaw: 0.0,
+            pad_lean: 0.0,
             replay_result: None,
             copper_export_json: None,
             calibration_import_buf: String::new(),
@@ -405,7 +408,7 @@ impl RockyStudioApp {
             staged_sim_model: None,
             ui_metrics: default_metrics,
             applied_form_factor: None,
-            viewport_hud_rects: [egui::Rect::NOTHING; 6],
+            viewport_hud_rects: [egui::Rect::NOTHING; 7],
             saver,
             selected_transport_ui: TransportKind::SimKernel,
             mcp: McpUiState::default(),
@@ -437,6 +440,11 @@ impl RockyStudioApp {
         self.model.walk_cmd.vx = 0.0;
         self.model.walk_cmd.vy = 0.0;
         self.model.walk_cmd.yaw_rate = 0.0;
+        self.model.walk_cmd.lean_pitch = 0.0;
+        self.pad_vx = 0.0;
+        self.pad_vy = 0.0;
+        self.pad_yaw = 0.0;
+        self.pad_lean = 0.0;
 
         match self.selected_transport_ui {
             TransportKind::SimKernel => {
@@ -464,12 +472,11 @@ impl RockyStudioApp {
                     self.model.ingest_telemetry(telem);
                 }
                 self.control_rate_hz = self.transport.stats().packet_rate_hz;
-                self.front_lock = true;
                 self.viewport
-                    .apply_preset_for_rig(rk_viewport::CameraPreset::Front, &self.model.rig);
+                    .apply_preset_for_rig(rk_viewport::CameraPreset::Back, &self.model.rig);
                 self.viewport
                     .orbit
-                    .apply_preset(rk_viewport::CameraPreset::Front);
+                    .apply_preset(rk_viewport::CameraPreset::Back);
                 self.active_screen = AppScreen::Control;
                 self.active_tool = None;
                 self.model.status_message =
@@ -482,14 +489,13 @@ impl RockyStudioApp {
                         self.transport = Box::new(udp);
                         self.connected = true;
                         self.query_mcu_model_info();
-                        self.front_lock = true;
                         self.viewport.apply_preset_for_rig(
-                            rk_viewport::CameraPreset::Front,
+                            rk_viewport::CameraPreset::Back,
                             &self.model.rig,
                         );
                         self.viewport
                             .orbit
-                            .apply_preset(rk_viewport::CameraPreset::Front);
+                            .apply_preset(rk_viewport::CameraPreset::Back);
                         self.active_screen = AppScreen::Control;
                         self.active_tool = None;
                         self.model.status_message =
@@ -524,6 +530,11 @@ impl RockyStudioApp {
         self.connected = false;
         self.active_screen = AppScreen::Dashboard;
         self.active_tool = None;
+        self.viewport
+            .apply_preset_for_rig(rk_viewport::CameraPreset::Front, &self.model.rig);
+        self.viewport
+            .orbit
+            .apply_preset(rk_viewport::CameraPreset::Front);
         self.model.status_message = "Disconnected from robot. Returned to Home.".to_string();
     }
 
@@ -583,6 +594,11 @@ impl RockyStudioApp {
             f.drop_heartbeat = false;
         }
         self.transport.reset_upright();
+        self.pad_vx = 0.0;
+        self.pad_vy = 0.0;
+        self.pad_yaw = 0.0;
+        self.pad_lean = 0.0;
+        self.model.walk_cmd.lean_pitch = 0.0;
         if self.model.is_estop_active() {
             self.model.reset_estop();
         }
@@ -1347,6 +1363,7 @@ impl RockyStudioApp {
         let mut kb_vx = 0.0_f32;
         let mut kb_vy = 0.0_f32;
         let mut kb_yaw = 0.0_f32;
+        let mut kb_lean = 0.0_f32;
 
         if self.active_screen == AppScreen::Control && !typing && !self.model.is_estop_active() {
             ctx.input(|i| {
@@ -1368,16 +1385,24 @@ impl RockyStudioApp {
                 if i.key_down(Key::E) {
                     kb_yaw -= 1.0;
                 }
+                if i.key_down(Key::R) {
+                    kb_lean += 1.0;
+                }
+                if i.key_down(Key::F) {
+                    kb_lean -= 1.0;
+                }
             });
         }
 
         let total_vx = (kb_vx + self.pad_vx + self.gamepad_vx).clamp(-1.0, 1.0);
         let total_vy = (kb_vy + self.pad_vy + self.gamepad_vy).clamp(-1.0, 1.0);
         let total_yaw = (kb_yaw + self.pad_yaw + self.gamepad_yaw).clamp(-1.0, 1.0);
-        let has_input =
+        let total_lean = (kb_lean + self.pad_lean + self.gamepad_lean).clamp(-1.0, 1.0);
+        let has_walk_input =
             total_vx.abs() > 0.05 || total_vy.abs() > 0.05 || total_yaw.abs() > 0.05;
+        let has_lean_input = total_lean.abs() > 0.05;
 
-        if has_input && !self.model.is_estop_active() {
+        if has_walk_input && !self.model.is_estop_active() {
             // Human input always supersedes any prior MCP walk velocity override
             self.mcp.mcp_walk_override = None;
             self.model.walk_cmd.walk_enabled = true;
@@ -1387,22 +1412,36 @@ impl RockyStudioApp {
             self.model.walk_cmd.vx = total_vx;
             self.model.walk_cmd.vy = total_vy;
             self.model.walk_cmd.yaw_rate = total_yaw;
+            self.model.walk_cmd.lean_pitch = total_lean;
+        } else if has_lean_input && !self.model.is_estop_active() {
+            // Manual torso lean works while standing still or walking without forcing steps.
+            self.mcp.mcp_walk_override = None;
+            if self.model.requested_mode == ControlMode::Teach {
+                self.model.set_authority_mode(ControlMode::Drive);
+            }
+            self.model.walk_cmd.vx = total_vx;
+            self.model.walk_cmd.vy = total_vy;
+            self.model.walk_cmd.yaw_rate = total_yaw;
+            self.model.walk_cmd.lean_pitch = total_lean;
         } else if let Some((vx, vy, yaw, enabled)) = self.mcp.mcp_walk_override {
             if self.model.is_estop_active() || !self.mcp.policy.drive_armed {
                 self.mcp.mcp_walk_override = None;
                 self.model.walk_cmd.vx = 0.0;
                 self.model.walk_cmd.vy = 0.0;
                 self.model.walk_cmd.yaw_rate = 0.0;
+                self.model.walk_cmd.lean_pitch = 0.0;
             } else {
                 self.model.walk_cmd.vx = vx;
                 self.model.walk_cmd.vy = vy;
                 self.model.walk_cmd.yaw_rate = yaw;
+                self.model.walk_cmd.lean_pitch = 0.0;
                 self.model.walk_cmd.walk_enabled = enabled;
             }
         } else {
             self.model.walk_cmd.vx = total_vx;
             self.model.walk_cmd.vy = total_vy;
             self.model.walk_cmd.yaw_rate = total_yaw;
+            self.model.walk_cmd.lean_pitch = total_lean;
         }
     }
 
@@ -1434,9 +1473,12 @@ impl RockyStudioApp {
                     let v = if val.abs() > 0.14 { val } else { 0.0 };
                     self.last_gamepad_event = format!("Axis {:?} = {:.2}", axis, v);
                     match axis {
-                        gilrs::Axis::LeftStickY => self.gamepad_vx = v,
-                        gilrs::Axis::LeftStickX => self.gamepad_vy = -v,
-                        gilrs::Axis::RightStickX => self.gamepad_yaw = -v,
+                        // Left stick: Turn (X) + Torso Pitch Lean (Y)
+                        gilrs::Axis::LeftStickX => self.gamepad_yaw = -v,
+                        gilrs::Axis::LeftStickY => self.gamepad_lean = v,
+                        // Right stick: Walk Fwd/Back (Y) + Lateral Strafe (X)
+                        gilrs::Axis::RightStickY => self.gamepad_vx = v,
+                        gilrs::Axis::RightStickX => self.gamepad_vy = -v,
                         _ => {}
                     }
                 }

@@ -6,9 +6,9 @@
 
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use rk_link::TransportKind;
-use rk_model::{AssetBundle, samples};
+use rk_model::AssetBundle;
 use rk_proto::{ControlMode, FaultFlags};
-use rk_viewport::ViewportOptions;
+use rk_viewport::{CameraPreset, ViewportOptions};
 
 use crate::{AppScreen, RockyStudioApp, theme};
 
@@ -131,6 +131,9 @@ impl RockyStudioApp {
                         .min_size(Vec2::new(152.0, 44.0))
                         .corner_radius(CornerRadius::same(8));
                         if ui.add(resume_btn).clicked() {
+                            self.viewport
+                                .apply_preset_for_rig(CameraPreset::Back, &self.model.rig);
+                            self.viewport.orbit.apply_preset(CameraPreset::Back);
                             self.active_screen = AppScreen::Control;
                         }
 
@@ -390,7 +393,8 @@ impl RockyStudioApp {
                         child.set_clip_rect(rect);
                         let telem = self.model.latest_telemetry;
                         let opts = ViewportOptions {
-                            show_ghost: telem.active_mode == ControlMode::Drive,
+                            show_ghost: self.show_target_ghost
+                                && telem.active_mode == ControlMode::Drive,
                             estop_active: self.model.is_estop_active(),
                             hud_blocked: true,
                             show_view_cube: false,
@@ -399,8 +403,6 @@ impl RockyStudioApp {
                             imu_available: telem.imu.available,
                             imu_pitch_rad: telem.imu.pitch_rad,
                             imu_roll_rad: telem.imu.roll_rad,
-                            imu_yaw_rad: telem.imu.yaw_rad,
-                            front_lock: true,
                             fall_event_active: self.fall_event_active
                                 || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
                                     && telem.imu.available),
@@ -422,39 +424,18 @@ impl RockyStudioApp {
 
                 ui.add_space(12.0);
 
-                // Quick robot model presets (touch-sized)
+                // Bundled robot model preset (touch-sized)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                     let is_rocky = self.model.rig.robot_name == "humanoid";
                     let rocky_btn = theme::segmented_button(
-                        "Rocky Mk1 (21-DoF)",
+                        "Rocky Mk1 (28-DoF)",
                         is_rocky,
                         theme::ACCENT_PRIMARY,
                         Vec2::new(0.0, 40.0),
                     );
                     if ui.add(rocky_btn).clicked() {
                         self.apply_loaded_bundle(AssetBundle::bundled_humanoid());
-                    }
-
-                    let is_striker = self
-                        .model
-                        .rig
-                        .robot_name
-                        .to_ascii_lowercase()
-                        .contains("striker");
-                    let striker_btn = theme::segmented_button(
-                        "Striker Biped (8-DoF)",
-                        is_striker,
-                        theme::ACCENT_PRIMARY,
-                        Vec2::new(0.0, 40.0),
-                    );
-                    if ui.add(striker_btn).clicked() {
-                        if let Ok(b) = AssetBundle::from_sample(
-                            "Striker Biped Z-Up",
-                            samples::STRIKER_BIPED_ZUP_URDF,
-                        ) {
-                            self.apply_loaded_bundle(b);
-                        }
                     }
                 });
             });

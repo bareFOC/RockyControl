@@ -1042,9 +1042,6 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                 let preset = args.get("preset").and_then(Value::as_str).unwrap_or("");
                 let bundle = match preset {
                     "humanoid" => Ok(AssetBundle::bundled_humanoid()),
-                    "striker_biped" => {
-                        AssetBundle::from_sample("Striker Biped Z-Up", samples::STRIKER_BIPED_ZUP_URDF)
-                    }
                     "combat_arm" => {
                         AssetBundle::from_sample("Combat Arm 6-DoF", samples::COMBAT_ARM_6DOF_URDF)
                     }
@@ -2993,9 +2990,9 @@ mod tests {
             let body = ok_body(&call(&mut host, 2, "robot_list_presets", json!({})));
             let presets = body["presets"].as_array().unwrap();
             assert!(presets.iter().any(|p| p["id"] == "humanoid"));
-            assert!(presets.iter().any(|p| p["id"] == "striker_biped"));
+            assert!(presets.iter().any(|p| p["id"] == "combat_arm"));
 
-            let body = ok_body(&call(&mut host, 3, "robot_load_preset", json!({"preset": "striker_biped"})));
+            let body = ok_body(&call(&mut host, 3, "robot_load_preset", json!({"preset": "combat_arm"})));
             assert_ne!(body["robot"]["robot_name"], original_name, "{body}");
             assert_ne!(host.model().rig.joints.len(), original_dof);
 

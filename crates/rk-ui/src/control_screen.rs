@@ -1,17 +1,17 @@
 //! Screen 2 — Robo-One Competition Game Control View & Collapsible Engineering Tools Drawer.
 //!
 //! Opens immediately after connecting to the robot in **Game Control Mode** (`active_tool = None`):
-//! - Full-bleed daylight 3D Robo-One arena where the robot ALWAYS faces Front (`+Z`) in Control
-//!   world coordinates while the circular arena mat & Top-Right Heading Compass rotate smoothly
-//!   with the robot's live yaw heading
+//! - Full-bleed daylight 3D Robo-One arena where the robot stays centered and torso-aligned to
+//!   Front (`+Z`) on the world grid while the floor grid scrolls underneath during walking and
+//!   dragging the viewport / ViewCube freely rotates the entire grid + robot 360° horizontally
 //! - Top-Left Arena Attitude & Balance card (`WALK`/`READY`/`CATCH`/`FALL`, pitch/roll bars,
 //!   Balance ON/OFF, Reset, Engage Drive)
-//! - Top-Right Tactical Heading Compass (`HDG 000°`, rotating N/E/S/W dial, fixed Front arrow)
+//! - Top-Right interactive 26-region ViewCube (always unobstructed when the drawer is closed)
 //! - Event-driven Top-Center Fall Recovery banner (appears only during a latched fall or recovery)
-//! - Bottom-Left Gamepad Movement Cluster (virtual analog joystick + `↺ L`/`↻ R` spin triggers +
-//!   `WALK`/`STAND` toggle + tabular velocity readout)
-//! - Bottom-Right 2×3 Robo-One Combat Action Pad (`Guard`, `Left Jab`, `Right Cross`, `Front Kick`,
-//!   `Combo`, `Get Up`, swapping into a live progress gauge + `CANCEL MOVE` during playback)
+//! - Bottom-Left Gamepad Left Stick (`TURN / LEAN`: horizontal yaw turn + vertical torso pitch
+//!   lean + `WALK`/`STAND` toggle + tabular readout)
+//! - Bottom-Right Gamepad Right Stick (`WALK / STRAFE`: vertical forward/back + horizontal lateral
+//!   strafe + tabular readout) with floating 2×3 Robo-One Combat Action Pad stacked directly above it
 //! - Single unified collapsible **Tools Drawer** toggled from the Top HUD Bar with 5 tabs
 //!   (`Joints | Moves | Tune | Tele | Setup`) and overflow-safe responsive layout.
 
@@ -80,7 +80,7 @@ impl RockyStudioApp {
 
         let telem = self.model.latest_telemetry;
         let estop = self.model.is_estop_active();
-        let show_ghost = telem.active_mode == ControlMode::Drive;
+        let show_ghost = self.show_target_ghost && telem.active_mode == ControlMode::Drive;
 
         // Gate per-foot contact visualization on simulator/sensor GRF validity.
         let grf_valid = telem.estimator.valid_mask & estimator_valid::GRF != 0;
@@ -122,8 +122,6 @@ impl RockyStudioApp {
                 imu_available: telem.imu.available,
                 imu_pitch_rad: telem.imu.pitch_rad,
                 imu_roll_rad: telem.imu.roll_rad,
-                imu_yaw_rad: telem.imu.yaw_rad,
-                front_lock: self.front_lock,
                 fall_event_active: self.fall_event_active
                     || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
                         && telem.imu.available),
@@ -207,7 +205,7 @@ impl RockyStudioApp {
     }
 
     fn render_control_floating_hud(&mut self, ui: &mut egui::Ui, vp_rect: Rect) {
-        self.viewport_hud_rects = [Rect::NOTHING; 6];
+        self.viewport_hud_rects = [Rect::NOTHING; 7];
         if vp_rect.width() < 220.0 || vp_rect.height() < 180.0 {
             return;
         }
@@ -220,10 +218,10 @@ impl RockyStudioApp {
         // ── Slot 0: Top-Left Arena Attitude & Balance Card ───────────────────
         let right_reserve = if drawer_open && !is_portrait {
             self.ui_metrics.side_sheet_width.min(vp_rect.width() - 24.0) + pad
-        } else if !self.front_lock && self.show_view_cube {
+        } else if self.show_view_cube {
             152.0
         } else {
-            124.0
+            24.0
         };
         let att_w = (if compact_vp { 206.0_f32 } else { 236.0_f32 })
             .min((vp_rect.width() - right_reserve - pad * 2.0).max(176.0));
@@ -383,7 +381,7 @@ impl RockyStudioApp {
             });
         self.viewport_hud_rects[0] = att_resp.response.rect.expand(3.0);
 
-        // ── Slot 4: Top-Right Heading Compass (Front-Lock Mode) OR Drag Strip (Joints Mode) ──
+        // ── Slot 4: Direct-Pose Drag Strip (Joints Mode only; Top-Right stays clear for ViewCube) ──
         if self.active_tool == Some(ControlTool::Joints) && !self.fall_event_active {
             let strip_w = 248.0_f32.min((vp_rect.width() - pad * 2.0).max(196.0));
             let strip_pos = pos2(vp_rect.left() + pad, att_resp.response.rect.bottom() + 8.0);
@@ -420,53 +418,6 @@ impl RockyStudioApp {
                     });
                 });
             self.viewport_hud_rects[4] = strip_resp.response.rect.expand(3.0);
-        } else if self.front_lock && (!drawer_open || is_portrait) {
-            let compass_w = 104.0;
-            let compass_h = 114.0;
-            let compass_area = Rect::from_min_size(
-                pos2(vp_rect.right() - compass_w - pad, vp_rect.top() + pad),
-                vec2(compass_w, compass_h),
-            );
-            let mut comp_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(compass_area)
-                    .layout(Layout::top_down(Align::Center)),
-            );
-            comp_ui.set_clip_rect(vp_rect);
-            let heading_rad = self.model.latest_telemetry.imu.yaw_rad;
-            let comp_resp = theme::hud_frame()
-                .inner_margin(Margin::symmetric(8, 7))
-                .show(&mut comp_ui, |ui| {
-                    ui.set_width(compass_w - 16.0);
-                    let dial_resp = paint_heading_compass(ui, heading_rad);
-                    if dial_resp
-                        .on_hover_text(
-                            "Robot locked facing Front (+Z) — click to unlock Free Camera",
-                        )
-                        .clicked()
-                    {
-                        self.front_lock = false;
-                    }
-                    let deg = if heading_rad.is_finite() {
-                        heading_rad.to_degrees().rem_euclid(360.0)
-                    } else {
-                        0.0
-                    };
-                    ui.label(
-                        RichText::new(format!("HDG {:03.0}°", deg))
-                            .monospace()
-                            .strong()
-                            .size(11.5)
-                            .color(theme::INK_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("FRONT LOCK")
-                            .strong()
-                            .size(9.5)
-                            .color(theme::ACCENT_PRIMARY_DARK),
-                    );
-                });
-            self.viewport_hud_rects[4] = comp_resp.response.rect.expand(3.0);
         }
 
         // ── Slot 1: Event-Driven Fall Recovery Banner (ONLY on active fall / recovery) ──
@@ -608,192 +559,56 @@ impl RockyStudioApp {
             self.viewport_hud_rects[1] = banner_resp.response.rect.expand(3.0);
         }
 
-        // Bottom piloting HUDs (suppressed cleanly if portrait drawer occupies the bottom half)
+        // Bottom two-handed dual-stick gamepad HUD + floating combat action pad
+        // (suppressed cleanly if portrait drawer occupies the bottom half).
         let suppress_bottom_hud = (drawer_open && is_portrait) || vp_rect.height() < 260.0;
         if !suppress_bottom_hud {
-            // ── Slot 2: Bottom-Left Robo-One Gamepad Movement Cluster ────────
-            let pad_diam = if compact_vp {
-                114.0
+            let stick_diam = if compact_vp {
+                108.0_f32
             } else {
-                self.ui_metrics.walk_pad_diam
+                self.ui_metrics.walk_pad_diam.clamp(124.0, 144.0)
             };
-            let walk_w = (pad_diam + 146.0).min((vp_rect.width() - pad * 2.0).max(228.0));
-            let walk_h = pad_diam + 56.0;
-            let walk_area = Rect::from_min_size(
-                pos2(vp_rect.left() + pad, vp_rect.bottom() - walk_h - pad),
-                vec2(walk_w, walk_h),
+            let pod_w = (stick_diam + 34.0)
+                .max(166.0)
+                .min((vp_rect.width() * 0.45 - pad).max(146.0));
+            let pod_h = stick_diam + 74.0;
+
+            // ── Slot 2: Bottom-Left Thumbstick (Turn X + Torso Lean Y) ───────
+            let left_area = Rect::from_min_size(
+                pos2(vp_rect.left() + pad, vp_rect.bottom() - pod_h - pad),
+                vec2(pod_w, pod_h),
             );
-            let mut walk_ui = ui.new_child(
+            let mut left_ui = ui.new_child(
                 UiBuilder::new()
-                    .max_rect(walk_area)
+                    .max_rect(left_area)
                     .layout(Layout::top_down(Align::LEFT)),
             );
-            walk_ui.set_clip_rect(vp_rect);
-            let walk_resp = theme::hud_frame()
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(&mut walk_ui, |ui| {
-                    ui.set_width(walk_w - 24.0);
+            left_ui.set_clip_rect(vp_rect);
+            let left_resp = theme::hud_frame()
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(&mut left_ui, |ui| {
+                    let inner_w = pod_w - 24.0;
+                    ui.set_width(inner_w);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("DRIVE STICK")
+                            RichText::new("TURN · LEAN")
                                 .strong()
-                                .size(11.5)
+                                .size(11.0)
                                 .color(theme::INK_SECONDARY),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(gp) = &self.active_gamepad_name {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "PAD · {}",
-                                        gp.chars().take(12).collect::<String>()
-                                    ))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(theme::ACCENT_PRIMARY_DARK),
-                                );
-                            }
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-
-                        // Interactive Circular Gamepad Analog Stick
-                        let (stick_rect, stick_resp) =
-                            ui.allocate_exact_size(Vec2::splat(pad_diam), Sense::click_and_drag());
-                        let center = stick_rect.center();
-                        let radius = pad_diam * 0.47;
-
-                        if stick_resp.dragged() {
-                            if let Some(pos) = stick_resp.interact_pointer_pos() {
-                                let delta = pos - center;
-                                let clamped = if delta.length() > radius {
-                                    delta.normalized() * radius
-                                } else {
-                                    delta
-                                };
-                                self.pad_vx = (-clamped.y / radius).clamp(-1.0, 1.0);
-                                self.pad_vy = (-clamped.x / radius).clamp(-1.0, 1.0);
-                                if !self.model.walk_cmd.walk_enabled {
-                                    self.model.walk_cmd.walk_enabled = true;
-                                }
-                                if self.model.requested_mode == ControlMode::Teach
-                                    && !self.model.is_estop_active()
-                                {
-                                    self.model.set_authority_mode(ControlMode::Drive);
-                                }
-                            }
-                        } else {
-                            self.pad_vx = 0.0;
-                            self.pad_vy = 0.0;
-                        }
-
-                        paint_game_joystick(
-                            ui.painter(),
-                            center,
-                            radius,
-                            self.model.walk_cmd.vx,
-                            self.model.walk_cmd.vy,
-                            stick_resp.dragged() || self.model.walk_cmd.walk_enabled,
-                        );
-
-                        // Right Column: Spin Trigger Pads + Walk/Stand + Readouts
-                        ui.vertical(|ui| {
-                            let col_w = ui.available_width().max(112.0);
-                            let mut yaw_hold = 0.0_f32;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let trig_w = ((col_w - 6.0) * 0.5).floor().max(52.0);
-                                let trig_size = Vec2::new(trig_w, 44.0);
-                                let ql_active = self.pad_yaw > 0.05;
-                                let qr_active = self.pad_yaw < -0.05;
-
-                                let ql = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("↺ L")
-                                                .strong()
-                                                .size(14.0)
-                                                .color(if ql_active {
-                                                    Color32::WHITE
-                                                } else {
-                                                    theme::INK_PRIMARY
-                                                }),
-                                        )
-                                        .fill(if ql_active {
-                                            theme::ACCENT_PRIMARY
-                                        } else {
-                                            theme::BG_SUBTLE
-                                        })
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if ql_active {
-                                                theme::ACCENT_PRIMARY_DARK
-                                            } else {
-                                                theme::BORDER_STRONG
-                                            },
-                                        ))
-                                        .min_size(trig_size)
-                                        .corner_radius(CornerRadius::same(8)),
-                                    )
-                                    .on_hover_text("Hold to spin left (Q) — arena rotates while Rocky stays facing Front");
-
-                                let qr = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("↻ R")
-                                                .strong()
-                                                .size(14.0)
-                                                .color(if qr_active {
-                                                    Color32::WHITE
-                                                } else {
-                                                    theme::INK_PRIMARY
-                                                }),
-                                        )
-                                        .fill(if qr_active {
-                                            theme::ACCENT_PRIMARY
-                                        } else {
-                                            theme::BG_SUBTLE
-                                        })
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if qr_active {
-                                                theme::ACCENT_PRIMARY_DARK
-                                            } else {
-                                                theme::BORDER_STRONG
-                                            },
-                                        ))
-                                        .min_size(trig_size)
-                                        .corner_radius(CornerRadius::same(8)),
-                                    )
-                                    .on_hover_text("Hold to spin right (E) — arena rotates while Rocky stays facing Front");
-
-                                if ql.is_pointer_button_down_on() {
-                                    yaw_hold = 0.85;
-                                } else if qr.is_pointer_button_down_on() {
-                                    yaw_hold = -0.85;
-                                }
-                            });
-                            self.pad_yaw = yaw_hold;
-                            if yaw_hold.abs() > 0.01 {
-                                self.model.walk_cmd.walk_enabled = true;
-                                if self.model.requested_mode == ControlMode::Teach
-                                    && !self.model.is_estop_active()
-                                {
-                                    self.model.set_authority_mode(ControlMode::Drive);
-                                }
-                            }
-
-                            ui.add_space(6.0);
                             let walking = self.model.walk_cmd.walk_enabled;
                             let w_btn = theme::segmented_button(
-                                if walking { "WALK ON" } else { "STAND" },
+                                if walking { "WALK" } else { "STAND" },
                                 walking,
                                 theme::ACCENT_NOMINAL,
-                                Vec2::new(col_w, 38.0),
+                                Vec2::new(56.0, 24.0),
                             );
-                            if ui.add(w_btn).clicked() {
+                            if ui
+                                .add(w_btn)
+                                .on_hover_text("Toggle stepping gait on/off")
+                                .clicked()
+                            {
                                 if !walking
                                     && self.model.requested_mode == ControlMode::Teach
                                     && !self.model.is_estop_active()
@@ -807,195 +622,356 @@ impl RockyStudioApp {
                                     self.pad_yaw = 0.0;
                                 }
                             }
+                        });
+                    });
 
-                            ui.add_space(5.0);
+                    ui.add_space(5.0);
+                    ui.vertical_centered(|ui| {
+                        let (stick_rect, stick_resp) =
+                            ui.allocate_exact_size(Vec2::splat(stick_diam), Sense::click_and_drag());
+                        let center = stick_rect.center();
+                        let radius = stick_diam * 0.47;
+
+                        if stick_resp.dragged() {
+                            if let Some(pos) = stick_resp.interact_pointer_pos() {
+                                let delta = pos - center;
+                                let clamped = if delta.length() > radius {
+                                    delta.normalized() * radius
+                                } else {
+                                    delta
+                                };
+                                self.pad_yaw = (-clamped.x / radius).clamp(-1.0, 1.0);
+                                self.pad_lean = (-clamped.y / radius).clamp(-1.0, 1.0);
+                                if self.pad_yaw.abs() > 0.12 && !self.model.walk_cmd.walk_enabled {
+                                    self.model.walk_cmd.walk_enabled = true;
+                                }
+                                if self.model.requested_mode == ControlMode::Teach
+                                    && !self.model.is_estop_active()
+                                {
+                                    self.model.set_authority_mode(ControlMode::Drive);
+                                }
+                            }
+                        } else {
+                            self.pad_yaw = 0.0;
+                            self.pad_lean = 0.0;
+                        }
+
+                        let lean_active = self.model.walk_cmd.lean_pitch.abs() > 0.05;
+                        let yaw_active = self.model.walk_cmd.yaw_rate.abs() > 0.05;
+                        paint_game_joystick(
+                            ui.painter(),
+                            center,
+                            radius,
+                            -self.model.walk_cmd.yaw_rate,
+                            self.model.walk_cmd.lean_pitch,
+                            stick_resp.dragged() || lean_active || yaw_active,
+                            if lean_active && !yaw_active {
+                                theme::ACCENT_DRIVE
+                            } else {
+                                theme::ACCENT_PRIMARY
+                            },
+                            ["▲", "▼", "↺", "↻"],
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "YAW {:+.2} · LEAN {:+3.0}°",
+                                self.model.walk_cmd.yaw_rate,
+                                self.model.walk_cmd.lean_pitch * 14.0
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(theme::INK_SECONDARY),
+                        );
+                    });
+                });
+            self.viewport_hud_rects[2] = left_resp.response.rect.expand(3.0);
+
+            // ── Slot 3: Bottom-Right Thumbstick (Walk Fwd/Back Y + Strafe X) ─
+            // Hidden cleanly whenever the right-side Landscape Tools Drawer is open.
+            let avail_right_w = vp_rect.width() - pod_w - pad * 3.0;
+            if !drawer_open && avail_right_w >= pod_w {
+                let right_area = Rect::from_min_size(
+                    pos2(
+                        vp_rect.right() - pod_w - pad,
+                        vp_rect.bottom() - pod_h - pad,
+                    ),
+                    vec2(pod_w, pod_h),
+                );
+                let mut right_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(right_area)
+                        .layout(Layout::top_down(Align::LEFT)),
+                );
+                right_ui.set_clip_rect(vp_rect);
+                let right_resp = theme::hud_frame()
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(&mut right_ui, |ui| {
+                        let inner_w = pod_w - 24.0;
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("WALK · STRAFE")
+                                    .strong()
+                                    .size(11.0)
+                                    .color(theme::INK_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(gp) = &self.active_gamepad_name {
+                                    ui.label(
+                                        RichText::new("PAD")
+                                            .monospace()
+                                            .strong()
+                                            .size(10.0)
+                                            .color(theme::ACCENT_PRIMARY_DARK),
+                                    )
+                                    .on_hover_text(gp);
+                                }
+                            });
+                        });
+
+                        ui.add_space(5.0);
+                        ui.vertical_centered(|ui| {
+                            let (stick_rect, stick_resp) = ui.allocate_exact_size(
+                                Vec2::splat(stick_diam),
+                                Sense::click_and_drag(),
+                            );
+                            let center = stick_rect.center();
+                            let radius = stick_diam * 0.47;
+
+                            if stick_resp.dragged() {
+                                if let Some(pos) = stick_resp.interact_pointer_pos() {
+                                    let delta = pos - center;
+                                    let clamped = if delta.length() > radius {
+                                        delta.normalized() * radius
+                                    } else {
+                                        delta
+                                    };
+                                    self.pad_vx = (-clamped.y / radius).clamp(-1.0, 1.0);
+                                    self.pad_vy = (-clamped.x / radius).clamp(-1.0, 1.0);
+                                    if !self.model.walk_cmd.walk_enabled {
+                                        self.model.walk_cmd.walk_enabled = true;
+                                    }
+                                    if self.model.requested_mode == ControlMode::Teach
+                                        && !self.model.is_estop_active()
+                                    {
+                                        self.model.set_authority_mode(ControlMode::Drive);
+                                    }
+                                }
+                            } else {
+                                self.pad_vx = 0.0;
+                                self.pad_vy = 0.0;
+                            }
+
+                            paint_game_joystick(
+                                ui.painter(),
+                                center,
+                                radius,
+                                -self.model.walk_cmd.vy,
+                                self.model.walk_cmd.vx,
+                                stick_resp.dragged() || self.model.walk_cmd.walk_enabled,
+                                theme::ACCENT_PRIMARY,
+                                ["▲", "▼", "◄", "►"],
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "FWD {:+.2} · STR {:+.2}\nYAW {:+.2}",
-                                    self.model.walk_cmd.vx,
-                                    self.model.walk_cmd.vy,
-                                    self.model.walk_cmd.yaw_rate
+                                    "FWD {:+.2} · STR {:+.2}",
+                                    self.model.walk_cmd.vx, self.model.walk_cmd.vy
                                 ))
                                 .monospace()
-                                .size(11.0)
+                                .size(10.5)
                                 .color(theme::INK_SECONDARY),
                             );
                         });
                     });
-                });
-            self.viewport_hud_rects[2] = walk_resp.response.rect.expand(3.0);
+                self.viewport_hud_rects[3] = right_resp.response.rect.expand(3.0);
 
-            // ── Slot 3: Bottom-Right 2×3 Robo-One Combat Action Pad ──────────
-            // Hidden cleanly whenever the right-side Landscape Tools Drawer is open so they never collide.
-            let avail_right_w = vp_rect.width() - walk_w - pad * 3.0;
-            if !drawer_open && avail_right_w >= 210.0 {
-                let moves_w = avail_right_w.min(324.0);
-                let moves_h = 204.0;
-                let moves_area = Rect::from_min_size(
-                    pos2(
-                        vp_rect.right() - moves_w - pad,
-                        vp_rect.bottom() - moves_h - pad,
-                    ),
-                    vec2(moves_w, moves_h),
-                );
-                let mut moves_ui = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(moves_area)
-                        .layout(Layout::bottom_up(Align::RIGHT)),
-                );
-                moves_ui.set_clip_rect(vp_rect);
-                let slots = self.resolve_combat_slots();
-                let show_pad_hints = self.active_gamepad_name.is_some();
+                // ── Slot 6: Floating Combat Action Pad (Stacked Above Right Stick) ──
+                let view_cube_bottom = vp_rect.top()
+                    + if self.show_view_cube {
+                        if compact_vp { 122.0 } else { 142.0 }
+                    } else {
+                        pad
+                    };
+                let combat_bottom = right_resp.response.rect.top() - 8.0;
+                let avail_combat_h = combat_bottom - view_cube_bottom;
+                if avail_combat_h >= 122.0 {
+                    let combat_w = (pod_w.max(216.0))
+                        .min((vp_rect.width() - pod_w - pad * 3.0).max(196.0))
+                        .min(256.0);
+                    let btn_h = if avail_combat_h >= 164.0 { 36.0 } else { 29.0 };
+                    let combat_area = Rect::from_min_max(
+                        pos2(vp_rect.right() - combat_w - pad, view_cube_bottom),
+                        pos2(vp_rect.right() - pad, combat_bottom),
+                    );
+                    let mut moves_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(combat_area)
+                            .layout(Layout::bottom_up(Align::RIGHT)),
+                    );
+                    moves_ui.set_clip_rect(vp_rect);
+                    let slots = self.resolve_combat_slots();
+                    let show_pad_hints = self.active_gamepad_name.is_some();
 
-                let moves_resp = theme::hud_frame()
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(&mut moves_ui, |ui| {
-                        ui.set_width(moves_w - 24.0);
-                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("COMBAT PAD")
-                                        .strong()
-                                        .size(11.5)
-                                        .color(theme::INK_SECONDARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let open_actions = egui::Button::new(
-                                        RichText::new("All Moves →")
+                    let moves_resp = theme::hud_frame()
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(&mut moves_ui, |ui| {
+                            ui.set_width(combat_w - 20.0);
+                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("COMBAT PAD")
                                             .strong()
-                                            .size(11.5)
-                                            .color(theme::ACCENT_PRIMARY_DARK),
-                                    )
-                                    .fill(theme::ACCENT_PRIMARY_SOFT)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(Vec2::new(76.0, 26.0))
-                                    .corner_radius(CornerRadius::same(6));
-                                    if ui.add(open_actions).clicked() {
-                                        self.last_tool = ControlTool::Actions;
-                                        self.active_tool = Some(ControlTool::Actions);
-                                    }
-                                });
-                            });
-
-                            ui.add_space(7.0);
-                            if let Some(pb) = self.model.playback.clone() {
-                                let mv_name = self
-                                    .model
-                                    .moves
-                                    .get(pb.move_idx)
-                                    .map(|m| m.name.as_str())
-                                    .unwrap_or("Sequence");
-                                let kf_lbl = self
-                                    .model
-                                    .moves
-                                    .get(pb.move_idx)
-                                    .and_then(|m| m.keyframes.get(pb.active_keyframe))
-                                    .map(|k| k.label.as_str())
-                                    .unwrap_or("Executing");
-                                ui.label(
-                                    RichText::new(mv_name)
-                                        .strong()
-                                        .size(14.0)
-                                        .color(theme::INK_PRIMARY),
-                                );
-                                ui.label(
-                                    RichText::new(kf_lbl)
-                                        .size(11.5)
-                                        .color(theme::INK_SECONDARY),
-                                );
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::ProgressBar::new(pb.progress.clamp(0.0, 1.0))
-                                        .desired_height(20.0)
-                                        .fill(theme::ACCENT_DRIVE)
-                                        .text(format!("{:.0}%", pb.progress * 100.0)),
-                                );
-                                ui.add_space(8.0);
-                                let stop_btn = egui::Button::new(
-                                    RichText::new("CANCEL MOVE")
-                                        .strong()
-                                        .size(13.5)
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(theme::ACCENT_DANGER)
-                                .stroke(Stroke::new(1.2, theme::ACCENT_DANGER_INK))
-                                .min_size(Vec2::new(ui.available_width(), 44.0))
-                                .corner_radius(CornerRadius::same(8));
-                                if ui.add(stop_btn).clicked() {
-                                    self.model.stop_playback();
-                                }
-                            } else {
-                                let cell_w = ((ui.available_width() - 6.0) * 0.5).floor().max(86.0);
-                                egui::Grid::new("robo_one_combat_pad_2x3")
-                                    .num_columns(2)
-                                    .spacing([6.0, 6.0])
-                                    .show(ui, |ui| {
-                                        for (idx, slot) in slots.iter().enumerate() {
-                                            let (fill, stroke, text_col) = match slot.role {
-                                                CombatRole::Defense => (
-                                                    theme::ACCENT_PRIMARY_SOFT,
-                                                    theme::ACCENT_PRIMARY,
-                                                    theme::ACCENT_PRIMARY_DARK,
-                                                ),
-                                                CombatRole::Strike => (
-                                                    theme::ACCENT_DRIVE_SOFT,
-                                                    theme::ACCENT_DRIVE,
-                                                    theme::ACCENT_DRIVE_INK,
-                                                ),
-                                                CombatRole::Combo => (
-                                                    theme::ACCENT_COMBO_SOFT,
-                                                    theme::ACCENT_COMBO,
-                                                    theme::ACCENT_COMBO,
-                                                ),
-                                                CombatRole::Recovery => (
-                                                    theme::ACCENT_NOMINAL_SOFT,
-                                                    theme::ACCENT_NOMINAL,
-                                                    theme::ACCENT_NOMINAL,
-                                                ),
-                                            };
-                                            let caption = if show_pad_hints {
-                                                format!("{} [{}]", slot.label, slot.pad_hint)
-                                            } else {
-                                                slot.label.clone()
-                                            };
-                                            let b = egui::Button::new(
-                                                RichText::new(caption)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(text_col),
-                                            )
-                                            .fill(fill)
-                                            .stroke(Stroke::new(1.0, stroke))
-                                            .min_size(Vec2::new(cell_w, 44.0))
-                                            .corner_radius(CornerRadius::same(8));
-
-                                            if ui.add(b).clicked() {
-                                                if slot.is_get_up && self.fall_event_active {
-                                                    self.operator_confirmed = true;
-                                                    self.get_up_requested = true;
-                                                } else if let Some(move_idx) = slot.move_idx {
-                                                    if self.model.requested_mode
-                                                        == ControlMode::Teach
-                                                        && !self.model.is_estop_active()
-                                                    {
-                                                        self.model
-                                                            .set_authority_mode(ControlMode::Drive);
-                                                    }
-                                                    self.model.walk_cmd.walk_enabled = false;
-                                                    self.model.play_move(move_idx);
-                                                } else {
-                                                    self.manual_reset_upright_and_clear();
-                                                }
-                                            }
-                                            if idx % 2 == 1 {
-                                                ui.end_row();
-                                            }
+                                            .size(11.0)
+                                            .color(theme::INK_SECONDARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let open_actions = egui::Button::new(
+                                            RichText::new("Moves →")
+                                                .strong()
+                                                .size(11.0)
+                                                .color(theme::ACCENT_PRIMARY_DARK),
+                                        )
+                                        .fill(theme::ACCENT_PRIMARY_SOFT)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(Vec2::new(62.0, 22.0))
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add(open_actions).clicked() {
+                                            self.last_tool = ControlTool::Actions;
+                                            self.active_tool = Some(ControlTool::Actions);
                                         }
                                     });
-                            }
+                                });
+
+                                ui.add_space(5.0);
+                                if let Some(pb) = self.model.playback.clone() {
+                                    let mv_name = self
+                                        .model
+                                        .moves
+                                        .get(pb.move_idx)
+                                        .map(|m| m.name.as_str())
+                                        .unwrap_or("Sequence");
+                                    let kf_lbl = self
+                                        .model
+                                        .moves
+                                        .get(pb.move_idx)
+                                        .and_then(|m| m.keyframes.get(pb.active_keyframe))
+                                        .map(|k| k.label.as_str())
+                                        .unwrap_or("Executing");
+                                    ui.label(
+                                        RichText::new(mv_name)
+                                            .strong()
+                                            .size(13.0)
+                                            .color(theme::INK_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(kf_lbl)
+                                            .size(11.0)
+                                            .color(theme::INK_SECONDARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(pb.progress.clamp(0.0, 1.0))
+                                            .desired_height(16.0)
+                                            .fill(theme::ACCENT_DRIVE)
+                                            .text(format!("{:.0}%", pb.progress * 100.0)),
+                                    );
+                                    ui.add_space(6.0);
+                                    let stop_btn = egui::Button::new(
+                                        RichText::new("CANCEL MOVE")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT_DANGER)
+                                    .stroke(Stroke::new(1.2, theme::ACCENT_DANGER_INK))
+                                    .min_size(Vec2::new(ui.available_width(), 36.0))
+                                    .corner_radius(CornerRadius::same(8));
+                                    if ui.add(stop_btn).clicked() {
+                                        self.model.stop_playback();
+                                    }
+                                } else {
+                                    let cell_w =
+                                        ((ui.available_width() - 5.0) * 0.5).floor().max(76.0);
+                                    egui::Grid::new("robo_one_combat_pad_2x3")
+                                        .num_columns(2)
+                                        .spacing([5.0, 5.0])
+                                        .show(ui, |ui| {
+                                            for (idx, slot) in slots.iter().enumerate() {
+                                                let (fill, stroke, text_col) = match slot.role {
+                                                    CombatRole::Defense => (
+                                                        theme::ACCENT_PRIMARY_SOFT,
+                                                        theme::ACCENT_PRIMARY,
+                                                        theme::ACCENT_PRIMARY_DARK,
+                                                    ),
+                                                    CombatRole::Strike => (
+                                                        theme::ACCENT_DRIVE_SOFT,
+                                                        theme::ACCENT_DRIVE,
+                                                        theme::ACCENT_DRIVE_INK,
+                                                    ),
+                                                    CombatRole::Combo => (
+                                                        theme::ACCENT_COMBO_SOFT,
+                                                        theme::ACCENT_COMBO,
+                                                        theme::ACCENT_COMBO,
+                                                    ),
+                                                    CombatRole::Recovery => (
+                                                        theme::ACCENT_NOMINAL_SOFT,
+                                                        theme::ACCENT_NOMINAL,
+                                                        theme::ACCENT_NOMINAL,
+                                                    ),
+                                                };
+                                                let caption = if show_pad_hints {
+                                                    format!("{} [{}]", slot.label, slot.pad_hint)
+                                                } else {
+                                                    slot.label.clone()
+                                                };
+                                                let b = egui::Button::new(
+                                                    RichText::new(caption)
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(text_col),
+                                                )
+                                                .fill(fill)
+                                                .stroke(Stroke::new(1.0, stroke))
+                                                .min_size(Vec2::new(cell_w, btn_h))
+                                                .corner_radius(CornerRadius::same(7));
+
+                                                if ui.add(b).clicked() {
+                                                    if slot.is_get_up && self.fall_event_active {
+                                                        self.operator_confirmed = true;
+                                                        self.get_up_requested = true;
+                                                    } else if let Some(move_idx) = slot.move_idx {
+                                                        if self.model.requested_mode
+                                                            == ControlMode::Teach
+                                                            && !self.model.is_estop_active()
+                                                        {
+                                                            self.model.set_authority_mode(
+                                                                ControlMode::Drive,
+                                                            );
+                                                        }
+                                                        self.model.walk_cmd.walk_enabled = false;
+                                                        self.model.play_move(move_idx);
+                                                    } else {
+                                                        self.manual_reset_upright_and_clear();
+                                                    }
+                                                }
+                                                if idx % 2 == 1 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+                                }
+                            });
                         });
-                    });
-                self.viewport_hud_rects[3] = moves_resp.response.rect.expand(3.0);
+                    self.viewport_hud_rects[6] = moves_resp.response.rect.expand(3.0);
+                }
             }
         }
 
@@ -1183,6 +1159,12 @@ impl RockyStudioApp {
                         self.viewport.drag_mode = mode;
                     }
                 }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+                ui.checkbox(&mut self.show_target_ghost, "Target Ghost");
+                ui.checkbox(&mut self.viewport.show_joint_markers, "Joint Markers");
             });
         });
 
@@ -1788,7 +1770,7 @@ impl RockyStudioApp {
                 RichText::new(format!(
                     "Cmd vx {:+.2} ({:+.2} m/s) → Ach {} m/s",
                     cmd_vx,
-                    cmd_vx * 0.5,
+                    cmd_vx * rk_proto::WALK_SPEED_SCALE_M_S,
                     world_ms(bal.world_vel_m_s[2]),
                 ))
                 .monospace()
@@ -2033,17 +2015,30 @@ impl RockyStudioApp {
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                if ui
-                    .checkbox(&mut self.front_lock, "Front Lock (+Z)")
-                    .changed()
-                    && self.front_lock
-                {
-                    self.viewport
-                        .apply_preset_for_rig(CameraPreset::Front, &self.model.rig);
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for (lbl, preset) in [
+                    ("Rear View", CameraPreset::Back),
+                    ("Front View", CameraPreset::Front),
+                    ("Iso View", CameraPreset::Iso),
+                ] {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(lbl).size(12.0))
+                                .min_size(Vec2::new(0.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.viewport.apply_preset_for_rig(preset, &self.model.rig);
+                    }
                 }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                 ui.checkbox(&mut self.viewport.show_grid, "Arena Floor");
                 ui.checkbox(&mut self.viewport.show_joint_markers, "Joint Markers");
+                ui.checkbox(&mut self.show_target_ghost, "Target Ghost");
                 ui.checkbox(&mut self.show_view_cube, "ViewCube");
                 if ui
                     .add(
@@ -2138,79 +2133,22 @@ impl RockyStudioApp {
     }
 }
 
-/// Paints the circular Robo-One tactical heading compass.
-/// Because the robot stays locked facing Front (`+Z`), the cardinal ring rotates by `-heading_yaw_rad`
-/// around a fixed orange Front chevron (`▲`) so turning is immediately readable.
-fn paint_heading_compass(ui: &mut egui::Ui, heading_yaw_rad: f32) -> egui::Response {
-    let dial_size = 64.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(dial_size), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
 
-    let p = ui.painter();
-    let c = rect.center();
-    let r = dial_size * 0.45;
-    let heading = if heading_yaw_rad.is_finite() {
-        heading_yaw_rad
-    } else {
-        0.0
-    };
-
-    p.circle_filled(c, r, theme::BG_SUBTLE);
-    p.circle_stroke(c, r, Stroke::new(1.5, theme::BORDER_STRONG));
-    p.circle_stroke(c, r * 0.62, Stroke::new(0.8, theme::BORDER_HAIRLINE));
-
-    // Rotating arena cardinal ticks (N highlighted in arena orange)
-    for (k, lbl) in [(0, "N"), (1, "E"), (2, "S"), (3, "W")] {
-        let base_a = k as f32 * std::f32::consts::FRAC_PI_2;
-        let a = base_a - heading;
-        let dir = vec2(a.sin(), -a.cos());
-        let p_outer = c + dir * r;
-        let p_inner = c + dir * (r - if k == 0 { 7.0 } else { 5.0 });
-        let col = if k == 0 {
-            Color32::from_rgb(234, 88, 12)
-        } else {
-            theme::INK_MUTED
-        };
-        p.line_segment(
-            [p_inner, p_outer],
-            Stroke::new(if k == 0 { 2.2 } else { 1.2 }, col),
-        );
-        let p_txt = c + dir * (r - 12.5);
-        p.text(
-            p_txt,
-            egui::Align2::CENTER_CENTER,
-            lbl,
-            FontId::monospace(if k == 0 { 9.5 } else { 8.5 }),
-            col,
-        );
-    }
-
-    // Fixed forward robot arrow pointing UP (Front +Z)
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(c.x, c.y - 9.0),
-            pos2(c.x + 6.0, c.y + 6.0),
-            pos2(c.x, c.y + 2.5),
-            pos2(c.x - 6.0, c.y + 6.0),
-        ],
-        theme::ACCENT_PRIMARY,
-        Stroke::new(1.0, Color32::WHITE),
-    ));
-
-    resp
-}
-
-/// Paints the tactile Robo-One virtual analog joystick with deadzone ring, directional chevrons,
-/// live command vector, and illuminated thumbstick cap.
+/// Paints a tactile Robo-One virtual analog thumbstick with deadzone ring,
+/// directional markers, live command vector, and illuminated thumbstick cap.
+///
+/// `stick_x` (`-1..+1`) shifts the knob horizontally (`+1` = right);
+/// `stick_y` (`-1..+1`) shifts the knob vertically (`+1` = up).
+#[allow(clippy::too_many_arguments)]
 fn paint_game_joystick(
     p: &egui::Painter,
     center: Pos2,
     radius: f32,
-    vx: f32,
-    vy: f32,
+    stick_x: f32,
+    stick_y: f32,
     active: bool,
+    accent: Color32,
+    axis_glyphs: [&str; 4],
 ) {
     // Outer bezel & recessed dish
     p.circle_filled(center, radius, theme::BG_SUBTLE);
@@ -2220,7 +2158,7 @@ fn paint_game_joystick(
         Stroke::new(
             1.8,
             if active {
-                theme::ACCENT_PRIMARY
+                accent
             } else {
                 theme::BORDER_STRONG
             },
@@ -2247,40 +2185,37 @@ fn paint_game_joystick(
         ],
         Stroke::new(1.0, theme::BORDER_HAIRLINE),
     );
-    // Directional chevrons around perimeter
+    // Directional axis markers around perimeter: [top, bottom, left, right]
     let chev_r = radius - 9.0;
     for (dir, sym) in [
-        (vec2(0.0, -chev_r), "▲"),
-        (vec2(0.0, chev_r), "▼"),
-        (vec2(-chev_r, 0.0), "◄"),
-        (vec2(chev_r, 0.0), "►"),
+        (vec2(0.0, -chev_r), axis_glyphs[0]),
+        (vec2(0.0, chev_r), axis_glyphs[1]),
+        (vec2(-chev_r, 0.0), axis_glyphs[2]),
+        (vec2(chev_r, 0.0), axis_glyphs[3]),
     ] {
         p.text(
             center + dir,
             egui::Align2::CENTER_CENTER,
             sym,
-            FontId::proportional(9.5),
+            FontId::proportional(10.0),
             theme::INK_MUTED,
         );
     }
 
     let knob_pos = pos2(
-        center.x - vy.clamp(-1.0, 1.0) * radius * 0.78,
-        center.y - vx.clamp(-1.0, 1.0) * radius * 0.78,
+        center.x + stick_x.clamp(-1.0, 1.0) * radius * 0.78,
+        center.y - stick_y.clamp(-1.0, 1.0) * radius * 0.78,
     );
     if (knob_pos - center).length() > 4.0 {
-        p.line_segment(
-            [center, knob_pos],
-            Stroke::new(3.0, theme::ACCENT_PRIMARY_SOFT),
-        );
+        p.line_segment([center, knob_pos], Stroke::new(3.0, accent.linear_multiply(0.35)));
     }
 
-    let knob_r = (radius * 0.36).clamp(17.0, 24.0);
+    let knob_r = (radius * 0.36).clamp(16.0, 23.0);
     p.circle_filled(
         knob_pos,
         knob_r,
         if active {
-            theme::ACCENT_PRIMARY
+            accent
         } else {
             theme::ACCENT_PRIMARY_DARK
         },
@@ -2289,7 +2224,7 @@ fn paint_game_joystick(
     p.circle_stroke(
         knob_pos,
         knob_r * 0.48,
-        Stroke::new(1.0, theme::ACCENT_PRIMARY_SOFT),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
     );
 }
 

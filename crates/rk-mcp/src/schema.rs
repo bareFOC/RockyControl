@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 /// Built-in URDF preset identifiers exposed to MCP clients and completions.
 pub const URDF_PRESETS: &[(&str, &str)] = &[
     ("humanoid", "Humanoid (28-DoF Humanoid, 6-DoF+Toe UVC Legs)"),
-    ("striker_biped", "Striker Biped (8-DoF ROS Z-Up)"),
     ("combat_arm", "Combat Arm (6-DoF Continuous + Prismatic)"),
 ];
 
@@ -189,10 +188,10 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "robot_load_preset",
             "Load Built-in Robot Preset",
-            "Loads a bundled robot URDF preset (humanoid, striker_biped, or combat_arm) in safe Teach mode.",
+            "Loads a bundled robot URDF preset (humanoid or combat_arm) in safe Teach mode.",
             object(
                 json!({
-                    "preset": enum_str("Preset identifier", &["humanoid", "striker_biped", "combat_arm"])
+                    "preset": enum_str("Preset identifier", &["humanoid", "combat_arm"])
                 }),
                 &["preset"],
             ),
@@ -698,7 +697,7 @@ pub fn prompt_definitions() -> Vec<Value> {
             "title": "Calibrate Robot Joints & Soft Limits",
             "description": "Guided workflow to inspect joint limits, check zero offsets in Teach mode, and export a verified calibration JSON.",
             "arguments": [
-                {"name": "preset", "description": "Optional robot preset to load first (humanoid, striker_biped, combat_arm)", "required": false}
+                {"name": "preset", "description": "Optional robot preset to load first (humanoid, combat_arm)", "required": false}
             ]
         }),
         json!({

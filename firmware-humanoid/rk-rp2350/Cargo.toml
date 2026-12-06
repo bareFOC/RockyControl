@@ -9,9 +9,7 @@ description = "Rocky Humanoid RP2350 firmware powered by embassy-rp + embassy-us
 # Default Day-1 wired bring-up: USB CDC-ACM serial + onboard bench loopback servo plant.
 # For wired USB Networking (Ethernet-over-USB UDP 10.42.0.2:7777):
 #   cargo build --release --no-default-features --features usb-net,bench-loopback
-default = ["usb-cdc", "bench-loopback", "robot-humanoid"]
-robot-humanoid = ["dep:rk-profile-humanoid"]
-robot-striker = ["dep:rk-profile-striker"]
+default = ["usb-cdc", "bench-loopback"]
 usb-cdc = []
 usb-net = ["dep:embassy-net"]
 # Opt-in MCU-side JointPlant loopback fallback. Disabled in lean hardware builds
@@ -39,8 +37,7 @@ rk-robot-profile = { path = "../../crates/rk-robot-profile", default-features = 
 rk-control = { path = "../../crates/rk-control", default-features = false }
 rk-fw-core = { path = "../rk-fw-core", default-features = false }
 rk-multibus = { path = "../../crates/rk-multibus", default-features = false, optional = true }
-rk-profile-humanoid = { path = "../rk-profile-humanoid", optional = true }
-rk-profile-striker = { path = "../rk-profile-striker", optional = true }
+rk-profile-humanoid = { path = "../rk-profile-humanoid" }
 embedded-hal = "1.0"
 
 # Embassy async embedded stack for RP2350 (Cortex-M33F)

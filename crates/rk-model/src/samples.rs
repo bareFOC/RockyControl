@@ -1,11 +1,6 @@
 //! Additional sample URDF models exercising standard ROS Z-Up orientation,
 //! top-level `<material>` definitions, cylinders, spheres, and prismatic joints.
 
-/// Standard ROS Z-Up 8-DoF compact fighting biped URDF.
-/// Uses top-level `<material>` tags, cylinders aligned on local Z, spheres, and boxes.
-pub const STRIKER_BIPED_ZUP_URDF: &str =
-    include_str!("../../../assets/robots/striker_biped.urdf");
-
 /// 6-DoF ROS Z-Up robotic arm with revolute joints and a prismatic linear gripper slide.
 pub const COMBAT_ARM_6DOF_URDF: &str = r#"<?xml version="1.0"?>
 <robot name="combat_arm_6dof">

@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "rk-fw-core",
     "rk-profile-humanoid",
-    "rk-profile-striker",
     "rk-rp2350",
 ]
 # ESP32-P4 requires the RISC-V esp-hal toolchain (`riscv32imafc-unknown-none-elf`),

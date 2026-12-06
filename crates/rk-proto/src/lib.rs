@@ -344,6 +344,11 @@ bitflags! {
     }
 }
 
+/// Calibrated 1/4-scale full-stick walking speed in m/s (`vx = 1.0`), matched
+/// to Rocky Mk1's physical stride kinematics (`2 * stride_half / step_dur ≈ 0.30 m/s`
+/// at 1.55 Hz) and shared as the single source of truth across control, sim, and UI.
+pub const WALK_SPEED_SCALE_M_S: f32 = 0.30_f32;
+
 /// High-level locomotion & upper-body vertical balance command streamed to the MCU.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct WalkCmd {
@@ -355,6 +360,10 @@ pub struct WalkCmd {
     pub vy: f32,
     /// Normalized yaw turn rate command in `[-1.0, 1.0]`.
     pub yaw_rate: f32,
+    /// Normalized front/back manual torso lean command in `[-1.0, 1.0]`
+    /// (`+` leans torso forward, `-` leans torso backward).
+    #[serde(default)]
+    pub lean_pitch: f32,
     /// Combat crouch depth in `[0.0, 1.0]`.
     pub stance_crouch: f32,
     /// Swing foot lift scale in `[0.1, 1.0]`.
@@ -377,6 +386,7 @@ impl Default for WalkCmd {
             vx: 0.0,
             vy: 0.0,
             yaw_rate: 0.0,
+            lean_pitch: 0.0,
             stance_crouch: 0.12,
             step_height: 0.55,
             cadence_hz: 1.55,
@@ -1300,6 +1310,7 @@ pub fn validate_host_packet(pkt: &HostToMcu) -> Result<(), CodecError> {
     if !w.vx.is_finite()
         || !w.vy.is_finite()
         || !w.yaw_rate.is_finite()
+        || !w.lean_pitch.is_finite()
         || !w.stance_crouch.is_finite()
         || !w.step_height.is_finite()
         || !w.cadence_hz.is_finite()
@@ -1449,6 +1460,7 @@ mod tests {
                 vx: 0.75,
                 vy: -0.25,
                 yaw_rate: 0.4,
+                lean_pitch: -0.35,
                 stance_crouch: 0.35,
                 step_height: 0.6,
                 cadence_hz: 1.7,

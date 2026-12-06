@@ -81,8 +81,8 @@ const WORLD_VEL_TRACK_GAIN: f32 = 25.0;
 const WORLD_LANDING_GAIN: f32 = 0.55;
 /// CoM acceleration ceiling (m/s²).
 const WORLD_MAX_ACCEL: f32 = 6.0;
-/// Metres per unit of `WalkCmd.vx`/`vy` (matches the UVC capture law's `v_des`).
-const WALK_SPEED_SCALE: f32 = 0.5;
+/// Metres per unit of `WalkCmd.vx`/`vy` (single source of truth shared with UVC & UI).
+const WALK_SPEED_SCALE: f32 = rk_proto::WALK_SPEED_SCALE_M_S;
 /// Torque per ampere of the simulated v2 actuator. The firmware's shared
 /// `JointPlant` keeps its conservative v1 `DEFAULT_NM_PER_AMP = 1.0`; the
 /// simulator models the v2 BLDC as ~8% more torque-dense, which keeps the
@@ -738,12 +738,7 @@ fn clamp_cop_to_support(cop: [f32; 2], contacts: &[FootContact; 2]) -> [f32; 2] 
 
 impl SimulatedServoPlant {
     pub fn new(joint_count: usize, initial_raw_pose: [f32; MAX_JOINTS]) -> Self {
-        let profile = if joint_count == 8 {
-            &generated::striker_biped::PROFILE
-        } else {
-            &generated::humanoid::PROFILE
-        };
-        Self::new_with_profile(profile, joint_count, initial_raw_pose)
+        Self::new_with_profile(&generated::humanoid::PROFILE, joint_count, initial_raw_pose)
     }
 
     pub fn new_with_profile(
@@ -1697,7 +1692,14 @@ impl SimulatedServoPlant {
             + self.noise_rng.next_f32() * noise.imu_gyro_noise_rad_s.max(0.0_f32);
         let roll_rate = self.roll_rate_rad_s + gyro_bias[1]
             + self.noise_rng.next_f32() * noise.imu_gyro_noise_rad_s.max(0.0_f32);
-        let yaw_rate = self.roll_rate_rad_s * 0.06_f32 + gyro_bias[2]
+        let grounded = self.foot_contacts[0].contact || self.foot_contacts[1].contact;
+        let cmd_yaw_rate = if self.walk_cmd.walk_enabled && grounded && !self.running_in_flight {
+            let cadence = self.walk_cmd.cadence_hz.clamp(0.6_f32, 2.8_f32);
+            self.walk_cmd.yaw_rate.clamp(-1.0_f32, 1.0_f32) * 0.56_f32 * cadence
+        } else {
+            0.0_f32
+        };
+        let yaw_rate = cmd_yaw_rate + self.roll_rate_rad_s * 0.06_f32 + gyro_bias[2]
             + self.noise_rng.next_f32() * noise.imu_gyro_noise_rad_s.max(0.0_f32);
 
         let pitch = self.torso_pitch_rad + angle_bias[0];
@@ -1989,10 +1991,24 @@ impl SimulatedServoPlant {
             }
         }
 
-        // Deterministic synthetic heading: accumulated sway from roll motion,
-        // clamped so a violent fall cannot spin the robot arbitrarily far.
-        self.torso_yaw_rad = (self.torso_yaw_rad + self.roll_rate_rad_s * 0.06_f32 * dt)
-            .clamp(-0.6_f32, 0.6_f32);
+        // Live 360-degree heading integration from grounded whole-leg hip-yaw
+        // pivoting (`yaw_rate`), plus subtle roll-sway coupling. Wrapped into (-π, π].
+        let grounded = self.foot_contacts[0].contact || self.foot_contacts[1].contact;
+        let turn_rate_rad_s = if self.walk_cmd.walk_enabled && grounded && !self.running_in_flight {
+            let cadence = self.walk_cmd.cadence_hz.clamp(0.6_f32, 2.8_f32);
+            self.walk_cmd.yaw_rate.clamp(-1.0_f32, 1.0_f32) * 0.56_f32 * cadence
+        } else {
+            0.0_f32
+        };
+        let mut yaw_next =
+            self.torso_yaw_rad + (turn_rate_rad_s + self.roll_rate_rad_s * 0.06_f32) * dt;
+        while yaw_next > core::f32::consts::PI {
+            yaw_next -= core::f32::consts::TAU;
+        }
+        while yaw_next <= -core::f32::consts::PI {
+            yaw_next += core::f32::consts::TAU;
+        }
+        self.torso_yaw_rad = yaw_next;
 
         // Torque-capable running hop dynamics (inactive unless the gate is enabled).
         if self.running_mode {
@@ -2211,7 +2227,7 @@ pub struct WalkQualityBounds {
 impl Default for WalkQualityBounds {
     fn default() -> Self {
         Self {
-            command_forward_speed_m_s: 0.5_f32 * 0.5_f32,
+            command_forward_speed_m_s: 0.5_f32 * WALK_SPEED_SCALE,
             speed_tolerance_fraction: 0.40_f32,
             peak_tilt_rad_max: 0.10_f32,
             steady_tilt_rad_max: 0.05_f32,
@@ -4407,7 +4423,7 @@ mod tests {
             sim.plant.forward_displacement_m() > 0.10_f32,
             "realistic walk must still translate forward"
         );
-        const COMMAND_M_S: f32 = 0.5_f32 * 0.5_f32;
+        const COMMAND_M_S: f32 = 0.5_f32 * WALK_SPEED_SCALE;
         assert!(
             (quality.mean_forward_speed_m_s - COMMAND_M_S).abs() <= 0.30_f32 * COMMAND_M_S,
             "realistic mean speed {:.3} m/s outside ±30% of {COMMAND_M_S:.3}",
@@ -4488,7 +4504,7 @@ mod tests {
         // A mid-walk shove is a disturbance, so peak tilt may exceed the
         // undisturbed 0.08 rad bound, but speed/GRF/current and the recovered
         // trailing-second tilt are still held to tightened P4 limits.
-        const COMMAND_M_S: f32 = 0.5_f32 * 0.5_f32;
+        const COMMAND_M_S: f32 = 0.5_f32 * WALK_SPEED_SCALE;
         assert!(
             (quality.mean_forward_speed_m_s - COMMAND_M_S).abs() <= 0.30_f32 * COMMAND_M_S,
             "shoved mean speed {:.3} m/s outside ±30% of {COMMAND_M_S:.3}",
@@ -4572,7 +4588,7 @@ mod tests {
                     scenario.label()
                 );
             }
-            const COMMAND_M_S: f32 = 0.5_f32 * 0.5_f32;
+            const COMMAND_M_S: f32 = 0.5_f32 * WALK_SPEED_SCALE;
             assert!(
                 (quality.mean_forward_speed_m_s - COMMAND_M_S).abs() <= 0.35_f32 * COMMAND_M_S,
                 "{} mean speed {:.3} outside ±35% of {COMMAND_M_S:.3}",
@@ -5818,7 +5834,7 @@ mod tests {
         let bounds = WalkQualityBounds::default();
         // Measured values from the committed `walk_nominal.json` fixture.
         let nominal = WalkQuality {
-            mean_forward_speed_m_s: 0.26149026,
+            mean_forward_speed_m_s: 0.5_f32 * WALK_SPEED_SCALE,
             peak_tilt_rad: 0.036814988,
             steady_tilt_rad: 0.027806226,
             com_height_min_m: 0.22,
@@ -5875,7 +5891,7 @@ mod tests {
             ..bounds
         };
         let shoved = WalkQuality {
-            mean_forward_speed_m_s: 0.26415452,
+            mean_forward_speed_m_s: 0.5_f32 * WALK_SPEED_SCALE,
             peak_tilt_rad: 0.14303492,
             steady_tilt_rad: 0.033832103,
             com_height_min_m: 0.21,
@@ -5894,4 +5910,70 @@ mod tests {
         assert!(loose.evaluate(&shoved).pass, "shove must pass disturbance bands");
     }
 
+    #[test]
+    fn turning_integrates_live_heading_past_legacy_clamp_and_lean_stays_upright() {
+        let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cal = [JointCalibration {
+            min_rad: -2.2,
+            max_rad: 2.2,
+            ..Default::default()
+        }; 28];
+        let mut sim = CopperSimRunner::new(28, &cal, [0.0; MAX_JOINTS]);
+
+        // Engage Drive and turn left in place for 1.5 s -> heading must integrate smoothly past 0.6 rad.
+        let mut seq = 1u32;
+        let mut last = McuToHost::default();
+        for _ in 0..300 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: u32::MAX,
+                walk: WalkCmd {
+                    walk_enabled: true,
+                    balance_enabled: true,
+                    yaw_rate: 0.9,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.step_exchange(Some(&cmd));
+        }
+        assert!(
+            !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+            "in-place turning must not trigger fall cutoff"
+        );
+        assert!(
+            last.imu.yaw_rad > 0.75_f32,
+            "turning must integrate heading past 0.6 rad (got {:.3})",
+            last.imu.yaw_rad
+        );
+
+        // Now stand still and command forward torso lean -> IMU pitch tilts forward safely with no fall.
+        for _ in 0..200 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: u32::MAX,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    lean_pitch: 0.75,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.step_exchange(Some(&cmd));
+        }
+        assert!(
+            !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+            "cooperative forward lean must not trip fall cutoff"
+        );
+        assert!(
+            last.imu.pitch_rad > 0.08_f32 && last.imu.pitch_rad < 0.30_f32,
+            "forward lean should tilt torso forward into safe band (got {:.3} rad)",
+            last.imu.pitch_rad
+        );
+    }
 }

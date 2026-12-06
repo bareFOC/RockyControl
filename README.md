@@ -1,6 +1,6 @@
 # Rocky Studio
 
-Control workstation and embedded firmware for a 28-DoF humanoid robot (plus an 8-DoF Striker preset) with a built-in software simulator. Runs on Desktop, Browser (WebAssembly), and Android, paired with RP2350 controller firmware.
+Control workstation and embedded firmware for a 28-DoF humanoid robot with a built-in software simulator. Runs on Desktop, Browser (WebAssembly), and Android, paired with RP2350 controller firmware.
 
 ## Running the Workstation
 
@@ -44,7 +44,7 @@ See `scripts/build-android.sh` for SDK/NDK environment overrides. Current APK li
 ### 3D Viewport & Robot Models
 - **Navigation:** Drag to orbit, use the top-right ViewCube faces/edges/corners or roll arrows, or reset to isometric home.
 - **Visual Feedback:** Live solid meshes track measured angles; in `Drive` mode, a wireframe ghost shows commanded targets; joints tint by thermal/current load.
-- **Models:** Switch between the bundled 28-DoF humanoid and 8-DoF Striker presets, or load `.urdf`, `.xml`, or `.zip` (URDF + STL/OBJ meshes) bundles. Models are owned by the workstation application; the MCU does not store or serve URDF files.
+- **Models:** Uses the bundled 28-DoF humanoid model (`humanoid_bundle.zip`), or load custom `.urdf`, `.xml`, or `.zip` (URDF + STL/OBJ meshes) bundles. Models are owned by the workstation application; the MCU does not store or serve URDF files.
 
 ### Calibration, Balance, Walking & Recovery
 - **Calibration & Tuning:** Zero offsets, joint inversion, soft limits, actuator ceilings, balance gains, UVC gait parameters, and impact thresholds can be adjusted at runtime and saved to RP2350 flash (`CommitFlash`).

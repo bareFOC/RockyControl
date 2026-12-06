@@ -13,8 +13,8 @@ use core::f32::consts::PI;
 
 use libm::{acosf, asinf, atan2f, cosf, logf, sinf, sqrtf};
 use rk_proto::{
-    BalanceGains, EstimatorTelemetry, ImuState, UvcGaitConfig, WalkCmd, classify_fall,
-    estimator_valid, fall_orientation, uvc_phase,
+    BalanceGains, EstimatorTelemetry, ImuState, UvcGaitConfig, WALK_SPEED_SCALE_M_S, WalkCmd,
+    classify_fall, estimator_valid, fall_orientation, uvc_phase,
 };
 use rk_robot_profile::LegGeometry;
 
@@ -35,6 +35,10 @@ const GRAVITY_M_S2: f32 = 9.81_f32;
 /// the upper bound prevents a near-zero cadence from freezing the walk.
 const STEP_DUR_MIN_SEC: f32 = 0.16_f32;
 const STEP_DUR_MAX_SEC: f32 = 0.45_f32;
+/// Maximum manual front/back torso lean target (±14 deg) from the Left Stick Y axis.
+pub const MAX_MANUAL_LEAN_RAD: f32 = 0.244_346_1_f32;
+/// Maximum half-amplitude whole-leg hip-yaw pivot angle per step (±16 deg = 32 deg scissor).
+const MAX_TURN_STEP_HALF_RAD: f32 = 0.28_f32;
 
 /// Khadiv capture-error step-time adaptation, shared by the catch-step timer and
 /// the walking gait clock so both advance from the same law:
@@ -288,6 +292,22 @@ pub struct UvcController {
     initialized: bool,
     /// True while `UvcPhase::Walking` is in its initial double-support weight-transfer window.
     in_double_support: bool,
+    /// Sign converting world-frame CCW (`+Z`) yaw into the left leg's URDF hip-yaw
+    /// actuator angle (`-1.0` for Rocky Mk1's mirrored `-Z` left hip-yaw axis).
+    l_hip_yaw_sign: f32,
+    /// Additive spherical UVC balance offsets superposed onto the walking stance sweep.
+    bal_dxi: f32,
+    bal_dyi: f32,
+    /// Sagittal stance/swing start snapshots captured at support swap for jump-free handoff.
+    stance_start_x: f32,
+    swing_start_x: f32,
+    /// World-yaw (`+` = CCW / Left) start snapshots and active angles for whole-leg hip-yaw turning.
+    stance_start_yaw: f32,
+    swing_start_yaw: f32,
+    sup_world_yaw: f32,
+    swg_world_yaw: f32,
+    /// Smoothly rate-limited manual front/back torso lean reference (radians, `+` forward).
+    lean_pitch_rad: f32,
     /// Snapshot of initial offsets when entering `ReturnToNeutral`.
     ret_start_dxi: f32,
     ret_start_dyi: f32,
@@ -345,6 +365,16 @@ impl UvcController {
             phase_accum_rad: 0.0,
             initialized: false,
             in_double_support: false,
+            l_hip_yaw_sign: if z_up { -1.0_f32 } else { 1.0_f32 },
+            bal_dxi: 0.0,
+            bal_dyi: 0.0,
+            stance_start_x: 0.0,
+            swing_start_x: 0.0,
+            stance_start_yaw: 0.0,
+            swing_start_yaw: 0.0,
+            sup_world_yaw: 0.0,
+            swg_world_yaw: 0.0,
+            lean_pitch_rad: 0.0,
             ret_start_dxi: 0.0,
             ret_start_dyi: 0.0,
             ret_start_dxis: 0.0,
@@ -451,6 +481,15 @@ impl UvcController {
         self.phase_accum_rad = 0.0;
         self.initialized = false;
         self.in_double_support = false;
+        self.bal_dxi = 0.0;
+        self.bal_dyi = 0.0;
+        self.stance_start_x = 0.0;
+        self.swing_start_x = 0.0;
+        self.stance_start_yaw = 0.0;
+        self.swing_start_yaw = 0.0;
+        self.sup_world_yaw = 0.0;
+        self.swg_world_yaw = 0.0;
+        self.lean_pitch_rad = 0.0;
     }
 
     /// Executes one deterministic `#![no_std]` UVC control cycle without external DCM modulation.
@@ -551,8 +590,18 @@ impl UvcController {
             self.cal_samples = 0;
         }
 
-        // 3. Bias-compensated tilt & radial deadband (matching ai2001 `uvc()`)
-        let raw_pitch = imu.pitch_rad - self.pitch_bias;
+        // 3. Cooperative manual torso lean + bias-compensated tilt & radial deadband
+        let lean_cmd = if walk.lean_pitch.is_finite() {
+            walk.lean_pitch.clamp(-1.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+        let lean_target_rad = lean_cmd * MAX_MANUAL_LEAN_RAD;
+        let lean_delta = (lean_target_rad - self.lean_pitch_rad).clamp(-2.8_f32 * dt, 2.8_f32 * dt);
+        self.lean_pitch_rad += lean_delta;
+
+        let raw_pitch_unbiased = imu.pitch_rad - self.pitch_bias;
+        let raw_pitch = raw_pitch_unbiased - self.lean_pitch_rad;
         let raw_roll = imu.roll_rad - self.roll_bias;
         let (pitch_eff, roll_eff) = apply_radial_deadband(
             raw_pitch,
@@ -571,9 +620,8 @@ impl UvcController {
 
         // Capture-point landing law (swing foot only). ξ and ċ come straight from the
         // estimator's authoritative telemetry — never reconstructed from the lossy hint.
-        //   p = ξ_rel + K_v * (v_des - v_com) / ω,  ω = sqrt(g / h_com),  v_des = v_cmd * 0.5 m/s
-        // Default gains give h_com = 0.72 m -> ω ≈ 3.69 rad/s, matching the
-        // FK-derived sole-to-CoM height of the bundled model. K_v = dcm_step_gain.
+        //   p = ξ_rel + K_v * (v_des - v_com) / ω,  ω = sqrt(g / h_com),
+        //   v_des = v_cmd * WALK_SPEED_SCALE_M_S (0.30 m/s matched to 1/4-scale stride).
         let h_com = if gains.h_com_m.is_finite() {
             gains.h_com_m.clamp(0.12_f32, 0.80_f32)
         } else {
@@ -586,8 +634,10 @@ impl UvcController {
             let xi_sag = estimator.dcm_xy_m[1];
             let xi_lat = estimator.dcm_xy_m[0];
             let (sag_vel_idx, lat_vel_idx) = if self.z_up { (0, 1) } else { (2, 0) };
-            let p_sag = xi_sag + k_v * (vx * 0.5_f32 - estimator.com_vel_m_s[sag_vel_idx]) / omega;
-            let p_lat = xi_lat + k_v * (vy * 0.5_f32 - estimator.com_vel_m_s[lat_vel_idx]) / omega;
+            let p_sag = xi_sag
+                + k_v * (vx * WALK_SPEED_SCALE_M_S - estimator.com_vel_m_s[sag_vel_idx]) / omega;
+            let p_lat = xi_lat
+                + k_v * (vy * WALK_SPEED_SCALE_M_S - estimator.com_vel_m_s[lat_vel_idx]) / omega;
             let err_sag = xi_sag - p_sag;
             let err_lat = xi_lat - p_lat;
             (p_sag, p_lat, sqrtf(err_sag * err_sag + err_lat * err_lat))
@@ -721,23 +771,29 @@ impl UvcController {
             UvcPhase::ReadyWatch => {
                 // Smoothly track requested stance height while watching IMU
                 let alpha = (dt * 8.0_f32).clamp(0.0_f32, 1.0_f32);
+                let relax = (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
                 self.auto_h += (target_h - self.auto_h) * alpha;
-                self.dxi *= (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
-                self.dyi *= (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
-                self.dxis *= (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
-                self.dyis *= (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
-                self.sway *= (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
-                self.waist_yaw *= (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
+                self.dxi *= relax;
+                self.dyi *= relax;
+                self.dxis *= relax;
+                self.dyis *= relax;
+                self.bal_dxi *= relax;
+                self.bal_dyi *= relax;
+                self.sway *= relax;
+                self.waist_yaw *= relax;
+                self.sup_world_yaw *= relax;
+                self.swg_world_yaw *= relax;
 
-                // Slow zero-drift tracking when strictly stationary inside deadband
-                if raw_pitch.abs() < gains.tilt_deadband_rad * 0.5_f32
+                // Slow zero-drift tracking when strictly stationary inside deadband (never while leaning)
+                if self.lean_pitch_rad.abs() < 0.01_f32
+                    && raw_pitch_unbiased.abs() < gains.tilt_deadband_rad * 0.5_f32
                     && raw_roll.abs() < gains.tilt_deadband_rad * 0.5_f32
                     && imu.pitch_rate_rad_s.abs() < 0.08_f32
                     && imu.roll_rate_rad_s.abs() < 0.08_f32
                 {
                     let drift = (0.04_f32 * dt).clamp(0.0_f32, 0.005_f32);
                     self.pitch_bias =
-                        (self.pitch_bias + raw_pitch * drift).clamp(-0.08_f32, 0.08_f32);
+                        (self.pitch_bias + raw_pitch_unbiased * drift).clamp(-0.08_f32, 0.08_f32);
                     self.roll_bias = (self.roll_bias + raw_roll * drift).clamp(-0.08_f32, 0.08_f32);
                 }
 
@@ -763,12 +819,23 @@ impl UvcController {
                         0_u8
                     };
                     if phase_support != self.support_foot {
+                        // Seamless C0 handoff: landed swing foot becomes the new stance foot
+                        // and trailing stance foot becomes the new swing foot.
+                        let prev_sup_x = self.dxi;
+                        let prev_swg_x = self.dxis;
+                        let prev_sup_yaw = self.sup_world_yaw;
+                        let prev_swg_yaw = self.swg_world_yaw;
                         self.support_foot = phase_support;
                         self.phase_elapsed_sec = 0.0;
-                        self.dxi *= 0.65_f32;
-                        self.dyi *= 0.65_f32;
-                        self.dxis = -self.dxi;
-                        self.dyis = self.dyi;
+                        self.bal_dxi *= 0.65_f32;
+                        self.bal_dyi *= 0.65_f32;
+                        self.stance_start_x = prev_swg_x.clamp(-self.gait.max_dx, self.gait.max_dx);
+                        self.swing_start_x =
+                            prev_sup_x.clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
+                        self.stance_start_yaw = prev_swg_yaw
+                            .clamp(-MAX_TURN_STEP_HALF_RAD, MAX_TURN_STEP_HALF_RAD);
+                        self.swing_start_yaw = prev_sup_yaw
+                            .clamp(-MAX_TURN_STEP_HALF_RAD, MAX_TURN_STEP_HALF_RAD);
                     }
                     let progress = if self.support_foot == 0 {
                         (self.phase_accum_rad / PI).clamp(0.0_f32, 1.0_f32)
@@ -781,6 +848,12 @@ impl UvcController {
                     let h_alpha = (dt * 6.0_f32).clamp(0.0_f32, 1.0_f32);
                     self.auto_h += (target_h - self.auto_h) * h_alpha;
                     if walk.balance_enabled {
+                        // Integrate spherical balance into additive (bal_dxi, bal_dyi) so the
+                        // planted stance foot's backward ground sweep is preserved cleanly.
+                        let saved_dxi = self.dxi;
+                        let saved_dyi = self.dyi;
+                        self.dxi = self.bal_dxi;
+                        self.dyi = self.bal_dyi;
                         self.integrate_uvc_spherical(
                             pitch_eff,
                             roll_eff,
@@ -790,44 +863,68 @@ impl UvcController {
                             tick_scale,
                             dt,
                         );
+                        self.bal_dxi = self.dxi;
+                        self.bal_dyi = self.dyi;
+                        self.dxi = saved_dxi;
+                        self.dyi = saved_dyi;
+                    } else {
+                        let relax = (1.0_f32 - 6.0_f32 * dt).max(0.0_f32);
+                        self.bal_dxi *= relax;
+                        self.bal_dyi *= relax;
                     }
 
-                    // Superpose commanded walking stride onto stance CoP projection
-                    let target_walk_x = vx * self.gait.max_dx * 0.68_f32;
+                    // 1. Stance foot continuous backward ground sweep (+stride_half -> -stride_half)
+                    // Matched to WALK_SPEED_SCALE_M_S so grounded sole velocity matches -v_com.
+                    let stride_half_x = vx * self.gait.max_dx * 0.96_f32;
+                    let stance_end_x = -stride_half_x;
+                    let stance_sweep_x =
+                        self.stance_start_x + (stance_end_x - self.stance_start_x) * progress;
+                    self.dxi = (stance_sweep_x + self.bal_dxi)
+                        .clamp(-self.gait.max_dx, self.gait.max_dx);
+
                     let lat_sign = if self.support_foot == 0 {
                         -1.0_f32
                     } else {
                         1.0_f32
                     };
-                    let target_walk_y = (vy * lat_sign * self.gait.max_dy * 0.55_f32).max(0.0_f32);
-                    let walk_blend = (dt * 7.5_f32).clamp(0.0_f32, 1.0_f32);
-                    self.dxi = (self.dxi + (target_walk_x - self.dxi) * walk_blend)
-                        .clamp(-self.gait.max_dx, self.gait.max_dx);
-                    self.dyi = (self.dyi + (target_walk_y - self.dyi) * walk_blend)
-                        .clamp(0.0_f32, self.gait.max_dy);
+                    let strafe_y = vy * lat_sign * self.gait.max_dy * 0.62_f32;
+                    let stance_sweep_y = if strafe_y >= 0.0_f32 {
+                        strafe_y * (1.0_f32 - progress)
+                    } else {
+                        (-strafe_y) * progress
+                    };
+                    self.dyi = (stance_sweep_y + self.bal_dyi).clamp(0.0_f32, self.gait.max_dy);
 
-                    // Swing-foot landing target via authoritative DCM capture law (strict DOF partition)
+                    // 2. Step-synchronized whole-leg hip-yaw pivoting (+yaw_cmd = Turn Left / CCW)
+                    // Planted stance leg unwinds from +half_turn -> -half_turn to pivot the pelvis
+                    // into the turn; lifted swing leg rotates open from -half_turn -> +half_turn.
+                    let half_turn = yaw_cmd * MAX_TURN_STEP_HALF_RAD;
+                    let stance_end_yaw = -half_turn;
+                    self.sup_world_yaw = self.stance_start_yaw
+                        + (stance_end_yaw - self.stance_start_yaw) * progress;
+
+                    // 3. Swing-foot landing target (commanded stride + authoritative DCM capture)
                     let swing_lat_sign = if (self.support_foot == 0) ^ self.z_up {
                         -1.0_f32
                     } else {
                         1.0_f32
                     };
-                    if capture_valid {
-                        self.dxis =
-                            capture_sag.clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
-                        self.dyis = (capture_lat * swing_lat_sign)
-                            .clamp(-self.gait.max_swing_dy, self.gait.max_swing_dy);
-                    } else {
-                        let dcm_swing_y = dcm.swing_dy_m * swing_lat_sign;
-                        self.dxis = (-self.dxi + dcm.swing_dx_m)
+                    let (land_x, land_y) = if capture_valid {
+                        let lx = (0.45_f32 * stride_half_x + 0.55_f32 * capture_sag)
                             .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
-                        self.dyis = (self.dyi + dcm_swing_y)
+                        let ly = (capture_lat * swing_lat_sign)
                             .clamp(-self.gait.max_swing_dy, self.gait.max_swing_dy);
-                    }
-                    let anti_collide = self.dyi + self.dyis;
-                    if anti_collide < 0.0_f32 {
-                        self.dyis -= anti_collide;
-                    }
+                        (lx, ly)
+                    } else {
+                        let swg_lat = -lat_sign;
+                        let base_swg_y = (vy * swg_lat * self.gait.max_swing_dy * 0.62_f32).max(0.0_f32);
+                        let dcm_swing_y = dcm.swing_dy_m * swing_lat_sign;
+                        let lx = (stride_half_x + dcm.swing_dx_m)
+                            .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
+                        let ly = (base_swg_y + dcm_swing_y)
+                            .clamp(-self.gait.max_swing_dy, self.gait.max_swing_dy);
+                        (lx, ly)
+                    };
 
                     // Double-support weight transfer (0..ds) -> Single-support swing & vault (ds..1)
                     let ds = self.gait.double_support_ratio.clamp(0.05_f32, 0.35_f32);
@@ -844,6 +941,11 @@ impl UvcController {
                     if progress < ds {
                         self.in_double_support = true;
                         let ds_t = (progress / ds).clamp(0.0_f32, 1.0_f32);
+                        // Both soles stay grounded during double support; trailing foot settles slightly back
+                        self.dxis = self.swing_start_x
+                            .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
+                        self.dyis = self.dyi.min(self.gait.max_swing_dy);
+                        self.swg_world_yaw = self.swing_start_yaw;
                         // Lead stance sole rolls smoothly from heel-strike to flat ground
                         sup_foot_pitch = -heel_rad * (1.0_f32 - ds_t);
                         // Trailing foot initiates heel-off / toe push-off before lifting
@@ -853,6 +955,15 @@ impl UvcController {
                     } else {
                         self.in_double_support = false;
                         let s_p = ((progress - ds) / (1.0_f32 - ds)).clamp(0.0_f32, 1.0_f32);
+                        // Smooth cosine S-curve: zero horizontal velocity at liftoff & touchdown
+                        let swing_s = 0.5_f32 - 0.5_f32 * cosf(PI * s_p);
+                        self.dxis = (self.swing_start_x + (land_x - self.swing_start_x) * swing_s)
+                            .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
+                        self.dyis = (self.dyi * (1.0_f32 - swing_s) + land_y * swing_s)
+                            .clamp(-self.gait.max_swing_dy, self.gait.max_swing_dy);
+                        self.swg_world_yaw = self.swing_start_yaw
+                            + (half_turn - self.swing_start_yaw) * swing_s;
+
                         // Smooth zero-velocity liftoff & touchdown clearance arc
                         let lift_s = sinf(PI * s_p);
                         swing_lift_m =
@@ -881,13 +992,16 @@ impl UvcController {
                         }
                     }
 
-                    // Counter-rotating waist yaw canceling swing-leg angular momentum + turn lead
+                    let anti_collide = self.dyi + self.dyis;
+                    if anti_collide < 0.0_f32 {
+                        self.dyis -= anti_collide;
+                    }
+
+                    // Counter-rotating waist yaw canceling swing-leg angular momentum + turn anticipation
                     let leg_swing_l = -cosf(self.phase_accum_rad);
                     let counter_twist = -0.14_f32 * speed_norm * leg_swing_l;
-                    let wt_geom =
-                        0.22_f32 * atan2f(self.dxi, self.dyi + self.geom.half_hip_spacing);
                     self.waist_yaw =
-                        (counter_twist + wt_geom + yaw_cmd * 0.24_f32).clamp(-0.45_f32, 0.45_f32);
+                        (counter_twist + yaw_cmd * 0.18_f32).clamp(-0.42_f32, 0.42_f32);
                     self.wk = (self.dxi.abs() * 0.33_f32).min(self.gait.max_dx * 0.33_f32);
                 }
             }
@@ -1038,7 +1152,11 @@ impl UvcController {
                 self.dyi *= relax;
                 self.dxis *= relax;
                 self.dyis *= relax;
+                self.bal_dxi *= relax;
+                self.bal_dyi *= relax;
                 self.sway *= relax;
+                self.sup_world_yaw *= relax;
+                self.swg_world_yaw *= relax;
                 if wants_walk && !disturbance_escalate {
                     self.enter_walking(raw_roll, vy);
                 } else if wants_walk
@@ -1071,6 +1189,8 @@ impl UvcController {
                 self.dyis = self.ret_start_dyis * remain;
                 self.auto_h = self.ret_start_h + (target_h - self.ret_start_h) * p;
                 self.waist_yaw = self.ret_start_wt * remain;
+                self.sup_world_yaw *= (1.0_f32 - 6.0_f32 * dt).max(0.0_f32);
+                self.swg_world_yaw *= (1.0_f32 - 6.0_f32 * dt).max(0.0_f32);
                 self.sway = self.sway_max * sinf(PI * p);
                 swing_lift_m = self.gait.max_foot_lift * 0.35_f32 * sinf(PI * p);
 
@@ -1087,8 +1207,12 @@ impl UvcController {
                     self.dyi = 0.0;
                     self.dxis = 0.0;
                     self.dyis = 0.0;
+                    self.bal_dxi = 0.0;
+                    self.bal_dyi = 0.0;
                     self.sway = 0.0;
                     self.waist_yaw = 0.0;
+                    self.sup_world_yaw = 0.0;
+                    self.swg_world_yaw = 0.0;
                     self.phase = UvcPhase::RecoverySettle;
                     self.phase_elapsed_sec = 0.0;
                 }
@@ -1126,6 +1250,16 @@ impl UvcController {
         let swg_h = (self.auto_h - swing_lift_m)
             .clamp(self.geom.min_height * 0.85_f32, self.geom.nominal_height);
 
+        // Convert world-frame leg yaw (`+` = CCW / Left) into each actuator's URDF axis polarity
+        // (`r_hip_yaw` is `+Z`; `l_hip_yaw` is `-Z` on Rocky Mk1, handled via `l_hip_yaw_sign`).
+        let (left_world_yaw, right_world_yaw) = if self.support_foot == 1 {
+            (self.sup_world_yaw, self.swg_world_yaw)
+        } else {
+            (self.swg_world_yaw, self.sup_world_yaw)
+        };
+        let left_hip_yaw = left_world_yaw * self.l_hip_yaw_sign;
+        let right_hip_yaw = right_world_yaw;
+
         let (mut left_leg, mut right_leg) = if self.support_foot == 1 {
             // Left is support, Right is swing
             (
@@ -1133,7 +1267,7 @@ impl UvcController {
                     sup_x,
                     sup_y,
                     sup_h,
-                    -self.waist_yaw,
+                    left_hip_yaw,
                     sup_foot_pitch,
                     true,
                     &self.geom,
@@ -1142,7 +1276,7 @@ impl UvcController {
                     swg_x,
                     swg_y,
                     swg_h,
-                    self.waist_yaw,
+                    right_hip_yaw,
                     swg_foot_pitch,
                     false,
                     &self.geom,
@@ -1155,7 +1289,7 @@ impl UvcController {
                     swg_x,
                     swg_y,
                     swg_h,
-                    -self.waist_yaw,
+                    left_hip_yaw,
                     swg_foot_pitch,
                     true,
                     &self.geom,
@@ -1164,13 +1298,19 @@ impl UvcController {
                     sup_x,
                     sup_y,
                     sup_h,
-                    self.waist_yaw,
+                    right_hip_yaw,
                     sup_foot_pitch,
                     false,
                     &self.geom,
                 ),
             )
         };
+
+        // Cooperative manual front/back torso lean distributed across pelvis hips & waist
+        if self.lean_pitch_rad.abs() > 1e-5_f32 {
+            left_leg.hip_pitch -= 0.35_f32 * self.lean_pitch_rad;
+            right_leg.hip_pitch -= 0.35_f32 * self.lean_pitch_rad;
+        }
 
         // 6. Direct ankle gyro rate damping + micro-stance compliance (isolated from stance UVC I-term)
         let mut pitch_corr = 0.0_f32;
@@ -1204,8 +1344,10 @@ impl UvcController {
             left_leg.toe_pitch -= 0.5_f32 * toe_push + 0.45_f32 * swg_foot_pitch.max(0.0_f32);
         }
 
-        // Waist pitch/roll balance assist
-        let waist_pitch = self.gait.waist_balance_gain * pitch_corr;
+        // Waist pitch/roll balance assist + cooperative manual front/back torso lean
+        let waist_pitch =
+            (self.gait.waist_balance_gain * pitch_corr + 0.65_f32 * self.lean_pitch_rad)
+                .clamp(-0.45_f32, 0.45_f32);
         let waist_roll = self.gait.waist_balance_gain * roll_corr;
 
         // 7. Coordinated Upper Body: Contralateral Arm Swing + Natural Elbow Flexion + Defensive Spread
@@ -1236,9 +1378,9 @@ impl UvcController {
         // 8. Active Head Gaze Stabilization (level horizon against IMU tilt + counter waist twist + turn look-ahead)
         let hg = self.gait.head_stabilize_gain.clamp(0.0_f32, 1.0_f32);
         let head_pitch = if walk.balance_enabled {
-            (-hg * raw_pitch).clamp(-0.35_f32, 0.35_f32)
+            (-hg * raw_pitch_unbiased - 0.35_f32 * self.lean_pitch_rad).clamp(-0.42_f32, 0.42_f32)
         } else {
-            0.0_f32
+            (-0.35_f32 * self.lean_pitch_rad).clamp(-0.42_f32, 0.42_f32)
         };
         let head_roll = if walk.balance_enabled {
             (-hg * raw_roll).clamp(-0.30_f32, 0.30_f32)
@@ -1287,6 +1429,12 @@ impl UvcController {
         self.phase_elapsed_sec = 0.0;
         self.in_double_support = true;
         self.phase_accum_rad = if self.support_foot == 0 { 0.0_f32 } else { PI };
+        self.stance_start_x = self.dxi;
+        self.swing_start_x = self.dxis;
+        self.stance_start_yaw = self.sup_world_yaw;
+        self.swing_start_yaw = self.swg_world_yaw;
+        self.bal_dxi = 0.0;
+        self.bal_dyi = 0.0;
     }
 
     fn enter_catch_step(&mut self, raw_roll: f32, vy: f32, wants_walk: bool) {
@@ -1644,7 +1792,7 @@ mod tests {
         };
         let gains = BalanceGains::default();
         let omega = sqrtf(GRAVITY_M_S2 / gains.h_com_m);
-        let v_des = walk.vx * 0.5_f32;
+        let v_des = walk.vx * WALK_SPEED_SCALE_M_S;
 
         // Same valid capture telemetry in both runs; the disturbance adds a
         // genuine support-polygon breach plus a large CoM velocity error.
@@ -1827,6 +1975,95 @@ mod tests {
     }
 
     #[test]
+    fn walking_stance_foot_sweeps_backward_and_hip_yaw_scissors_with_mirrored_polarity() {
+        let mut ctrl = UvcController::new_for_profile(LegGeometry::humanoid(), true);
+        let walk = WalkCmd {
+            walk_enabled: true,
+            balance_enabled: true,
+            vx: 0.85,
+            yaw_rate: 0.8,
+            ..Default::default()
+        };
+        let imu = ImuState {
+            available: true,
+            ..Default::default()
+        };
+        let gains = BalanceGains::default();
+
+        // Warm up past the first half-cycle so stance starts from a landed forward stride.
+        for _ in 0..80 {
+            ctrl.step(0.005, imu, walk, gains);
+        }
+
+        let mut max_dx = f32::NEG_INFINITY;
+        let mut min_dx = f32::INFINITY;
+        let mut saw_opposite_world_yaw = false;
+
+        for _ in 0..160 {
+            let out = ctrl.step(0.005, imu, walk, gains);
+            assert_eq!(out.phase, UvcPhase::Walking);
+            max_dx = max_dx.max(out.foot_dx_m);
+            min_dx = min_dx.min(out.foot_dx_m);
+            // Rocky Mk1 mirrors l_hip_yaw (-Z vs +Z on right), so world yaw is (-l_hip_yaw, +r_hip_yaw).
+            let l_world = -out.left_leg.hip_yaw;
+            let r_world = out.right_leg.hip_yaw;
+            if (l_world - r_world).abs() > 0.12_f32 {
+                saw_opposite_world_yaw = true;
+            }
+        }
+        assert!(
+            max_dx > 0.020 && min_dx < -0.020,
+            "stance foot must sweep from forward (+{max_dx:.3}) to behind ({min_dx:.3}) during walk"
+        );
+        assert!(
+            saw_opposite_world_yaw,
+            "turning must scissor-pivot left and right whole-leg hip yaw in opposite world directions"
+        );
+    }
+
+    #[test]
+    fn manual_torso_lean_tilts_cooperatively_without_triggering_catch_step() {
+        let mut ctrl = UvcController::new_for_profile(LegGeometry::humanoid(), true);
+        let gains = BalanceGains::default();
+        let calm_imu = ImuState {
+            available: true,
+            ..Default::default()
+        };
+        // Settle through CrouchInit -> CalibrateImu -> ReadyWatch.
+        for _ in 0..60 {
+            ctrl.step(0.005, calm_imu, WalkCmd::default(), gains);
+        }
+        assert_eq!(ctrl.phase(), UvcPhase::ReadyWatch);
+
+        // Command forward lean and feed matching IMU pitch; robot must stay in ReadyWatch
+        // (no false ActiveCatchStep) while articulating waist_pitch > 0 and hip_pitch flexion.
+        let lean_walk = WalkCmd {
+            balance_enabled: true,
+            lean_pitch: 0.85,
+            ..Default::default()
+        };
+        let mut last = UvcStepOutput::default();
+        for _ in 0..60 {
+            let imu_matched = ImuState {
+                available: true,
+                pitch_rad: ctrl.lean_pitch_rad,
+                ..Default::default()
+            };
+            last = ctrl.step(0.005, imu_matched, lean_walk, gains);
+        }
+        assert_eq!(
+            last.phase,
+            UvcPhase::ReadyWatch,
+            "intentional lean must cooperate with balance rather than tripping ActiveCatchStep"
+        );
+        assert!(
+            last.waist_pitch > 0.10,
+            "forward lean must pitch waist forward (got {:.3})",
+            last.waist_pitch
+        );
+    }
+
+    #[test]
     fn walking_escalates_to_catch_step_on_breach_and_returns_to_walking() {
         let mut ctrl = UvcController::new_for_profile(LegGeometry::humanoid(), true);
         let walk = WalkCmd {
@@ -1915,7 +2152,7 @@ mod tests {
         (imu, walk, gains)
     }
 
-    /// Speed tracking: at steady state (v_com == v_des == vx*0.5) the swing-foot
+    /// Speed tracking: at steady state (v_com == v_des == vx*WALK_SPEED_SCALE_M_S) the swing-foot
     /// landing target equals the capture point ξ = v_des/ω.
     #[test]
     fn capture_law_tracks_commanded_speed_via_swing_foot_only() {
@@ -1923,7 +2160,7 @@ mod tests {
         let (imu, walk, gains) = enter_catch(&mut ctrl);
 
         let omega = sqrtf(GRAVITY_M_S2 / gains.h_com_m);
-        let v_des = walk.vx.clamp(-1.0, 1.0) * 0.5_f32;
+        let v_des = walk.vx.clamp(-1.0, 1.0) * WALK_SPEED_SCALE_M_S;
         let telem = capture_telemetry(v_des / omega, v_des, true);
         let out = ctrl.step_with_dcm(0.005, imu, walk, gains, DcmSwingHint::default(), telem);
 
@@ -1942,7 +2179,7 @@ mod tests {
     #[test]
     fn capture_law_recovers_from_forward_velocity_disturbance() {
         let omega = sqrtf(GRAVITY_M_S2 / BalanceGains::default().h_com_m);
-        let v_des = 0.25_f32;
+        let v_des = 0.5_f32 * WALK_SPEED_SCALE_M_S;
         let shove_v = 1.0_f32;
 
         let mut steady = UvcController::new(test_biped_geom());
@@ -1998,9 +2235,10 @@ mod tests {
             ctrl.gait_phase_rad
         };
 
-        // ξ=0, v_com=0.25 -> p≈0.026 m, error < 0.028 m margin -> nominal T=0.18 s.
-        let nominal_phase = advance_phase(capture_telemetry(0.0, 0.25, true));
-        // ξ=0, v_com=2.0 -> p≈-0.18 m, error > margin -> T clamps to T_min=0.16 s.
+        // ξ=0, v_com=v_des -> p=0, error < 0.028 m margin -> nominal T=0.18 s.
+        let nominal_phase =
+            advance_phase(capture_telemetry(0.0, 0.5_f32 * WALK_SPEED_SCALE_M_S, true));
+        // ξ=0, v_com=2.0 -> large error > margin -> T clamps to T_min=0.16 s.
         let shortened_phase = advance_phase(capture_telemetry(0.0, 2.0, true));
         assert!(
             shortened_phase > nominal_phase + 0.02_f32,
@@ -2019,8 +2257,9 @@ mod tests {
         let _ = enter_catch(&mut invalid);
 
         // v_com == v_des -> capture error 0, so step timing is identical too.
-        let telem = capture_telemetry(0.0, 0.25, true);
-        let gated = capture_telemetry(0.0, 0.25, false);
+        let v_des = 0.5_f32 * WALK_SPEED_SCALE_M_S;
+        let telem = capture_telemetry(0.0, v_des, true);
+        let gated = capture_telemetry(0.0, v_des, false);
         let mut phase_valid = UvcPhase::Idle;
         let mut phase_invalid = UvcPhase::Idle;
         let mut out_valid = UvcStepOutput::default();

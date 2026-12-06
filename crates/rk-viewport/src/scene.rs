@@ -14,6 +14,8 @@ use three_d::{
 
 use crate::camera::OrbitState;
 
+pub(crate) const GRID_STEP_M: f32 = 0.20;
+
 /// Snapshot passed each frame into the `PaintCallback` to render the 3D scene.
 #[derive(Clone)]
 pub struct ViewportFrameData {
@@ -32,23 +34,27 @@ pub struct ViewportFrameData {
     pub time_sec: f64,
     pub orbit: OrbitState,
     pub marker_radius: f32,
-    /// Ground-plane world translation of the robot root, derived from plant
-    /// telemetry. Applied as a root transform after the body tilt so the robot
-    /// visibly moves across the world-fixed floor grid while walking.
+    /// Ground-plane world displacement `[x, y, z]` from plant telemetry.
+    /// Used to scroll the tiled floor grid smoothly underneath the centered robot
+    /// so walking and turning stay locked to world grid coordinates.
     pub world_offset: [f32; 3],
-    /// Live robot world yaw heading (radians, CCW from above). Because the robot
-    /// itself stays locked facing Front (`+Z`) in Control UI world coordinates,
-    /// the arena floor ring and heading markings rotate by `-heading_yaw_rad`
-    /// beneath the robot so turning is unmistakably clear.
-    pub heading_yaw_rad: f32,
 }
 
-/// Composes the world root translation *after* the tilt/body transform.
-///
-/// Shared by the renderer (root transform for every visual) and the viewport
-/// hit-testing geometry so picking stays aligned with the translated robot.
-pub(crate) fn apply_world_offset(iso: &Isometry3<f32>, offset: [f32; 3]) -> Isometry3<f32> {
-    Isometry3::translation(offset[0], offset[1], offset[2]) * iso
+/// Computes the modulo-wrapped `(scroll_x, scroll_z)` translation applied to the
+/// tiled studio floor grid so walking forward (`+Z`) glides grid lines smoothly
+/// backward (`-Z`) beneath the centered robot without seam pops.
+pub(crate) fn grid_scroll_xz(world_offset: [f32; 3], step: f32) -> (f32, f32) {
+    if !step.is_finite() || step <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let wrap = |v: f32| {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        let half = step * 0.5;
+        -((v + half).rem_euclid(step) - half)
+    };
+    (wrap(world_offset[0]), wrap(world_offset[2]))
 }
 
 struct SolidVisualItem {
@@ -66,6 +72,7 @@ pub(crate) struct SceneResources {
     items: Vec<SolidVisualItem>,
     joint_markers: Vec<Gm<Mesh, ColorMaterial>>,
     floor_grid: Vec<Gm<Mesh, ColorMaterial>>,
+    arena_rings: Vec<Gm<Mesh, ColorMaterial>>,
     floor_plate: Gm<Mesh, PhysicalMaterial>,
     key_light: DirectionalLight,
     fill_light: DirectionalLight,
@@ -86,7 +93,7 @@ impl SceneResources {
 
         let items = build_visual_items(&td_ctx, rig, bundle);
         let joint_markers = build_joint_marker_pool(&td_ctx, MAX_JOINTS);
-        let floor_grid = build_floor_grid(&td_ctx);
+        let (floor_grid, arena_rings) = build_floor_grid_and_rings(&td_ctx);
 
         // Grounding Robo-One arena mat disc under the robot (cylinder axis +X -> rotate +90 deg Z to +Y)
         let mut disc_cpu = CpuMesh::cylinder(64);
@@ -122,6 +129,7 @@ impl SceneResources {
             items,
             joint_markers,
             floor_grid,
+            arena_rings,
             floor_plate,
             key_light,
             fill_light,
@@ -157,34 +165,20 @@ impl SceneResources {
         );
         camera.set_viewport(viewport);
 
-        // Root translation from plant telemetry. Applied outside the tilt/body transform
-        // so the whole robot follows its achieved world position.
-        let root = iso_to_mat4(&apply_world_offset(
-            &Isometry3::identity(),
-            frame.world_offset,
-        ));
-
-        // Keep the Robo-One competition arena floor centered beneath the robot
-        // on y = 0 and rotate it by `-heading_yaw_rad` around +Y so turning the
-        // robot visibly rotates the arena ring while Rocky stays locked facing Front (+Z).
-        let heading = if frame.heading_yaw_rad.is_finite() {
-            frame.heading_yaw_rad
-        } else {
-            0.0
-        };
-        let floor_transform =
-            Mat4::from_translation(vec3(frame.world_offset[0], 0.0, frame.world_offset[2]))
-                * Mat4::from_angle_y(radians(-heading));
-        self.floor_plate.set_transformation(floor_transform);
+        // Keep the Robo-One arena mat disc and boundary rings locked at the world
+        // origin while scrolling the tiled reference grid lines smoothly beneath
+        // the centered robot as it walks.
+        let (scroll_x, scroll_z) = grid_scroll_xz(frame.world_offset, GRID_STEP_M);
+        let grid_transform = Mat4::from_translation(vec3(scroll_x, 0.0, scroll_z));
         for line in &mut self.floor_grid {
-            line.set_transformation(floor_transform);
+            line.set_transformation(grid_transform);
         }
 
         // Update solid measured transforms + current heat-tinting + selection highlight
         for item in &mut self.items {
             if let Some(iso) = frame.measured_transforms.get(&item.link_name) {
                 let world = iso * item.local_offset;
-                item.mesh.set_transformation(root * iso_to_mat4(&world));
+                item.mesh.set_transformation(iso_to_mat4(&world));
             }
 
             let mut r = item.base_rgba[0];
@@ -239,7 +233,7 @@ impl SceneResources {
             if frame.show_ghost {
                 if let Some(iso) = frame.target_transforms.get(&item.link_name) {
                     let world = iso * item.local_offset;
-                    let m = root * iso_to_mat4(&world);
+                    let m = iso_to_mat4(&world);
                     item.ghost_mesh.set_transformation(m);
                     item.ghost_wire.set_transformation(m);
                 }
@@ -262,11 +256,15 @@ impl SceneResources {
         let target = RenderTarget::screen(&self.td_ctx, screen_w, screen_h);
         target.clear_partially(scissor, clear);
 
-        let mut opaque_objs: Vec<&dyn Object> = Vec::with_capacity(self.items.len() + 2);
+        let mut opaque_objs: Vec<&dyn Object> =
+            Vec::with_capacity(self.items.len() + self.floor_grid.len() + self.arena_rings.len() + 1);
         opaque_objs.push(&self.floor_plate);
         if frame.show_grid {
             for line in &self.floor_grid {
                 opaque_objs.push(line);
+            }
+            for ring in &self.arena_rings {
+                opaque_objs.push(ring);
             }
         }
         for item in &self.items {
@@ -285,11 +283,7 @@ impl SceneResources {
                     frame.marker_radius
                 };
                 self.joint_markers[slot].set_transformation(
-                    Mat4::from_translation(vec3(
-                        pos[0] + frame.world_offset[0],
-                        pos[1] + frame.world_offset[1],
-                        pos[2] + frame.world_offset[2],
-                    )) * Mat4::from_scale(r),
+                    Mat4::from_translation(vec3(pos[0], pos[1], pos[2])) * Mat4::from_scale(r),
                 );
                 self.joint_markers[slot].material.color = if is_sel {
                     Srgba::new(2, 132, 199, 255)
@@ -598,10 +592,13 @@ fn build_box_wireframe_mesh(hx: f32, hy: f32, hz: f32, thickness: f32) -> CpuMes
     }
 }
 
-fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
-    let mut lines = Vec::new();
+fn build_floor_grid_and_rings(
+    ctx: &Context,
+) -> (Vec<Gm<Mesh, ColorMaterial>>, Vec<Gm<Mesh, ColorMaterial>>) {
+    let mut grid_lines = Vec::new();
+    let mut arena_rings = Vec::new();
     let half = 1.6_f32;
-    let step = 0.2_f32;
+    let step = GRID_STEP_M;
     let count = (half / step) as i32;
 
     let grid_mat = ColorMaterial::new_opaque(
@@ -647,11 +644,10 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
         },
     );
 
-    // Subtle studio reference grid
+    // Uniform tiled reference grid (scrolls seamlessly modulo GRID_STEP_M underneath the robot)
     for i in -count..=count {
         let offset = i as f32 * step;
-        let is_origin = i == 0;
-        let thickness = if is_origin { 0.0032 } else { 0.0014 };
+        let thickness = 0.0014;
 
         // Line parallel to X
         let mut lx = CpuMesh::cube();
@@ -659,14 +655,7 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
             Mat4::from_translation(vec3(0.0, 0.0008, offset))
                 * Mat4::from_nonuniform_scale(half, 0.0008, thickness),
         );
-        lines.push(Gm::new(
-            Mesh::new(ctx, &lx),
-            if is_origin {
-                x_axis_mat.clone()
-            } else {
-                grid_mat.clone()
-            },
-        ));
+        grid_lines.push(Gm::new(Mesh::new(ctx, &lx), grid_mat.clone()));
 
         // Line parallel to Z
         let mut lz = CpuMesh::cube();
@@ -674,15 +663,23 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
             Mat4::from_translation(vec3(offset, 0.0008, 0.0))
                 * Mat4::from_nonuniform_scale(thickness, 0.0008, half),
         );
-        lines.push(Gm::new(
-            Mesh::new(ctx, &lz),
-            if is_origin {
-                z_axis_mat.clone()
-            } else {
-                grid_mat.clone()
-            },
-        ));
+        grid_lines.push(Gm::new(Mesh::new(ctx, &lz), grid_mat.clone()));
     }
+
+    // World-fixed origin axis crosshairs inside the stance circle
+    let mut ox = CpuMesh::cube();
+    let _ = ox.transform(
+        Mat4::from_translation(vec3(0.0, 0.0015, 0.0))
+            * Mat4::from_nonuniform_scale(0.32, 0.0010, 0.0026),
+    );
+    arena_rings.push(Gm::new(Mesh::new(ctx, &ox), x_axis_mat));
+
+    let mut oz = CpuMesh::cube();
+    let _ = oz.transform(
+        Mat4::from_translation(vec3(0.0, 0.0015, 0.0))
+            * Mat4::from_nonuniform_scale(0.0026, 0.0010, 0.32),
+    );
+    arena_rings.push(Gm::new(Mesh::new(ctx, &oz), z_axis_mat));
 
     // Robo-One competition outer boundary ring (r = 0.88) & inner stance circle (r = 0.34)
     let mut push_ring = |radius: f32, half_width: f32, segments: usize, mat: &ColorMaterial| {
@@ -697,13 +694,13 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
                     * Mat4::from_angle_y(radians(a0))
                     * Mat4::from_nonuniform_scale(seg_len * 0.54, 0.0012, half_width),
             );
-            lines.push(Gm::new(Mesh::new(ctx, &seg), mat.clone()));
+            arena_rings.push(Gm::new(Mesh::new(ctx, &seg), mat.clone()));
         }
     };
     push_ring(0.88, 0.012, 48, &ring_outer_mat);
     push_ring(0.34, 0.0045, 36, &ring_inner_mat);
 
-    // 8 radial heading ticks around the competition ring; +Z (0 deg) is highlighted in arena orange
+    // 8 radial heading ticks around the competition ring; +Z (Front) is highlighted in arena orange
     for k in 0..8 {
         let angle = k as f32 * std::f32::consts::FRAC_PI_4;
         let is_cardinal = k % 2 == 0;
@@ -719,7 +716,7 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
                 * Mat4::from_angle_y(radians(angle))
                 * Mat4::from_nonuniform_scale(half_w, 0.0015, half_len),
         );
-        lines.push(Gm::new(
+        arena_rings.push(Gm::new(
             Mesh::new(ctx, &tick),
             if is_front {
                 north_mat.clone()
@@ -729,7 +726,7 @@ fn build_floor_grid(ctx: &Context) -> Vec<Gm<Mesh, ColorMaterial>> {
         ));
     }
 
-    lines
+    (grid_lines, arena_rings)
 }
 
 /// Base albedo (linear 0..1) applied to every solid mesh during a fall alarm.
@@ -796,15 +793,18 @@ mod tests {
     }
 
     #[test]
-    fn world_offset_translates_the_root_after_the_body_transform() {
-        let body = Isometry3::translation(0.1, 0.0, 0.2);
-        let shifted = apply_world_offset(&body, [1.0, 0.0, 2.0]);
-        let t = shifted.translation.vector;
-        assert!((t.x - 1.1).abs() < 1e-6, "x must add after body pose");
-        assert!((t.y - 0.0).abs() < 1e-6);
-        assert!((t.z - 2.2).abs() < 1e-6, "forward z must add after body pose");
+    fn grid_scroll_wraps_smoothly_and_moves_opposite_robot_displacement() {
+        // Walking forward (+Z) scrolls grid lines backward (-Z)
+        let (sx, sz) = grid_scroll_xz([0.04, 0.0, 0.06], GRID_STEP_M);
+        assert!((sx + 0.04).abs() < 1e-6);
+        assert!((sz + 0.06).abs() < 1e-6);
 
-        let at_origin = apply_world_offset(&Isometry3::identity(), [-0.5, 0.0, 3.0]);
-        assert_eq!(at_origin.translation.vector.as_slice(), &[-0.5, 0.0, 3.0]);
+        // Wrapping across a full cell boundary stays strictly within [-step/2, +step/2]
+        let (sx2, sz2) = grid_scroll_xz([0.24, 0.0, 0.26], GRID_STEP_M);
+        assert!((sx2 - sx).abs() < 1e-5, "periodic wrap must repeat every cell");
+        assert!((sz2 - sz).abs() < 1e-5, "periodic wrap must repeat every cell");
+
+        // Non-finite telemetry falls back cleanly to zero
+        assert_eq!(grid_scroll_xz([f32::NAN, 0.0, f32::INFINITY], GRID_STEP_M), (0.0, 0.0));
     }
 }

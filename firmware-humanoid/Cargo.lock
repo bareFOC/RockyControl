@@ -1360,13 +1360,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rk-profile-striker"
-version = "0.1.0"
-dependencies = [
- "rk-robot-profile",
-]
-
-[[package]]
 name = "rk-proto"
 version = "0.1.0"
 dependencies = [
@@ -1405,7 +1398,6 @@ dependencies = [
  "rk-fw-core",
  "rk-multibus",
  "rk-profile-humanoid",
- "rk-profile-striker",
  "rk-proto",
  "rk-robot-profile",
  "spin",

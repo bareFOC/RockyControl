@@ -263,12 +263,7 @@ pub struct DirectServoKernel {
 
 impl DirectServoKernel {
     pub fn new(joint_count: usize, initial_cal: &[JointCalibration]) -> Self {
-        let profile = if joint_count == 8 {
-            &generated::striker_biped::PROFILE
-        } else {
-            &generated::humanoid::PROFILE
-        };
-        let mut kernel = Self::new_with_profile(profile, initial_cal);
+        let mut kernel = Self::new_with_profile(&generated::humanoid::PROFILE, initial_cal);
         kernel.joint_count = joint_count.clamp(1, MAX_JOINTS);
         kernel
     }
@@ -847,7 +842,8 @@ impl DirectServoKernel {
 
         if self.active_mode == ControlMode::Drive && humanoid_legs_available {
             let walk = self.last_walk_cmd;
-            let uvc_engaged = walk.balance_enabled || walk.walk_enabled;
+            let uvc_engaged =
+                walk.balance_enabled || walk.walk_enabled || walk.lean_pitch.abs() > 0.02_f32;
             let tilt_exceeded = pelvis_imu
                 .pitch_rad
                 .abs()

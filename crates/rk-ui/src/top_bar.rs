@@ -2,8 +2,8 @@
 //!
 //! Keeps competition piloting sharp and legible:
 //! - Left: `< Home`, wordmark, segmented `Teach | Drive` authority toggle, and unboxed tabular
-//!   gait phase / battery voltage / foot-load / control-rate readouts
-//! - Right: `Front Lock` toggle, `Tools` collapsible drawer button (with fault/playback dot),
+//!   gait phase / heading / battery voltage / foot-load / control-rate readouts
+//! - Right: `Rear | Front` quick-view snap, `Tools` collapsible drawer button (with fault/playback dot),
 //!   and always-pinned high-visibility `E-STOP` (+ `Reset` when active)
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2, pos2};
@@ -36,6 +36,11 @@ impl RockyStudioApp {
                 .corner_radius(CornerRadius::same(8));
                 if ui.add(back_btn).clicked() {
                     self.active_screen = AppScreen::Dashboard;
+                    self.viewport
+                        .apply_preset_for_rig(rk_viewport::CameraPreset::Front, &self.model.rig);
+                    self.viewport
+                        .orbit
+                        .apply_preset(rk_viewport::CameraPreset::Front);
                 }
             }
 
@@ -138,6 +143,18 @@ impl RockyStudioApp {
                             .strong()
                             .size(12.5)
                             .color(phase_col),
+                    );
+
+                    let hdg_deg = if telem.imu.yaw_rad.is_finite() {
+                        telem.imu.yaw_rad.to_degrees().rem_euclid(360.0)
+                    } else {
+                        0.0
+                    };
+                    ui.label(
+                        RichText::new(format!("· HDG {:03.0}°", hdg_deg))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::INK_SECONDARY),
                     );
 
                     let under_v = telem.faults.contains(FaultFlags::UNDER_VOLTAGE);
@@ -292,48 +309,74 @@ impl RockyStudioApp {
                     }
 
                     if !is_portrait {
-                        let fl = self.front_lock;
-                        let fl_lbl = if fl { "Front Lock" } else { "Free Cam" };
-                        let fl_btn = egui::Button::new(
-                            RichText::new(fl_lbl)
-                                .strong()
-                                .size(12.0)
-                                .color(if fl {
-                                    theme::ACCENT_PRIMARY_DARK
+                        let is_rear = self.viewport.orbit.yaw_rad.abs() > std::f32::consts::FRAC_PI_2;
+                        egui::Frame::new()
+                            .fill(theme::BG_SUBTLE)
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::same(3))
+                            .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                let seg_h = (m.authority_btn_height - 6.0).max(32.0);
+
+                                let front_btn = egui::Button::new(
+                                    RichText::new("Front")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(if !is_rear {
+                                            theme::ACCENT_PRIMARY_DARK
+                                        } else {
+                                            theme::INK_SECONDARY
+                                        }),
+                                )
+                                .fill(if !is_rear {
+                                    theme::ACCENT_PRIMARY_SOFT
                                 } else {
-                                    theme::INK_SECONDARY
-                                }),
-                        )
-                        .fill(if fl {
-                            theme::ACCENT_PRIMARY_SOFT
-                        } else {
-                            theme::BG_SUBTLE
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if fl {
-                                theme::ACCENT_PRIMARY
-                            } else {
-                                theme::BORDER_HAIRLINE
-                            },
-                        ))
-                        .min_size(Vec2::new(88.0, m.authority_btn_height))
-                        .corner_radius(CornerRadius::same(8));
-                        if ui
-                            .add(fl_btn)
-                            .on_hover_text(
-                                "Lock robot facing Front (+Z) while arena floor rotates with heading, or switch to Free Camera orbit",
-                            )
-                            .clicked()
-                        {
-                            self.front_lock = !fl;
-                            if self.front_lock {
-                                self.viewport.apply_preset_for_rig(
-                                    rk_viewport::CameraPreset::Front,
-                                    &self.model.rig,
-                                );
-                            }
-                        }
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(48.0, seg_h))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(front_btn)
+                                    .on_hover_text("Snap view facing Rocky's front (+Z) — drag viewport freely to rotate")
+                                    .clicked()
+                                {
+                                    self.viewport.apply_preset_for_rig(
+                                        rk_viewport::CameraPreset::Front,
+                                        &self.model.rig,
+                                    );
+                                }
+
+                                let rear_btn = egui::Button::new(
+                                    RichText::new("Rear")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(if is_rear {
+                                            theme::ACCENT_PRIMARY_DARK
+                                        } else {
+                                            theme::INK_SECONDARY
+                                        }),
+                                )
+                                .fill(if is_rear {
+                                    theme::ACCENT_PRIMARY_SOFT
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(48.0, seg_h))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(rear_btn)
+                                    .on_hover_text("Snap behind-the-robot game view — drag viewport freely to rotate")
+                                    .clicked()
+                                {
+                                    self.viewport.apply_preset_for_rig(
+                                        rk_viewport::CameraPreset::Back,
+                                        &self.model.rig,
+                                    );
+                                }
+                            });
                     }
                 }
 

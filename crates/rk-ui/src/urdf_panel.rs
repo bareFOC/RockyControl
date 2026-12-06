@@ -265,21 +265,6 @@ impl RockyStudioApp {
                 }
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Striker Biped (8 DoF)").size(12.5))
-                            .min_size(Vec2::new(0.0, 36.0)),
-                    )
-                    .clicked()
-                {
-                    match AssetBundle::from_sample(
-                        "Striker Biped Z-Up",
-                        samples::STRIKER_BIPED_ZUP_URDF,
-                    ) {
-                        Ok(b) => self.apply_loaded_bundle(b),
-                        Err(e) => self.model.status_message = e,
-                    }
-                }
-                if ui
-                    .add(
                         egui::Button::new(RichText::new("Combat Arm (6 DoF)").size(12.5))
                             .min_size(Vec2::new(0.0, 36.0)),
                     )

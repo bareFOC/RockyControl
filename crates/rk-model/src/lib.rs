@@ -73,10 +73,34 @@ mod tests {
 
     #[test]
     fn ros_zup_urdf_auto_detects_up_axis_resolves_materials_and_grounds() {
-        let rig = KinematicRig::from_urdf_xml(samples::STRIKER_BIPED_ZUP_URDF)
-            .expect("parse ROS Z-up URDF");
+        const ZUP_FIXTURE: &str = r#"<?xml version="1.0"?>
+<robot name="zup_test_rig">
+  <material name="visor_cyan"><color rgba="0.10 0.78 0.96 1.0"/></material>
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0.55" rpy="0 0 0"/>
+      <geometry><box size="0.18 0.22 0.24"/></geometry>
+      <material name="visor_cyan"/>
+    </visual>
+  </link>
+  <link name="leg_link">
+    <visual>
+      <origin xyz="0 0 -0.22" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.04" length="0.44"/></geometry>
+      <material name="visor_cyan"/>
+    </visual>
+  </link>
+  <joint name="hip_pitch" type="revolute">
+    <parent link="base_link"/>
+    <child link="leg_link"/>
+    <origin xyz="0 0 0.44" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.2" upper="1.2" effort="10.0" velocity="5.0"/>
+  </joint>
+</robot>"#;
+        let rig = KinematicRig::from_urdf_xml(ZUP_FIXTURE).expect("parse ROS Z-up URDF");
         assert_eq!(rig.up_axis, UpAxis::ZUp);
-        assert_eq!(rig.joints.len(), 8);
+        assert_eq!(rig.joints.len(), 1);
         assert!(rig.bounds_min[1].abs() < 1e-4, "robot must stand on floor y=0");
         assert!(rig.bounds_max[1] > 0.55, "robot height should be positive");
         let visor = rig
