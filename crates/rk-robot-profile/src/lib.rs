@@ -78,7 +78,7 @@ impl LegGeometry {
             hip_ankle_offset: 0.016,
             half_hip_spacing: 0.026,
             nominal_height: 0.195,
-            min_height: 0.145,
+            min_height: 0.100,
             max_reach: 0.196,
             max_dx: 0.050,
             max_dy: 0.045,

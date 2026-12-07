@@ -28,10 +28,10 @@ impl RockyStudioApp {
                     RichText::new("< Back")
                         .strong()
                         .size(13.0)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 )
-                .fill(theme::BG_SUBTLE)
-                .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                .fill(theme::bg_subtle())
+                .stroke(Stroke::new(1.0, theme::border_hairline()))
                 .min_size(Vec2::new(72.0, m.authority_btn_height))
                 .corner_radius(CornerRadius::same(8));
                 if ui.add(back_btn).on_hover_text("Back to dashboard").clicked() {
@@ -53,17 +53,17 @@ impl RockyStudioApp {
                     })
                     .strong()
                     .size(15.5)
-                    .color(theme::INK_PRIMARY),
+                    .color(theme::ink_primary()),
                 );
             }
 
             if self.connected && self.active_screen == AppScreen::Control {
                 // Segmented Authority Toggle: Teach | Drive
                 egui::Frame::new()
-                    .fill(theme::BG_SUBTLE)
+                    .fill(theme::bg_subtle())
                     .corner_radius(CornerRadius::same(9))
                     .inner_margin(Margin::same(3))
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!estop, |ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
@@ -79,11 +79,11 @@ impl RockyStudioApp {
                                     .color(if is_teach {
                                         Color32::WHITE
                                     } else {
-                                        theme::INK_SECONDARY
+                                        theme::ink_secondary()
                                     }),
                             )
                             .fill(if is_teach {
-                                theme::ACCENT_PRIMARY
+                                theme::accent_primary()
                             } else {
                                 Color32::TRANSPARENT
                             })
@@ -101,11 +101,11 @@ impl RockyStudioApp {
                                     .color(if is_drive {
                                         Color32::WHITE
                                     } else {
-                                        theme::INK_SECONDARY
+                                        theme::ink_secondary()
                                     }),
                             )
                             .fill(if is_drive {
-                                theme::ACCENT_DRIVE
+                                theme::accent_drive()
                             } else {
                                 Color32::TRANSPARENT
                             })
@@ -124,20 +124,25 @@ impl RockyStudioApp {
 
                     let fallen = telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF);
                     let phase = telem.balance.uvc_phase;
+                    let is_jogging = phase == uvc_phase::WALKING
+                        && self.model.walk_cmd.locomotion_mode == rk_proto::LocomotionMode::Walk
+                        && self.model.walk_cmd.vx.abs() > 0.65_f32;
                     let (phase_txt, phase_col) = if fallen {
-                        ("FALL", theme::ACCENT_DANGER)
+                        ("FALL", theme::accent_danger())
                     } else if phase == uvc_phase::FALL_TUCK {
-                        ("TUCK", theme::ACCENT_DANGER)
-                    } else if phase == uvc_phase::CRAWLING {
-                        ("CRAWL", theme::ACCENT_DRIVE)
+                        ("TUCK", theme::accent_danger())
+                    } else if uvc_phase::is_crawl_active(phase) {
+                        (uvc_phase::label(phase), theme::accent_drive())
+                    } else if is_jogging {
+                        ("JOG", theme::accent_primary())
                     } else if phase == uvc_phase::WALKING {
-                        ("WALK", theme::ACCENT_PRIMARY)
+                        ("WALK", theme::accent_primary())
                     } else if phase == uvc_phase::ACTIVE_CATCH_STEP {
-                        ("CATCH", theme::ACCENT_DRIVE)
+                        ("CATCH", theme::accent_drive())
                     } else if phase == uvc_phase::READY_WATCH {
-                        ("READY", theme::ACCENT_NOMINAL)
+                        ("READY", theme::accent_nominal())
                     } else {
-                        (uvc_phase::label(phase), theme::INK_SECONDARY)
+                        (uvc_phase::label(phase), theme::ink_secondary())
                     };
                     ui.label(
                         RichText::new(phase_txt)
@@ -156,14 +161,14 @@ impl RockyStudioApp {
                         RichText::new(format!("· HDG {:03.0}°", hdg_deg))
                             .monospace()
                             .size(12.0)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                     );
 
                     let under_v = telem.faults.contains(FaultFlags::UNDER_VOLTAGE);
                     let volt_color = if under_v {
-                        theme::ACCENT_DANGER
+                        theme::accent_danger()
                     } else {
-                        theme::ACCENT_NOMINAL
+                        theme::accent_nominal()
                     };
                     ui.label(
                         RichText::new(format!("· {volts:.1} V"))
@@ -186,15 +191,15 @@ impl RockyStudioApp {
                                 ))
                                 .monospace()
                                 .size(12.0)
-                                .color(theme::INK_SECONDARY),
+                                .color(theme::ink_secondary()),
                             );
                         }
 
                         let shortfall = self.sim_catchup_cap_hit || self.control_rate_hz < 190.0;
                         let hz_col = if shortfall {
-                            theme::ACCENT_DRIVE
+                            theme::accent_drive()
                         } else {
-                            theme::INK_MUTED
+                            theme::ink_muted()
                         };
                         ui.label(
                             RichText::new(format!("· {:.0} Hz", self.control_rate_hz))
@@ -222,8 +227,8 @@ impl RockyStudioApp {
                             .size(13.0)
                             .color(Color32::WHITE),
                     )
-                    .fill(theme::ACCENT_DANGER)
-                    .stroke(Stroke::new(1.2, theme::ACCENT_DANGER_INK))
+                    .fill(theme::accent_danger())
+                    .stroke(Stroke::new(1.2, theme::accent_danger_ink()))
                     .min_size(m.estop_size)
                     .corner_radius(CornerRadius::same(8));
 
@@ -240,8 +245,8 @@ impl RockyStudioApp {
                                 .size(12.5)
                                 .color(Color32::WHITE),
                         )
-                        .fill(theme::ACCENT_DRIVE)
-                        .stroke(Stroke::new(1.0, theme::ACCENT_DRIVE_INK))
+                        .fill(theme::accent_drive())
+                        .stroke(Stroke::new(1.0, theme::accent_drive_ink()))
                         .min_size(Vec2::new(
                             if is_portrait { 68.0 } else { 110.0 },
                             m.estop_size.y,
@@ -268,20 +273,20 @@ impl RockyStudioApp {
                             .color(if drawer_open {
                                 Color32::WHITE
                             } else {
-                                theme::INK_PRIMARY
+                                theme::ink_primary()
                             }),
                     )
                     .fill(if drawer_open {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     } else {
-                        theme::BG_SUBTLE
+                        theme::bg_subtle()
                     })
                     .stroke(Stroke::new(
                         1.0,
                         if drawer_open {
-                            theme::ACCENT_PRIMARY_DARK
+                            theme::accent_primary_dark()
                         } else {
-                            theme::BORDER_STRONG
+                            theme::border_strong()
                         },
                     ))
                     .min_size(Vec2::new(if is_portrait { 68.0 } else { 82.0 }, m.authority_btn_height))
@@ -292,9 +297,9 @@ impl RockyStudioApp {
                         .on_hover_text("Open collapsible engineering drawer (Joints, Moves, Tune, Telemetry, Setup)");
                     if !drawer_open && (has_fault || has_playback) {
                         let dot_col = if has_fault {
-                            theme::ACCENT_DANGER
+                            theme::accent_danger()
                         } else {
-                            theme::ACCENT_NOMINAL
+                            theme::accent_nominal()
                         };
                         ui.painter().circle_filled(
                             pos2(resp.rect.right() - 8.0, resp.rect.top() + 8.0),
@@ -321,15 +326,15 @@ impl RockyStudioApp {
                             .color(if is_fs {
                                 Color32::WHITE
                             } else {
-                                theme::INK_SECONDARY
+                                theme::ink_secondary()
                             }),
                     )
                     .fill(if is_fs {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     } else {
-                        theme::BG_SUBTLE
+                        theme::bg_subtle()
                     })
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                     .min_size(Vec2::new(0.0, m.authority_btn_height))
                     .corner_radius(CornerRadius::same(8));
                     if ui
@@ -356,23 +361,23 @@ impl RockyStudioApp {
                     let (mcp_lbl, mcp_txt, mcp_fill, mcp_stroke) = if !mcp_enabled {
                         (
                             "MCP Off",
-                            theme::INK_MUTED,
-                            theme::BG_SUBTLE,
-                            theme::BORDER_HAIRLINE,
+                            theme::ink_muted(),
+                            theme::bg_subtle(),
+                            theme::border_hairline(),
                         )
                     } else if mcp_armed {
                         (
                             "MCP Armed",
-                            theme::ACCENT_DRIVE_INK,
-                            theme::ACCENT_DRIVE_SOFT,
-                            theme::ACCENT_DRIVE,
+                            theme::accent_drive_ink(),
+                            theme::accent_drive_soft(),
+                            theme::accent_drive(),
                         )
                     } else {
                         (
                             "MCP Ready",
-                            theme::ACCENT_PRIMARY_DARK,
-                            theme::ACCENT_PRIMARY_SOFT,
-                            theme::ACCENT_PRIMARY,
+                            theme::accent_primary_dark(),
+                            theme::accent_primary_soft(),
+                            theme::accent_primary(),
                         )
                     };
                     let mcp_btn = egui::Button::new(
@@ -389,6 +394,49 @@ impl RockyStudioApp {
                     {
                         self.mcp.drawer_open = !self.mcp.drawer_open;
                     }
+                }
+
+                // Always-accessible Theme toggle: cycles System (Auto) -> Dark -> Light
+                let theme_lbl = if m.compact_toolbar || is_portrait {
+                    self.theme_preference.short_label().to_string()
+                } else {
+                    format!("Theme: {}", self.theme_preference.short_label())
+                };
+                let resolved_name = if self.resolved_dark_mode {
+                    "Dark"
+                } else {
+                    "Light"
+                };
+                let theme_tip = match self.theme_preference {
+                    theme::ThemePreference::System => format!(
+                        "Theme: System ({resolved_name}) — Click to switch to Dark, Light, or System"
+                    ),
+                    theme::ThemePreference::Dark => {
+                        "Theme: Dark — Click to switch to Light, System, or Dark".to_string()
+                    }
+                    theme::ThemePreference::Light => {
+                        "Theme: Light — Click to switch to System, Dark, or Light".to_string()
+                    }
+                };
+                let theme_btn = egui::Button::new(
+                    RichText::new(theme_lbl)
+                        .strong()
+                        .size(12.0)
+                        .color(theme::ink_primary()),
+                )
+                .fill(theme::bg_subtle())
+                .stroke(Stroke::new(1.0, theme::border_hairline()))
+                .min_size(Vec2::new(
+                    if m.compact_toolbar || is_portrait {
+                        54.0
+                    } else {
+                        94.0
+                    },
+                    m.authority_btn_height,
+                ))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(theme_btn).on_hover_text(theme_tip).clicked() {
+                    self.theme_preference = self.theme_preference.next();
                 }
             });
         });

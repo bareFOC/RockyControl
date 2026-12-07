@@ -964,13 +964,12 @@ fn prettify_joint_name(name: &str) -> String {
 
 fn default_stance_angle(name: &str) -> f32 {
     match name {
-        "l_shoulder_pitch" | "r_shoulder_pitch" => -0.14,
-        "l_shoulder_roll" => 0.12,
-        "r_shoulder_roll" => -0.12,
-        // Coupled elbow/knee upper hinges are doubled in `KinematicRig::from_urdf_xml` when a mimic
-        // follower is present, so half-angles here yield the exact natural total bend.
-        "l_elbow_pitch" | "r_elbow_pitch" => -0.36,
-        "l_elbow_upper" | "r_elbow_upper" => -0.18,
+        // Upright relaxed arms: stretched straight down along the sides with tiny anti-clip roll.
+        "l_shoulder_pitch" | "r_shoulder_pitch" => 0.0,
+        "l_shoulder_roll" => 0.03,
+        "r_shoulder_roll" => -0.03,
+        "l_elbow_pitch" | "r_elbow_pitch" => 0.0,
+        "l_elbow_upper" | "r_elbow_upper" => 0.0,
         "l_hip_pitch" | "r_hip_pitch" => -0.15,
         "l_hip_roll" => 0.03,
         "r_hip_roll" => -0.03,

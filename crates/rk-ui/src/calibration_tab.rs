@@ -49,8 +49,8 @@ impl RockyStudioApp {
                     .size(12.5)
                     .color(Color32::WHITE),
             )
-            .fill(theme::ACCENT_PRIMARY)
-            .stroke(Stroke::new(1.0, theme::ACCENT_PRIMARY_DARK))
+            .fill(theme::accent_primary())
+            .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
             .min_size(Vec2::new(104.0, 36.0))
             .corner_radius(CornerRadius::same(8));
             if ui.add(flash_btn).clicked() {
@@ -85,7 +85,7 @@ impl RockyStudioApp {
                         RichText::new(format!("#{:02} {}", sel, jmeta.label))
                             .strong()
                             .size(14.5)
-                            .color(theme::ACCENT_PRIMARY_DARK),
+                            .color(theme::accent_primary_dark()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -93,9 +93,9 @@ impl RockyStudioApp {
                                 .monospace()
                                 .size(12.0)
                                 .color(if ma >= HEAT_TINT_THRESHOLD_MA {
-                                    theme::ACCENT_DANGER
+                                    theme::accent_danger()
                                 } else {
-                                    theme::INK_SECONDARY
+                                    theme::ink_secondary()
                                 }),
                         );
                     });
@@ -111,7 +111,7 @@ impl RockyStudioApp {
                     ))
                     .monospace()
                     .size(11.5)
-                    .color(theme::INK_PRIMARY),
+                    .color(theme::ink_primary()),
                 );
 
                 ui.add_space(8.0);
@@ -123,10 +123,10 @@ impl RockyStudioApp {
                                 RichText::new("Zero Here")
                                     .strong()
                                     .size(12.5)
-                                    .color(theme::INK_PRIMARY),
+                                    .color(theme::ink_primary()),
                             )
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                            .fill(theme::bg_panel())
+                            .stroke(Stroke::new(1.0, theme::border_strong()))
                             .min_size(Vec2::new(86.0, 36.0))
                             .corner_radius(CornerRadius::same(7)),
                         )
@@ -154,7 +154,7 @@ impl RockyStudioApp {
                         RichText::new("Soft Limits")
                             .strong()
                             .size(12.0)
-                            .color(theme::ACCENT_DRIVE_INK),
+                            .color(theme::accent_drive_ink()),
                     );
                     lim_changed |= ui
                         .add(
@@ -208,7 +208,7 @@ impl RockyStudioApp {
                         ui.label(
                             RichText::new("Nudge")
                                 .size(12.0)
-                                .color(theme::INK_SECONDARY),
+                                .color(theme::ink_secondary()),
                         );
                         let base_rad = if is_drive {
                             self.model.target_rad[sel]
@@ -227,10 +227,10 @@ impl RockyStudioApp {
                                     .monospace()
                                     .strong()
                                     .size(12.0)
-                                    .color(theme::INK_PRIMARY),
+                                    .color(theme::ink_primary()),
                             )
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                            .fill(theme::bg_panel())
+                            .stroke(Stroke::new(1.0, theme::border_strong()))
                             .min_size(Vec2::new(46.0, 36.0))
                             .corner_radius(CornerRadius::same(7));
                             if ui.add(btn).clicked() {
@@ -257,7 +257,7 @@ impl RockyStudioApp {
             })
             .strong()
             .size(12.0)
-            .color(theme::INK_SECONDARY),
+            .color(theme::ink_secondary()),
         );
         ui.add_space(4.0);
         ui.separator();
@@ -279,7 +279,7 @@ impl RockyStudioApp {
                 RichText::new(group.label())
                     .strong()
                     .size(13.0)
-                    .color(theme::INK_PRIMARY),
+                    .color(theme::ink_primary()),
             )
             .default_open(true)
             .show(ui, |ui| {
@@ -294,7 +294,7 @@ impl RockyStudioApp {
                         let lbl_col = if selected {
                             Color32::WHITE
                         } else {
-                            theme::INK_PRIMARY
+                            theme::ink_primary()
                         };
                         if ui
                             .selectable_label(
@@ -329,7 +329,7 @@ impl RockyStudioApp {
                                 RichText::new(format!("{ma}mA"))
                                     .monospace()
                                     .size(11.0)
-                                    .color(theme::ACCENT_DANGER),
+                                    .color(theme::accent_danger()),
                             );
                         }
                     });

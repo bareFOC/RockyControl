@@ -38,6 +38,7 @@ use rk_proto::{
 use rk_viewport::{HumanoidViewport, ViewportInteraction};
 pub use responsive::{FormFactor, UiMetrics};
 use responsive::apply_responsive_style;
+pub use theme::ThemePreference;
 use urdf_panel::McuModelSyncState;
 use web_time::Instant;
 
@@ -216,6 +217,9 @@ pub trait PlatformSaver {
     fn toggle_fullscreen(&mut self, _ctx: &egui::Context) -> Result<bool, String> {
         Err("Fullscreen mode is not supported on this platform.".to_string())
     }
+
+    /// Optional hook notified whenever the resolved UI theme switches between light and dark.
+    fn sync_theme(&mut self, _dark_mode: bool) {}
 }
 
 #[derive(Default)]
@@ -283,6 +287,10 @@ pub struct RockyStudioApp {
     keymap_dispatcher: craft_keymap::egui::Dispatcher,
     keymap_platform: craft_keymap::Platform,
     theme_applied: bool,
+    /// User-selected appearance mode (`System` default, or explicit `Dark` / `Light`).
+    pub theme_preference: ThemePreference,
+    /// Resolved dark mode flag for the current frame (shared with the 3D viewport).
+    pub resolved_dark_mode: bool,
     last_frame: Instant,
     pub(crate) last_dt_sec: f32,
     /// Unconsumed real frame time awaiting conversion to fixed 5 ms control ticks.
@@ -382,6 +390,8 @@ impl RockyStudioApp {
             keymap_dispatcher: craft_keymap::egui::Dispatcher::new(),
             keymap_platform: platform,
             theme_applied: false,
+            theme_preference: ThemePreference::System,
+            resolved_dark_mode: false,
             last_frame: Instant::now(),
             last_dt_sec: 0.016,
             sim_control_accum_sec: 0.0,
@@ -736,9 +746,9 @@ impl RockyStudioApp {
         };
 
         let (fill, stroke) = if toast.is_error {
-            (theme::ACCENT_DANGER, theme::ACCENT_DANGER_INK)
+            (theme::accent_danger(), theme::accent_danger_ink())
         } else {
-            (theme::ACCENT_DRIVE, theme::ACCENT_DRIVE_INK)
+            (theme::accent_drive(), theme::accent_drive_ink())
         };
         let mut open = true;
         egui::Area::new(egui::Id::new("rocky_safety_toast"))
@@ -767,9 +777,9 @@ impl RockyStudioApp {
                                     RichText::new("Reset Upright → Teach")
                                         .strong()
                                         .size(12.5)
-                                        .color(theme::INK_PRIMARY),
+                                        .color(theme::ink_primary()),
                                 )
-                                .fill(Color32::WHITE)
+                                .fill(theme::bg_panel())
                                 .stroke(Stroke::NONE)
                                 .min_size(Vec2::new(0.0, 34.0))
                                 .corner_radius(CornerRadius::same(7));
@@ -803,9 +813,14 @@ impl RockyStudioApp {
         let ctx = ui.ctx().clone();
 
         if !self.theme_applied {
-            theme::apply_daylight_theme(&ctx);
+            theme::install_themes(&ctx);
             self.keymap_platform = craft_keymap::egui::platform(&ctx);
             self.keymap = build_rocky_keymap(self.keymap_platform);
+        }
+        let dark_now = theme::sync_theme(&ctx, self.theme_preference);
+        if !self.theme_applied || dark_now != self.resolved_dark_mode {
+            self.resolved_dark_mode = dark_now;
+            self.saver.sync_theme(dark_now);
             self.theme_applied = true;
         }
 
@@ -992,9 +1007,9 @@ impl RockyStudioApp {
             .exact_size(top_h)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
+                    .fill(theme::bg_panel())
                     .inner_margin(egui::Margin::symmetric(12, 5))
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+                    .stroke(Stroke::new(1.0, theme::border_hairline())),
             )
             .show(ui, |ui| {
                 self.render_top_toolbar(ui);
@@ -1006,23 +1021,23 @@ impl RockyStudioApp {
             .exact_size(status_h)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CANVAS)
+                    .fill(theme::bg_canvas())
                     .inner_margin(egui::Margin::symmetric(12, 2))
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+                    .stroke(Stroke::new(1.0, theme::border_hairline())),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new(&self.model.status_message)
                             .size(11.5)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                     );
                     if self.connected && viewport_size.x >= 560.0 {
                         let shortfall = self.sim_catchup_cap_hit || self.control_rate_hz < 190.0;
                         let color = if shortfall {
-                            theme::ACCENT_DRIVE
+                            theme::accent_drive()
                         } else {
-                            theme::ACCENT_NOMINAL
+                            theme::accent_nominal()
                         };
                         let text = if self.sim_catchup_cap_hit {
                             format!(
@@ -1051,7 +1066,7 @@ impl RockyStudioApp {
                                     self.ui_metrics.form_factor.badge()
                                 ))
                                 .size(11.0)
-                                .color(theme::INK_MUTED),
+                                .color(theme::ink_muted()),
                             );
                         });
                     }
@@ -1062,7 +1077,7 @@ impl RockyStudioApp {
         //    The unified collapsible Tools Drawer renders as a clean non-crushing overlay inside
         //    `render_control_screen` so the 3D arena never clips or collides on tablets.
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()))
             .show(ui, |ui| match self.active_screen {
                 AppScreen::Dashboard => self.render_dashboard_screen(ui),
                 AppScreen::Control => self.render_control_screen(ui),
@@ -1121,12 +1136,12 @@ impl RockyStudioApp {
             painter.rect_filled(
                 screen_rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(244, 246, 249, 232),
+                theme::bg_drop_overlay(),
             );
             painter.rect_stroke(
                 screen_rect.shrink(20.0),
                 CornerRadius::same(14),
-                Stroke::new(2.2, theme::ACCENT_PRIMARY),
+                Stroke::new(2.2, theme::accent_primary()),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -1134,7 +1149,7 @@ impl RockyStudioApp {
                 egui::Align2::CENTER_CENTER,
                 "Drop .urdf / .xml / .zip robot file to load into 3D Studio",
                 egui::FontId::proportional(20.0),
-                theme::INK_PRIMARY,
+                theme::ink_primary(),
             );
         }
 
@@ -1148,7 +1163,7 @@ impl RockyStudioApp {
     /// - `Drive` is entered only after `is_estop_active()` is false in telemetry;
     /// - a get-up move is played only while `requested_mode == Drive` and no fault is latched;
     /// - any new fall / E-Stop during playback cuts torque and re-latches immediately.
-    /// Switches Rocky's active locomotion mode (`Walk | Crouch | Crawl | Jog`)
+    /// Switches Rocky's active locomotion mode (`Walk | Crouch | Crawl`)
     /// cleanly and updates the status readout.
     pub fn set_locomotion_mode(&mut self, mode: LocomotionMode) {
         self.model.walk_cmd.locomotion_mode = mode;
@@ -1162,17 +1177,25 @@ impl RockyStudioApp {
             }
         }
         self.model.status_message = match mode {
-            LocomotionMode::Walk => "Locomotion mode: Walk (upright natural stride).".to_string(),
-            LocomotionMode::Crouch => "Locomotion mode: Crouch (low stealth wide-stance gait).".to_string(),
-            LocomotionMode::Crawl => "Locomotion mode: Army Crawl (prone contralateral crawl).".to_string(),
-            LocomotionMode::Jog => "Locomotion mode: Jog (high-cadence athletic stride).".to_string(),
+            LocomotionMode::Walk => {
+                "Locomotion mode: Walk (upright stride; auto-blends to jog above 65% speed)."
+                    .to_string()
+            }
+            LocomotionMode::Crouch => {
+                "Locomotion mode: Crouch (deep double-gated knee & backbone squat; left stick fine-tunes depth)."
+                    .to_string()
+            }
+            LocomotionMode::Crawl => {
+                "Locomotion mode: Crawl (3-stage squat -> hands-down kneel -> low crawl)."
+                    .to_string()
+            }
         };
     }
 
     fn update_fall_watcher(&mut self, dt_sec: f32) {
         let telem = &self.model.latest_telemetry;
         let crawling = self.model.walk_cmd.locomotion_mode == LocomotionMode::Crawl
-            || telem.balance.uvc_phase == uvc_phase::CRAWLING;
+            || uvc_phase::is_crawl_active(telem.balance.uvc_phase);
         let fall_fault =
             !crawling && telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF) && telem.imu.available;
         let estop_active = self.model.is_estop_active();

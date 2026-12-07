@@ -211,8 +211,8 @@ impl RockyStudioApp {
                         .size(12.5)
                         .color(Color32::WHITE),
                 )
-                .fill(theme::ACCENT_PRIMARY)
-                .stroke(Stroke::new(1.0, theme::ACCENT_PRIMARY_DARK))
+                .fill(theme::accent_primary())
+                .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
                 .min_size(Vec2::new(0.0, 38.0))
                 .corner_radius(CornerRadius::same(8));
                 if ui.add(upload_btn).clicked() {
@@ -289,33 +289,33 @@ impl RockyStudioApp {
                     ui.label(
                         RichText::new("Robot")
                             .size(11.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                     ui.label(
                         RichText::new(&self.model.rig.robot_name)
                             .monospace()
                             .strong()
                             .size(12.0)
-                            .color(theme::INK_PRIMARY),
+                            .color(theme::ink_primary()),
                     );
                     ui.end_row();
 
                     ui.label(
                         RichText::new("Source")
                             .size(11.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                     ui.label(
                         RichText::new(&source_label)
                             .size(11.5)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                     );
                     ui.end_row();
 
                     ui.label(
                         RichText::new("Topology")
                             .size(11.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -324,14 +324,14 @@ impl RockyStudioApp {
                         ))
                         .monospace()
                         .size(11.5)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                     );
                     ui.end_row();
 
                     ui.label(
                         RichText::new("Bounds (m)")
                             .size(11.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -343,14 +343,14 @@ impl RockyStudioApp {
                         ))
                         .monospace()
                         .size(11.5)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                     );
                     ui.end_row();
 
                     ui.label(
                         RichText::new("URDF Size")
                             .size(11.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                     let deflated_est = self
                         .model
@@ -367,7 +367,7 @@ impl RockyStudioApp {
                         ))
                         .monospace()
                         .size(11.5)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                     );
                     ui.end_row();
                 });
@@ -381,14 +381,14 @@ impl RockyStudioApp {
                     ))
                     .strong()
                     .size(11.5)
-                    .color(theme::ACCENT_DRIVE_INK),
+                    .color(theme::accent_drive_ink()),
                 );
                 for m in diag.missing_meshes.iter().take(4) {
                     ui.label(
                         RichText::new(format!("  - {m}"))
                             .monospace()
                             .size(11.0)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                     );
                 }
             } else if !diag.resolved_meshes.is_empty() {
@@ -399,7 +399,7 @@ impl RockyStudioApp {
                         diag.resolved_meshes.len()
                     ))
                     .size(11.5)
-                    .color(theme::ACCENT_NOMINAL),
+                    .color(theme::accent_nominal()),
                 );
             }
         });
@@ -435,7 +435,7 @@ impl RockyStudioApp {
                     ))
                     .monospace()
                     .size(11.5)
-                    .color(theme::INK_PRIMARY),
+                    .color(theme::ink_primary()),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -452,9 +452,9 @@ impl RockyStudioApp {
                     .strong()
                     .size(11.0)
                     .color(if in_sync {
-                        theme::ACCENT_NOMINAL
+                        theme::accent_nominal()
                     } else {
-                        theme::ACCENT_DRIVE_INK
+                        theme::accent_drive_ink()
                     }),
                 );
             } else {
@@ -470,7 +470,7 @@ impl RockyStudioApp {
                         .size(12.5)
                         .color(Color32::WHITE),
                 )
-                .fill(theme::ACCENT_NOMINAL)
+                .fill(theme::accent_nominal())
                 .stroke(Stroke::NONE)
                 .min_size(Vec2::new(0.0, 38.0))
                 .corner_radius(CornerRadius::same(8));
@@ -517,7 +517,7 @@ impl RockyStudioApp {
                                 .map(|i| i.total_bytes)
                                 .unwrap_or(0)
                         ))
-                        .fill(theme::ACCENT_PRIMARY),
+                        .fill(theme::accent_primary()),
                 );
             } else if !self.mcu_sync.last_message.is_empty() {
                 ui.add_space(4.0);
@@ -538,7 +538,7 @@ impl RockyStudioApp {
                 ))
                 .strong()
                 .size(13.5)
-                .color(theme::INK_PRIMARY),
+                .color(theme::ink_primary()),
             )
             .default_open(false)
             .show(ui, |ui| {
@@ -560,7 +560,7 @@ impl RockyStudioApp {
                     let col = if is_sel {
                         Color32::WHITE
                     } else {
-                        theme::INK_PRIMARY
+                        theme::ink_primary()
                     };
                     if ui
                         .selectable_label(is_sel, RichText::new(text).monospace().size(11.0).color(col))
@@ -617,7 +617,7 @@ impl RockyStudioApp {
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(theme::ACCENT_PRIMARY)
+                            .fill(theme::accent_primary())
                             .min_size(Vec2::new(0.0, 40.0))
                             .corner_radius(CornerRadius::same(8)),
                         )

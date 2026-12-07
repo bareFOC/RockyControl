@@ -90,10 +90,10 @@ impl RockyStudioApp {
         };
 
         egui::Frame::new()
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(18, 14))
-            .stroke(Stroke::new(1.2, theme::ACCENT_PRIMARY))
+            .stroke(Stroke::new(1.2, theme::accent_primary()))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -102,7 +102,7 @@ impl RockyStudioApp {
                             RichText::new(format!("Connected · {}", self.model.rig.robot_name))
                                 .strong()
                                 .size(16.0)
-                                .color(theme::INK_PRIMARY),
+                                .color(theme::ink_primary()),
                         );
                         ui.add_space(2.0);
                         ui.label(
@@ -114,7 +114,7 @@ impl RockyStudioApp {
                             ))
                             .monospace()
                             .size(12.0)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                         );
                     });
 
@@ -126,8 +126,8 @@ impl RockyStudioApp {
                                 .size(14.0)
                                 .color(Color32::WHITE),
                         )
-                        .fill(theme::ACCENT_PRIMARY)
-                        .stroke(Stroke::new(1.0, theme::ACCENT_PRIMARY_DARK))
+                        .fill(theme::accent_primary())
+                        .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
                         .min_size(Vec2::new(152.0, 44.0))
                         .corner_radius(CornerRadius::same(8));
                         if ui.add(resume_btn).clicked() {
@@ -141,10 +141,10 @@ impl RockyStudioApp {
                             RichText::new("Disconnect")
                                 .strong()
                                 .size(13.5)
-                                .color(theme::ACCENT_DANGER_INK),
+                                .color(theme::accent_danger_ink()),
                         )
-                        .fill(theme::ACCENT_DANGER_SOFT)
-                        .stroke(Stroke::new(1.0, theme::ACCENT_DANGER))
+                        .fill(theme::accent_danger_soft())
+                        .stroke(Stroke::new(1.0, theme::accent_danger()))
                         .min_size(Vec2::new(108.0, 44.0))
                         .corner_radius(CornerRadius::same(8));
                         if ui.add(disc_btn).clicked() {
@@ -165,7 +165,7 @@ impl RockyStudioApp {
                     RichText::new("Connect to Rocky")
                         .strong()
                         .size(22.0)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -173,7 +173,7 @@ impl RockyStudioApp {
                         "Select your controller transport to open directly into the unified Control workspace in safe Teach mode.",
                     )
                     .size(13.5)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
                 );
 
                 ui.add_space(18.0);
@@ -227,8 +227,8 @@ impl RockyStudioApp {
                         .size(15.5)
                         .color(Color32::WHITE),
                 )
-                .fill(theme::ACCENT_PRIMARY)
-                .stroke(Stroke::new(1.0, theme::ACCENT_PRIMARY_DARK))
+                .fill(theme::accent_primary())
+                .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
                 .min_size(Vec2::new(ui.available_width(), 50.0))
                 .corner_radius(CornerRadius::same(10));
 
@@ -248,18 +248,18 @@ impl RockyStudioApp {
     ) {
         let selected = self.selected_transport_ui == kind;
         let fill = if !enabled {
-            theme::BG_CANVAS
+            theme::bg_canvas()
         } else if selected {
-            theme::ACCENT_PRIMARY_SOFT
+            theme::accent_primary_soft()
         } else {
-            theme::BG_PANEL
+            theme::bg_panel()
         };
         let border = if !enabled {
-            theme::BORDER_HAIRLINE
+            theme::border_hairline()
         } else if selected {
-            theme::ACCENT_PRIMARY
+            theme::accent_primary()
         } else {
-            theme::BORDER_HAIRLINE
+            theme::border_hairline()
         };
 
         let resp = egui::Frame::new()
@@ -274,17 +274,17 @@ impl RockyStudioApp {
                     let (dot_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
                     let ring_col = if !enabled {
-                        theme::BORDER_STRONG
+                        theme::border_strong()
                     } else if selected {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     } else {
-                        theme::INK_MUTED
+                        theme::ink_muted()
                     };
                     ui.painter()
                         .circle_stroke(dot_rect.center(), 7.5, Stroke::new(1.8, ring_col));
                     if selected {
                         ui.painter()
-                            .circle_filled(dot_rect.center(), 4.2, theme::ACCENT_PRIMARY);
+                            .circle_filled(dot_rect.center(), 4.2, theme::accent_primary());
                     }
 
                     ui.vertical(|ui| {
@@ -293,18 +293,18 @@ impl RockyStudioApp {
                                 .strong()
                                 .size(14.0)
                                 .color(if enabled {
-                                    theme::INK_PRIMARY
+                                    theme::ink_primary()
                                 } else {
-                                    theme::INK_MUTED
+                                    theme::ink_muted()
                                 }),
                         );
                         ui.label(
                             RichText::new(desc)
                                 .size(12.0)
                                 .color(if enabled {
-                                    theme::INK_SECONDARY
+                                    theme::ink_secondary()
                                 } else {
-                                    theme::INK_MUTED
+                                    theme::ink_muted()
                                 }),
                         );
                     });
@@ -337,7 +337,7 @@ impl RockyStudioApp {
                             RichText::new(&self.model.rig.robot_name)
                                 .strong()
                                 .size(16.0)
-                                .color(theme::INK_PRIMARY),
+                                .color(theme::ink_primary()),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -348,7 +348,7 @@ impl RockyStudioApp {
                             ))
                             .monospace()
                             .size(12.0)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                         );
                     });
 
@@ -357,10 +357,10 @@ impl RockyStudioApp {
                             RichText::new("Load URDF / ZIP")
                                 .strong()
                                 .size(12.5)
-                                .color(theme::INK_PRIMARY),
+                                .color(theme::ink_primary()),
                         )
-                        .fill(theme::BG_SUBTLE)
-                        .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                        .fill(theme::bg_subtle())
+                        .stroke(Stroke::new(1.0, theme::border_hairline()))
                         .min_size(Vec2::new(124.0, 40.0))
                         .corner_radius(CornerRadius::same(8));
                         if ui.add(load_btn).clicked() {
@@ -376,10 +376,10 @@ impl RockyStudioApp {
                 // Framed daylight 3D studio preview (scroll-safe on touch devices)
                 let preview_w = (ui.available_width() - 2.0).max(200.0);
                 egui::Frame::new()
-                    .fill(theme::BG_CANVAS)
+                    .fill(theme::bg_canvas())
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(1))
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                     .show(ui, |ui| {
                         let (rect, _) = ui.allocate_exact_size(
                             Vec2::new(preview_w, preview_h),
@@ -408,6 +408,7 @@ impl RockyStudioApp {
                             world_offset: telem.world_offset(),
                             world_yaw_rad: telem.imu.yaw_rad,
                             world_valid: telem.estimator.valid_mask & estimator_valid::WORLD != 0,
+                            dark_mode: self.resolved_dark_mode,
                         };
                         let _ = self.viewport.show(
                             &mut child,
@@ -432,7 +433,7 @@ impl RockyStudioApp {
                     let rocky_btn = theme::segmented_button(
                         "Rocky Mk1 (28-DoF)",
                         is_rocky,
-                        theme::ACCENT_PRIMARY,
+                        theme::accent_primary(),
                         Vec2::new(0.0, 40.0),
                     );
                     if ui.add(rocky_btn).clicked() {

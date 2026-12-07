@@ -78,7 +78,7 @@ pub const MAX_COBS_FRAME_BYTES: usize = 1024;
 /// v7 widens `MAX_JOINTS` to 36 and `torque_mask` to `u64` for 28-DoF humanoid profiles.
 /// v8 adds runtime tuning `ConfigCmd` variants (`SetUvcGait`, `SetActuatorLimits`, `SetImpactConfig`).
 /// v9 adds `uvc_phase::WALKING` and natural human-like gait parameters on [`UvcGaitConfig`].
-/// v10 adds [`LocomotionMode`] (`Walk`, `Crouch`, `Crawl`, `Jog`), [`SurfacePreset`],
+/// v10 adds [`LocomotionMode`] (`Walk`, `Crouch`, `Crawl`), [`SurfacePreset`],
 /// `uvc_phase::CRAWLING`, and per-foot slip/friction telemetry gated by `estimator_valid::SLIP`.
 pub const PROTOCOL_VERSION: u16 = 10;
 pub const MODEL_CHUNK_BYTES: usize = 256;
@@ -358,26 +358,23 @@ pub const WALK_SPEED_SCALE_M_S: f32 = 0.30_f32;
 #[repr(u8)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LocomotionMode {
-    /// Standard upright bipedal walking with full-height stance and natural pendulum arm swing.
+    /// Upright bipedal locomotion: smooth natural walk up to 65% stick speed, blending seamlessly into an athletic jog from 65% to 100%.
     #[default]
     Walk = 0,
-    /// Low-CoG athletic/stealth crouch-walk with wide stance and high traction stability.
+    /// Deep double-gated-knee and active-backbone squat posture with left-stick depth fine-tuning and stable crouch-walk.
     Crouch = 1,
-    /// Prone army low-crawl with alternating forearm pull and contralateral frog-kick leg push.
+    /// Prone military low-crawl entered and exited via a safe 3-stage squat -> hands-down kneel -> extend prone transition.
     Crawl = 2,
-    /// Faster-cadence athletic jog with forward torso lean and brisker pendulum arm pump.
-    Jog = 3,
 }
 
 impl LocomotionMode {
-    pub const ALL: [Self; 4] = [Self::Walk, Self::Crouch, Self::Crawl, Self::Jog];
+    pub const ALL: [Self; 3] = [Self::Walk, Self::Crouch, Self::Crawl];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Walk => "Walk",
             Self::Crouch => "Crouch",
             Self::Crawl => "Crawl",
-            Self::Jog => "Jog",
         }
     }
 
@@ -444,7 +441,7 @@ pub struct WalkCmd {
     /// `0.0` holds nominal stance height, `-1.0` crouches to deep athletic squat).
     #[serde(default)]
     pub height_offset: f32,
-    /// Active locomotion posture/gait mode (`Walk`, `Crouch`, `Crawl`, `Jog`).
+    /// Active locomotion posture/gait mode (`Walk`, `Crouch`, `Crawl`).
     #[serde(default)]
     pub locomotion_mode: LocomotionMode,
     /// Combat crouch depth in `[0.0, 1.0]`.
@@ -627,6 +624,16 @@ pub mod uvc_phase {
     pub const FALL_TUCK: u8 = 8;
     pub const WALKING: u8 = 9;
     pub const CRAWLING: u8 = 10;
+    /// Stage 1 of Stand <-> Crawl safe transition: balanced deep squat over flat soles.
+    pub const CRAWL_SQUAT: u8 = 11;
+    /// Stage 2 of Stand <-> Crawl safe transition: 4-point hands-down kneel.
+    pub const CRAWL_KNEEL: u8 = 12;
+    /// Stage 3 of Stand <-> Crawl safe transition: extending legs/elbows into prone low crawl.
+    pub const CRAWL_EXTEND: u8 = 13;
+
+    pub const fn is_crawl_active(phase: u8) -> bool {
+        matches!(phase, CRAWLING | CRAWL_SQUAT | CRAWL_KNEEL | CRAWL_EXTEND)
+    }
 
     pub const fn label(phase: u8) -> &'static str {
         match phase {
@@ -641,6 +648,9 @@ pub mod uvc_phase {
             FALL_TUCK => "TUCK",
             WALKING => "WALK",
             CRAWLING => "CRAWL",
+            CRAWL_SQUAT => "SQUAT",
+            CRAWL_KNEEL => "KNEEL",
+            CRAWL_EXTEND => "PRONE",
             _ => "UNKNOWN",
         }
     }

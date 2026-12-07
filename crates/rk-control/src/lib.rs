@@ -363,6 +363,10 @@ impl DirectServoKernel {
         self.uvc.gait_config()
     }
 
+    pub const fn uvc_crawl_progress(&self) -> f32 {
+        self.uvc.crawl_progress()
+    }
+
     pub fn set_uvc_gait_config(&mut self, cfg: UvcGaitConfig) {
         self.uvc.set_gait_config(cfg);
     }
@@ -732,7 +736,7 @@ impl DirectServoKernel {
         // 5. Run Kinematic CoM / DCM / ZMP Estimator & evaluate Ukemi pre-fall relaxation
         let imu = feedback.imu;
         let max_tilt = imu.pitch_rad.abs().max(imu.roll_rad.abs());
-        let ukemi_active = self.active_mode == ControlMode::Drive
+        let pre_ukemi_active = self.active_mode == ControlMode::Drive
             && max_tilt >= self.balance_gains.ukemi_tilt_rad
             && max_tilt < self.balance_gains.fall_cutoff_rad;
 
@@ -822,7 +826,7 @@ impl DirectServoKernel {
             grf_valid,
             active_walk,
             feedback.imu_source_mask,
-            ukemi_active,
+            pre_ukemi_active,
             self.balance_gains,
         );
         // Publish exactly the sensed mask the kernel consumed this tick. During
@@ -831,6 +835,15 @@ impl DirectServoKernel {
 
         // 5b. Compute MCU-native UVC upper-body balance + locomotion overlay
         let pelvis_imu = self.estimator.pelvis_imu();
+        let walk = self.last_walk_cmd;
+        let crawl_active =
+            walk.locomotion_mode == LocomotionMode::Crawl || self.uvc.is_crawl_active();
+        let pelvis_tilt = pelvis_imu.pitch_rad.abs().max(pelvis_imu.roll_rad.abs());
+        let ukemi_active = self.active_mode == ControlMode::Drive
+            && !crawl_active
+            && pelvis_tilt >= self.balance_gains.ukemi_tilt_rad
+            && pelvis_tilt < self.balance_gains.fall_cutoff_rad;
+        estimator_telem.ukemi_active = ukemi_active;
         let mut desired_rad = self.last_host_target_rad;
         let mut balance_telem = BalanceTelemetry {
             hip_height_m: self.uvc.geometry().nominal_height,
@@ -845,20 +858,12 @@ impl DirectServoKernel {
             && ji.r_knee_pitch.is_some();
 
         if self.active_mode == ControlMode::Drive && humanoid_legs_available {
-            let walk = self.last_walk_cmd;
-            let crawl_active =
-                walk.locomotion_mode == LocomotionMode::Crawl || self.uvc.is_crawl_active();
             let uvc_engaged = walk.balance_enabled
                 || walk.walk_enabled
                 || crawl_active
                 || walk.height_offset.abs() > 0.02_f32;
             let tilt_exceeded = !crawl_active
-                && (pelvis_imu
-                    .pitch_rad
-                    .abs()
-                    .max(pelvis_imu.roll_rad.abs())
-                    >= self.balance_gains.fall_cutoff_rad
-                    || max_tilt >= self.balance_gains.fall_cutoff_rad);
+                && pelvis_tilt >= self.balance_gains.fall_cutoff_rad;
 
             if uvc_engaged || tilt_exceeded || self.uvc.phase() == UvcPhase::FallTuck {
                 let uvc_out = self.uvc.step_with_dcm(
@@ -899,14 +904,6 @@ impl DirectServoKernel {
                             }
                         }
                     };
-                    let add_delta = |dst: &mut [f32; MAX_JOINTS], opt: Option<u8>, d: f32| {
-                        if let Some(idx) = opt {
-                            let i = idx as usize;
-                            if i < self.joint_count {
-                                dst[i] += d * b;
-                            }
-                        }
-                    };
 
                     set_lerp(&mut desired_rad, ji.l_hip_yaw, uvc_out.left_leg.hip_yaw);
                     set_lerp(&mut desired_rad, ji.l_hip_roll, uvc_out.left_leg.hip_roll);
@@ -924,21 +921,21 @@ impl DirectServoKernel {
                     set_lerp(&mut desired_rad, ji.r_ankle_roll, uvc_out.right_leg.ankle_roll);
                     set_lerp(&mut desired_rad, ji.r_toe_pitch, uvc_out.right_leg.toe_pitch);
 
-                    // Waist coupling + contralateral arm/elbow swing + head gaze stabilization
-                    add_delta(&mut desired_rad, ji.waist_yaw, uvc_out.waist_yaw);
-                    add_delta(&mut desired_rad, ji.waist_pitch, uvc_out.waist_pitch);
-                    add_delta(&mut desired_rad, ji.waist_roll, uvc_out.waist_roll);
-                    add_delta(&mut desired_rad, ji.l_shoulder_pitch, uvc_out.l_shoulder_pitch_delta);
-                    add_delta(&mut desired_rad, ji.l_shoulder_roll, uvc_out.l_shoulder_roll_delta);
-                    add_delta(&mut desired_rad, ji.l_shoulder_yaw, uvc_out.l_shoulder_yaw_delta);
-                    add_delta(&mut desired_rad, ji.r_shoulder_pitch, uvc_out.r_shoulder_pitch_delta);
-                    add_delta(&mut desired_rad, ji.r_shoulder_roll, uvc_out.r_shoulder_roll_delta);
-                    add_delta(&mut desired_rad, ji.r_shoulder_yaw, uvc_out.r_shoulder_yaw_delta);
-                    add_delta(&mut desired_rad, ji.l_elbow_pitch, uvc_out.l_elbow_pitch_delta);
-                    add_delta(&mut desired_rad, ji.r_elbow_pitch, uvc_out.r_elbow_pitch_delta);
-                    add_delta(&mut desired_rad, ji.head_yaw, uvc_out.head_yaw);
-                    add_delta(&mut desired_rad, ji.head_pitch, uvc_out.head_pitch);
-                    add_delta(&mut desired_rad, ji.head_roll, uvc_out.head_roll);
+                    // Direct absolute upper-body targets (single source of truth, zero offset stacking)
+                    set_lerp(&mut desired_rad, ji.waist_yaw, uvc_out.waist_yaw);
+                    set_lerp(&mut desired_rad, ji.waist_pitch, uvc_out.waist_pitch);
+                    set_lerp(&mut desired_rad, ji.waist_roll, uvc_out.waist_roll);
+                    set_lerp(&mut desired_rad, ji.l_shoulder_pitch, uvc_out.l_shoulder_pitch_delta);
+                    set_lerp(&mut desired_rad, ji.l_shoulder_roll, uvc_out.l_shoulder_roll_delta);
+                    set_lerp(&mut desired_rad, ji.l_shoulder_yaw, uvc_out.l_shoulder_yaw_delta);
+                    set_lerp(&mut desired_rad, ji.r_shoulder_pitch, uvc_out.r_shoulder_pitch_delta);
+                    set_lerp(&mut desired_rad, ji.r_shoulder_roll, uvc_out.r_shoulder_roll_delta);
+                    set_lerp(&mut desired_rad, ji.r_shoulder_yaw, uvc_out.r_shoulder_yaw_delta);
+                    set_lerp(&mut desired_rad, ji.l_elbow_pitch, uvc_out.l_elbow_pitch_delta);
+                    set_lerp(&mut desired_rad, ji.r_elbow_pitch, uvc_out.r_elbow_pitch_delta);
+                    set_lerp(&mut desired_rad, ji.head_yaw, uvc_out.head_yaw);
+                    set_lerp(&mut desired_rad, ji.head_pitch, uvc_out.head_pitch);
+                    set_lerp(&mut desired_rad, ji.head_roll, uvc_out.head_roll);
                 }
 
                 balance_telem = BalanceTelemetry {
@@ -1215,7 +1212,7 @@ impl DirectServoKernel {
             current_ma: feedback.current_ma,
             temp_c: feedback.temp_c,
             bus_voltage_mv: feedback.bus_voltage_mv,
-            imu,
+            imu: if pelvis_imu.available { pelvis_imu } else { imu },
             balance: balance_telem,
             estimator: estimator_telem,
             rx_crc_errors: self.rx_crc_errors,

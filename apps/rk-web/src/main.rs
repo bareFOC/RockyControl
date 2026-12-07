@@ -104,6 +104,18 @@ mod web_app {
                 Ok(true)
             }
         }
+
+        fn sync_theme(&mut self, dark_mode: bool) {
+            let bg = if dark_mode { "#0f141c" } else { "#f4f6f9" };
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                if let Some(body) = document.body() {
+                    let _ = body.set_attribute("style", &format!("background: {bg};"));
+                }
+                if let Ok(Some(meta)) = document.query_selector("meta[name=\"theme-color\"]") {
+                    let _ = meta.set_attribute("content", bg);
+                }
+            }
+        }
     }
 
     struct WebWrapper {

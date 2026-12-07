@@ -49,6 +49,8 @@ pub struct ViewportFrameData {
     /// Rotates the dotted floor grid and arena markings by `-world_yaw_rad` around `(0, 0, 0)`
     /// beneath the robot-centered viewport so turning feels physically grounded.
     pub world_yaw_rad: f32,
+    /// Selects obsidian dark studio lighting/backdrop/floor vs daylight light studio.
+    pub dark_mode: bool,
 }
 
 /// Computes the modulo-wrapped `(scroll_x, scroll_z)` translation applied to the
@@ -115,6 +117,7 @@ pub(crate) struct SceneResources {
     fill_light: DirectionalLight,
     rim_light: DirectionalLight,
     ambient_light: AmbientLight,
+    applied_dark_mode: Option<bool>,
     pub(crate) rig_generation: u64,
 }
 
@@ -173,6 +176,7 @@ impl SceneResources {
             fill_light,
             rim_light,
             ambient_light,
+            applied_dark_mode: None,
             rig_generation: generation,
         })
     }
@@ -180,6 +184,99 @@ impl SceneResources {
     pub(crate) fn rebuild_rig(&mut self, rig: &KinematicRig, bundle: &AssetBundle, generation: u64) {
         self.items = build_visual_items(&self.td_ctx, rig, bundle);
         self.rig_generation = generation;
+    }
+
+    /// Updates floor plate, dotted grid, arena markings, and 3-point studio lighting
+    /// when toggling between Light (Daylight) and Dark (Obsidian) studio modes.
+    fn apply_studio_theme(&mut self, dark_mode: bool) {
+        if self.applied_dark_mode == Some(dark_mode) {
+            return;
+        }
+        self.applied_dark_mode = Some(dark_mode);
+
+        if dark_mode {
+            // Deep matte obsidian-slate arena disc so Rocky's white chassis has crisp figure-ground contrast
+            self.floor_plate.material.albedo = Srgba::new(26, 33, 45, 255);
+            self.floor_plate.material.roughness = 0.90;
+            self.floor_plate.material.metallic = 0.06;
+
+            // 2 cm minor dots (subtle engineered slate) + 20 cm major locomotion dots (crisp bright silver-white)
+            if let Some((minor, _)) = self.floor_grid.get_mut(0) {
+                minor.material.color = Srgba::new(66, 80, 102, 255);
+            }
+            if let Some((major, _)) = self.floor_grid.get_mut(1) {
+                major.material.color = Srgba::new(220, 232, 246, 255);
+            }
+
+            // Center crosshairs & inner stance ring
+            if let Some(x_axis) = self.center_markers.get_mut(0) {
+                x_axis.material.color = Srgba::new(239, 104, 104, 255);
+            }
+            if let Some(z_axis) = self.center_markers.get_mut(1) {
+                z_axis.material.color = Srgba::new(56, 189, 248, 255);
+            }
+            for seg in self.center_markers.iter_mut().skip(2) {
+                seg.material.color = Srgba::new(78, 95, 120, 255);
+            }
+
+            // Outer competition ring + 8 radial ticks (index 48 is the +Z North tick)
+            for (idx, seg) in self.outer_ring.iter_mut().enumerate() {
+                seg.material.color = if idx == 48 {
+                    Srgba::new(251, 146, 60, 255)
+                } else {
+                    Srgba::new(56, 189, 248, 255)
+                };
+            }
+
+            // Sculpted 3-point dark studio lighting (avoids blowing out white armor panels)
+            self.key_light.intensity = 1.75;
+            self.key_light.color = Srgba::new(255, 249, 240, 255);
+            self.fill_light.intensity = 0.78;
+            self.fill_light.color = Srgba::new(175, 206, 248, 255);
+            self.rim_light.intensity = 1.35;
+            self.rim_light.color = Srgba::new(165, 214, 255, 255);
+            self.ambient_light.intensity = 0.38;
+            self.ambient_light.color = Srgba::new(182, 198, 222, 255);
+        } else {
+            // Daylight Engineering Studio floor & black 20 cm locomotion dots
+            self.floor_plate.material.albedo = Srgba::new(224, 230, 238, 255);
+            self.floor_plate.material.roughness = 0.86;
+            self.floor_plate.material.metallic = 0.04;
+
+            if let Some((minor, _)) = self.floor_grid.get_mut(0) {
+                minor.material.color = Srgba::new(152, 166, 188, 255);
+            }
+            if let Some((major, _)) = self.floor_grid.get_mut(1) {
+                major.material.color = Srgba::new(18, 20, 24, 255);
+            }
+
+            if let Some(x_axis) = self.center_markers.get_mut(0) {
+                x_axis.material.color = Srgba::new(210, 82, 82, 255);
+            }
+            if let Some(z_axis) = self.center_markers.get_mut(1) {
+                z_axis.material.color = Srgba::new(2, 132, 199, 255);
+            }
+            for seg in self.center_markers.iter_mut().skip(2) {
+                seg.material.color = Srgba::new(148, 163, 184, 255);
+            }
+
+            for (idx, seg) in self.outer_ring.iter_mut().enumerate() {
+                seg.material.color = if idx == 48 {
+                    Srgba::new(234, 88, 12, 255)
+                } else {
+                    Srgba::new(15, 118, 178, 255)
+                };
+            }
+
+            self.key_light.intensity = 2.1;
+            self.key_light.color = Srgba::new(255, 250, 242, 255);
+            self.fill_light.intensity = 1.05;
+            self.fill_light.color = Srgba::new(205, 224, 250, 255);
+            self.rim_light.intensity = 1.15;
+            self.rim_light.color = Srgba::new(180, 218, 245, 255);
+            self.ambient_light.intensity = 0.62;
+            self.ambient_light.color = Srgba::new(240, 245, 252, 255);
+        }
     }
 
     pub(crate) fn render(
@@ -190,6 +287,7 @@ impl SceneResources {
         screen_h: u32,
         frame: &ViewportFrameData,
     ) {
+        self.apply_studio_theme(frame.dark_mode);
         let near = (frame.orbit.distance * 0.015).clamp(0.01, 0.2);
         let far = (frame.orbit.distance * 25.0).clamp(15.0, 120.0);
         let mut camera = Camera::new_perspective(
@@ -284,7 +382,13 @@ impl SceneResources {
             }
         }
 
-        let clear = if frame.estop_active {
+        let clear = if frame.dark_mode {
+            if frame.estop_active {
+                ClearState::color_and_depth(0.200, 0.065, 0.085, 1.0, 1.0)
+            } else {
+                ClearState::color_and_depth(0.067, 0.086, 0.118, 1.0, 1.0)
+            }
+        } else if frame.estop_active {
             ClearState::color_and_depth(0.973, 0.902, 0.910, 1.0, 1.0)
         } else {
             ClearState::color_and_depth(0.914, 0.933, 0.957, 1.0, 1.0)

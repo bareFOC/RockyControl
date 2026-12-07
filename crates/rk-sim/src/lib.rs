@@ -100,7 +100,14 @@ const CONTACT_SPIN_STIFFNESS_NM_S_RAD: f32 = 0.24;
 /// Lumped vertical-axis yaw moment of inertia of the 1/4-scale humanoid (kg·m²).
 const YAW_INERTIA_KG_M2: f32 = 0.014;
 /// Target prone torso pitch angle during army crawl (rad, ~79 deg forward).
-const CRAWL_TARGET_PITCH_RAD: f32 = 1.38;
+/// Target prone low-crawl torso pitch (~82.5 deg forward, belly low on mat).
+const CRAWL_TARGET_PITCH_RAD: f32 = 1.44;
+/// Stage 1 (Deep Squat) end torso pitch (~16 deg forward while flat soles support CoM).
+const CRAWL_STAGE1_PITCH_RAD: f32 = 0.28;
+/// Stage 2 (4-Point Hands-Down Kneel) end torso pitch (~57 deg supported on hands + knees).
+const CRAWL_STAGE2_PITCH_RAD: f32 = 1.00;
+/// Synchronized 3-stage transition duration matching `rk-control::uvc::CRAWL_TRANSITION_DURATION_SEC`.
+const CRAWL_PLANT_TRANSITION_SEC: f32 = 2.0;
 /// Default seed of the deterministic sensor-noise PRNG.
 const DEFAULT_NOISE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Largest supported IMU latency, in 200 Hz ticks (ring-buffer capacity).
@@ -1516,36 +1523,41 @@ impl SimulatedServoPlant {
         let sy = self.torso_yaw_rad.sin();
         let cy = self.torso_yaw_rad.cos();
 
-        // Advance plant-side stand <-> prone crawl blend.
+        // Advance plant-side 3-stage Stand <-> Crawl transition in lockstep with UvcController
+        // (0.00..0.35 Deep Squat, 0.35..0.70 Hands-Down Kneel, 0.70..1.00 Extend Prone).
         let is_crawl_mode = self.walk_cmd.locomotion_mode == LocomotionMode::Crawl
-            || self.last_balance.uvc_phase == rk_proto::uvc_phase::CRAWLING;
-        let crawl_goal = if is_crawl_mode && legs_energized {
+            || rk_proto::uvc_phase::is_crawl_active(self.last_balance.uvc_phase);
+        let crawl_goal = if self.walk_cmd.locomotion_mode == LocomotionMode::Crawl && legs_energized {
             1.0_f32
         } else {
             0.0_f32
         };
-        let crawl_step = dt / 0.85_f32;
+        let crawl_step = dt / CRAWL_PLANT_TRANSITION_SEC;
         if self.crawl_blend_plant < crawl_goal {
             self.crawl_blend_plant = (self.crawl_blend_plant + crawl_step).min(crawl_goal);
         } else {
             self.crawl_blend_plant = (self.crawl_blend_plant - crawl_step).max(crawl_goal);
         }
 
-        // Prone army-crawl ground contact physics: forearms + knees/toes push
-        // against the floor subject to the active surface Coulomb friction `mu_s`.
-        if is_crawl_mode && self.crawl_blend_plant > 0.35_f32 {
-            let crawl_eff = ((self.crawl_blend_plant - 0.35_f32) / 0.65_f32).clamp(0.0_f32, 1.0_f32);
-            let cmd_vx = if self.walk_cmd.walk_enabled {
-                self.walk_cmd.vx.clamp(-1.0_f32, 1.0_f32) * 0.14_f32 * crawl_eff
+        // Ground contact support across Stage 2 (4-point hands+knees) & Stage 3 (prone low crawl):
+        // During Stage 1 (p < 0.35), flat soles carry full weight via the upright bipedal contact solver.
+        // Once hands/knees engage (p >= 0.35), smoothly lock lateral drift during kneel/extend and
+        // engage traction-limited low-crawl elbow-pull + frog-kick propulsion once prone (p > 0.78).
+        if (is_crawl_mode || self.crawl_blend_plant > 0.02_f32) && self.crawl_blend_plant >= 0.35_f32 {
+            let p = self.crawl_blend_plant.clamp(0.0_f32, 1.0_f32);
+            let raw_gate = ((p - 0.78_f32) / 0.22_f32).clamp(0.0_f32, 1.0_f32);
+            let crawl_eff = raw_gate * raw_gate * (3.0_f32 - 2.0_f32 * raw_gate);
+            let cmd_vx = if self.walk_cmd.walk_enabled && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
+                self.walk_cmd.vx.clamp(-1.0_f32, 1.0_f32) * 0.16_f32 * crawl_eff
             } else {
                 0.0_f32
             };
-            let cmd_vy = if self.walk_cmd.walk_enabled {
+            let cmd_vy = if self.walk_cmd.walk_enabled && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
                 self.walk_cmd.vy.clamp(-1.0_f32, 1.0_f32) * 0.06_f32 * crawl_eff
             } else {
                 0.0_f32
             };
-            let cmd_yaw = if self.walk_cmd.walk_enabled {
+            let cmd_yaw = if self.walk_cmd.walk_enabled && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
                 self.walk_cmd.yaw_rate.clamp(-1.0_f32, 1.0_f32) * 0.55_f32 * crawl_eff
             } else {
                 0.0_f32
@@ -1555,7 +1567,7 @@ impl SimulatedServoPlant {
             let v_body_z = self.world_com_vel_m_s[0] * sy + self.world_com_vel_m_s[2] * cy;
 
             // Traction-limited crawl propulsion + floor drag on torso/elbows/knees.
-            let max_crawl_force = mu_s * 0.60_f32 * body_weight;
+            let max_crawl_force = mu_s * 0.62_f32 * body_weight;
             let req_fx = (cmd_vy - v_body_x) * 18.0_f32;
             let req_fz = (cmd_vx - v_body_z) * 20.0_f32;
             let req_mag = (req_fx * req_fx + req_fz * req_fz).sqrt();
@@ -1585,7 +1597,10 @@ impl SimulatedServoPlant {
             self.world_com_vel_m_s[2] = -next_vbx * sy + next_vbz * cy;
             self.world_com_pos_m[0] += self.world_com_vel_m_s[0] * dt;
             self.world_com_pos_m[2] += self.world_com_vel_m_s[2] * dt;
-            self.world_com_pos_m[1] = 0.075_f32;
+            // Smooth COM lowering from kneel (~0.13 m) down to belly-low crawl (~0.062 m)
+            let kneel_to_prone = ((p - 0.35_f32) / 0.65_f32).clamp(0.0_f32, 1.0_f32);
+            let s_h = kneel_to_prone * kneel_to_prone * (3.0_f32 - 2.0_f32 * kneel_to_prone);
+            self.world_com_pos_m[1] = 0.130_f32 + (0.062_f32 - 0.130_f32) * s_h;
             self.pending_com_impulse_m_s = [0.0_f32; 2];
             self.contact_cop_offset_m = [0.0_f32; 2];
             self.world_grf_n = body_weight;
@@ -1936,16 +1951,33 @@ impl SimulatedServoPlant {
             accel_bias[axis] = self.imu_accel_bias_m_s2[axis];
         }
 
-        let pitch_rate = self.pitch_rate_rad_s + gyro_bias[0]
+        let mut pelvis_sample = rk_proto::ImuState {
+            available: true,
+            pitch_rad: self.torso_pitch_rad,
+            roll_rad: self.torso_roll_rad,
+            yaw_rad: self.torso_yaw_rad,
+            pitch_rate_rad_s: self.pitch_rate_rad_s,
+            roll_rate_rad_s: self.roll_rate_rad_s,
+            yaw_rate_rad_s: self.yaw_rate_rad_s + self.roll_rate_rad_s * 0.04_f32,
+            gravity: gravity_from_tilt(self.torso_pitch_rad, self.torso_roll_rad),
+        };
+        if self.joint_count >= self.profile.joint_count && !self.profile.links.is_empty() {
+            let anat_angle = raw_to_anatomical(self.profile, &self.raw_angle_rad);
+            let fk = compute_state(self.profile, &anat_angle, &[0.0_f32; MAX_JOINTS]);
+            pelvis_sample =
+                rk_control::estimator::rotate_pelvis_to_imu(pelvis_sample, fk.imu_rot_from_pelvis);
+        }
+
+        let pitch_rate = pelvis_sample.pitch_rate_rad_s + gyro_bias[0]
             + self.noise_rng.next_f32() * noise.imu_gyro_noise_rad_s.max(0.0_f32);
-        let roll_rate = self.roll_rate_rad_s + gyro_bias[1]
+        let roll_rate = pelvis_sample.roll_rate_rad_s + gyro_bias[1]
             + self.noise_rng.next_f32() * noise.imu_gyro_noise_rad_s.max(0.0_f32);
-        let yaw_rate = self.yaw_rate_rad_s + self.roll_rate_rad_s * 0.04_f32 + gyro_bias[2]
+        let yaw_rate = pelvis_sample.yaw_rate_rad_s + gyro_bias[2]
             + self.noise_rng.next_f32() * noise.imu_gyro_noise_rad_s.max(0.0_f32);
 
-        let pitch = self.torso_pitch_rad + angle_bias[0];
-        let roll = self.torso_roll_rad + angle_bias[1];
-        let yaw = self.torso_yaw_rad + angle_bias[2];
+        let pitch = pelvis_sample.pitch_rad + angle_bias[0];
+        let roll = pelvis_sample.roll_rad + angle_bias[1];
+        let yaw = pelvis_sample.yaw_rad + angle_bias[2];
         let mut gravity = gravity_from_tilt(pitch, roll);
         // Sensor fidelity: while the running hop plant is airborne there is no
         // ground reaction, so an accelerometer measures near-zero specific
@@ -2108,9 +2140,9 @@ impl SimulatedServoPlant {
         self.step_world_dynamics(dt, legs_energized);
 
         let is_crawl_active = legs_energized
-            && (self.crawl_blend_plant > 0.02_f32
+            && (self.crawl_blend_plant > 0.005_f32
                 || self.walk_cmd.locomotion_mode == LocomotionMode::Crawl
-                || self.last_balance.uvc_phase == rk_proto::uvc_phase::CRAWLING);
+                || rk_proto::uvc_phase::is_crawl_active(self.last_balance.uvc_phase));
 
         if legs_energized && self.recovery_progress.is_some() {
             // Ground push-off contact dynamics during active get-up recovery:
@@ -2135,16 +2167,29 @@ impl SimulatedServoPlant {
             self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt).clamp(-1.35, 1.35);
             self.torso_yaw_rad += (goal_yaw - self.torso_yaw_rad) * (dt * 6.0_f32).clamp(0.0, 1.0);
         } else if is_crawl_active {
-            // Prone army crawl: forearm/knee floor support smoothly guides torso pitch
-            // between upright (0 rad) and prone (CRAWL_TARGET_PITCH_RAD) with zero roll.
-            let b = self.crawl_blend_plant.clamp(0.0_f32, 1.0_f32);
-            let smooth = b * b * (3.0_f32 - 2.0_f32 * b);
-            let goal_pitch = CRAWL_TARGET_PITCH_RAD * smooth;
-            let alpha_pitch = 24.0_f32 * (goal_pitch - self.torso_pitch_rad) - 7.5_f32 * self.pitch_rate_rad_s;
-            let alpha_roll = -24.0_f32 * self.torso_roll_rad - 7.5_f32 * self.roll_rate_rad_s;
-            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-8.0, 8.0);
-            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-8.0, 8.0);
-            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt).clamp(-1.45, 1.45);
+            // 3-Stage controlled ground-supported torso pitch schedule (zero free-fall):
+            // Stage 1 (0.00..0.35): Deep Squat over flat soles (0 deg -> 16 deg)
+            // Stage 2 (0.35..0.70): 4-Point Hands-Down Kneel (16 deg -> 57 deg)
+            // Stage 3 (0.70..1.00): Extend Prone Low Crawl (57 deg -> 82.5 deg)
+            let p = self.crawl_blend_plant.clamp(0.0_f32, 1.0_f32);
+            let smooth = |x: f32| {
+                let t = x.clamp(0.0_f32, 1.0_f32);
+                t * t * (3.0_f32 - 2.0_f32 * t)
+            };
+            let goal_pitch = if p < 0.35_f32 {
+                CRAWL_STAGE1_PITCH_RAD * smooth((p - 0.12_f32) / 0.23_f32)
+            } else if p < 0.70_f32 {
+                let u = smooth((p - 0.35_f32) / 0.35_f32);
+                CRAWL_STAGE1_PITCH_RAD + (CRAWL_STAGE2_PITCH_RAD - CRAWL_STAGE1_PITCH_RAD) * u
+            } else {
+                let u = smooth((p - 0.70_f32) / 0.30_f32);
+                CRAWL_STAGE2_PITCH_RAD + (CRAWL_TARGET_PITCH_RAD - CRAWL_STAGE2_PITCH_RAD) * u
+            };
+            let alpha_pitch = 26.0_f32 * (goal_pitch - self.torso_pitch_rad) - 9.0_f32 * self.pitch_rate_rad_s;
+            let alpha_roll = -26.0_f32 * self.torso_roll_rad - 9.0_f32 * self.roll_rate_rad_s;
+            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-3.0, 3.0);
+            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-3.0, 3.0);
+            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt).clamp(-1.48, 1.48);
             self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt).clamp(-1.35, 1.35);
         } else if legs_energized {
             // Servo lag on ankle gyro damping & UVC foot CoP placement
@@ -6343,12 +6388,14 @@ mod tests {
         );
         assert!(spin_ice > 0.05_f32, "Ice turn must exhibit measurable spin slip (got {spin_ice:.3})");
 
-        // Army crawl mode must transition cleanly prone and crawl forward without tripping fall cutoff.
+        // Safe 3-stage Stand -> Crawl -> Advance -> Stand cycle must never fall or trip cutoff.
         let mut crawl_sim = CopperSimRunner::new(28, &cal, [0.0; MAX_JOINTS]);
         let start_z = crawl_sim.plant.world_position_m()[2];
         let mut seq = 1u32;
         let mut last = McuToHost::default();
-        for _ in 0..500 {
+        let mut max_pitch_rate = 0.0_f32;
+        // 720 ticks * 5 ms = 3.6 s (2.0 s 3-stage descent + 1.6 s active low crawl)
+        for _ in 0..720 {
             let cmd = HostToMcu {
                 seq,
                 mode: ControlMode::Drive,
@@ -6365,16 +6412,50 @@ mod tests {
             };
             seq += 1;
             last = crawl_sim.tick(0.005, &cmd);
+            max_pitch_rate = max_pitch_rate.max(last.imu.pitch_rate_rad_s.abs());
         }
         let disp_z = crawl_sim.plant.world_position_m()[2] - start_z;
         assert!(
             !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
             "Army crawl must never trip TILT_FALL_CUTOFF"
         );
+        assert!(
+            max_pitch_rate < 2.5_f32,
+            "3-stage Stand -> Crawl descent must stay controlled without free-fall (max_rate={max_pitch_rate:.2} rad/s)"
+        );
         assert_eq!(last.balance.uvc_phase, rk_proto::uvc_phase::CRAWLING);
         assert!(
-            disp_z > 0.08_f32,
+            disp_z > 0.10_f32,
             "Army crawl must advance forward cleanly (got {disp_z:.4} m)"
+        );
+
+        // Smooth reverse transition back to upright standing
+        for _ in 0..500 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 100,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Walk,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq += 1;
+            last = crawl_sim.tick(0.005, &cmd);
+        }
+        assert!(
+            !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+            "Crawl -> Stand rise must never trip TILT_FALL_CUTOFF"
+        );
+        assert_eq!(last.balance.uvc_phase, rk_proto::uvc_phase::READY_WATCH);
+        assert!(
+            last.imu.pitch_rad.abs() < 0.15_f32,
+            "Robot must return upright after rising from crawl (pitch={:.3} rad)",
+            last.imu.pitch_rad
         );
     }
 }

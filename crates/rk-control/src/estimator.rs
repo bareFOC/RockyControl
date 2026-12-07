@@ -529,6 +529,66 @@ pub fn de_rotate_imu(imu: ImuState, r_pelvis_to_imu: [[f32; 3]; 3]) -> ImuState 
     }
 }
 
+/// Inverse of [`de_rotate_imu`]: transforms a pelvis-frame attitude/rate/gravity
+/// sample into the physical IMU link frame (`Chest_1` on Rocky Mk1) using
+/// `R_pelvis_to_imu` from [`crate::com_fk`]. Used by the software physics plant
+/// so simulated IMU samples match chest-mounted hardware when the spine flexes.
+pub fn rotate_pelvis_to_imu(pelvis_imu: ImuState, r_pelvis_to_imu: [[f32; 3]; 3]) -> ImuState {
+    if !pelvis_imu.available {
+        return pelvis_imu;
+    }
+    let is_identity = (r_pelvis_to_imu[0][0] - 1.0_f32).abs() < 1e-6_f32
+        && (r_pelvis_to_imu[1][1] - 1.0_f32).abs() < 1e-6_f32
+        && (r_pelvis_to_imu[2][2] - 1.0_f32).abs() < 1e-6_f32
+        && r_pelvis_to_imu[0][1].abs() < 1e-6_f32
+        && r_pelvis_to_imu[0][2].abs() < 1e-6_f32
+        && r_pelvis_to_imu[1][2].abs() < 1e-6_f32;
+    if is_identity {
+        return pelvis_imu;
+    }
+
+    let r_world_to_pelvis = rot_from_rpy([
+        pelvis_imu.roll_rad,
+        pelvis_imu.pitch_rad,
+        pelvis_imu.yaw_rad,
+    ]);
+    let r_world_to_imu = mat_mul(r_world_to_pelvis, r_pelvis_to_imu);
+
+    let roll_rad = atan2f(r_world_to_imu[1][2], r_world_to_imu[2][2]);
+    let cos_p_mag = sqrtf(
+        r_world_to_imu[1][2] * r_world_to_imu[1][2]
+            + r_world_to_imu[2][2] * r_world_to_imu[2][2],
+    );
+    let pitch_rad = atan2f(-r_world_to_imu[0][2], cos_p_mag);
+    let yaw_rad = atan2f(r_world_to_imu[0][1], r_world_to_imu[0][0]);
+
+    let r_imu_to_pelvis = [
+        [r_pelvis_to_imu[0][0], r_pelvis_to_imu[1][0], r_pelvis_to_imu[2][0]],
+        [r_pelvis_to_imu[0][1], r_pelvis_to_imu[1][1], r_pelvis_to_imu[2][1]],
+        [r_pelvis_to_imu[0][2], r_pelvis_to_imu[1][2], r_pelvis_to_imu[2][2]],
+    ];
+    let rates = mat_vec(
+        r_imu_to_pelvis,
+        [
+            pelvis_imu.roll_rate_rad_s,
+            pelvis_imu.pitch_rate_rad_s,
+            pelvis_imu.yaw_rate_rad_s,
+        ],
+    );
+    let gravity = mat_vec(r_imu_to_pelvis, pelvis_imu.gravity);
+
+    ImuState {
+        available: pelvis_imu.available,
+        pitch_rad,
+        roll_rad,
+        yaw_rad,
+        pitch_rate_rad_s: rates[1],
+        roll_rate_rad_s: rates[0],
+        yaw_rate_rad_s: rates[2],
+        gravity,
+    }
+}
+
 /// Legacy IMU-tilt proxy for non-21-DoF rigs. Returns support-relative (i.e.
 /// ground-frame) CoM position and a finite-difference + gyro velocity estimate.
 fn proxy_state(
@@ -892,5 +952,26 @@ mod tests {
             "de-rotated pelvis roll should be ~0, got {}",
             pelvis_imu.roll_rad
         );
+
+        // Round-trip: pelvis -> chest IMU -> pelvis must recover original state.
+        let true_pelvis = ImuState {
+            available: true,
+            pitch_rad: 0.08,
+            roll_rad: -0.05,
+            yaw_rad: 0.42,
+            pitch_rate_rad_s: 0.25,
+            roll_rate_rad_s: -0.15,
+            yaw_rate_rad_s: 0.60,
+            gravity: [0.3, -9.75, 0.78],
+        };
+        let r_spine = rot_from_rpy([0.12, 0.34, 0.0]);
+        let chest = rotate_pelvis_to_imu(true_pelvis, r_spine);
+        let recovered = de_rotate_imu(chest, r_spine);
+        assert!((recovered.pitch_rad - true_pelvis.pitch_rad).abs() < 1e-5_f32);
+        assert!((recovered.roll_rad - true_pelvis.roll_rad).abs() < 1e-5_f32);
+        assert!((recovered.yaw_rad - true_pelvis.yaw_rad).abs() < 1e-5_f32);
+        assert!((recovered.pitch_rate_rad_s - true_pelvis.pitch_rate_rad_s).abs() < 1e-5_f32);
+        assert!((recovered.roll_rate_rad_s - true_pelvis.roll_rate_rad_s).abs() < 1e-5_f32);
+        assert!((recovered.yaw_rate_rad_s - true_pelvis.yaw_rate_rad_s).abs() < 1e-5_f32);
     }
 }

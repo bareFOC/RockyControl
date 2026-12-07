@@ -387,6 +387,9 @@ pub struct ViewportOptions {
     /// (`estimator_valid::WORLD`), bypassing kinematic planted-foot floor locking
     /// so genuine Coulomb sliding is visible against the floor dot grid.
     pub world_valid: bool,
+    /// When true, renders the 3D studio scene with an obsidian dark-room backdrop,
+    /// matte slate arena floor, high-contrast light 20 cm dots, and sculpted 3-point lighting.
+    pub dark_mode: bool,
 }
 
 impl ViewportOptions {
@@ -430,6 +433,7 @@ impl Default for ViewportOptions {
             world_offset: [0.0; 3],
             world_yaw_rad: 0.0,
             world_valid: false,
+            dark_mode: false,
         }
     }
 }
@@ -983,6 +987,7 @@ impl HumanoidViewport {
             marker_radius,
             world_offset: locked_world_offset,
             world_yaw_rad,
+            dark_mode: opts.dark_mode,
         };
 
         let viewport_id = self.viewport_id;
@@ -1100,6 +1105,7 @@ impl HumanoidViewport {
                 target_rad,
                 calibration,
                 active_sel,
+                opts.dark_mode,
             );
         }
 
@@ -1112,6 +1118,7 @@ impl HumanoidViewport {
             rig,
             &measured_transforms,
             marker_radius,
+            opts.dark_mode,
         );
 
         interaction
@@ -1126,6 +1133,7 @@ impl HumanoidViewport {
         rig: &KinematicRig,
         world_transforms: &HashMap<String, Isometry3<f32>>,
         _marker_radius: f32,
+        dark_mode: bool,
     ) {
         if !self.feet.show_slip_visualizer {
             return;
@@ -1164,10 +1172,17 @@ impl HumanoidViewport {
             // Color encodes ellipsoidal Coulomb friction cone utilization:
             // emerald (< 0.65 stick), amber (0.65..0.98 near limit), crimson (>= 0.98 sliding).
             let (fill_col, stroke_col) = if !loaded {
-                (
-                    Color32::from_rgba_unmultiplied(241, 245, 249, 75),
-                    Color32::from_rgba_unmultiplied(148, 163, 184, 155),
-                )
+                if dark_mode {
+                    (
+                        Color32::from_rgba_unmultiplied(30, 41, 59, 85),
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 170),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(241, 245, 249, 75),
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 155),
+                    )
+                }
             } else if util >= 0.98 {
                 (
                     Color32::from_rgba_unmultiplied(239, 68, 68, 70),
@@ -1417,6 +1432,7 @@ impl HumanoidViewport {
         target_rad: &[f32; MAX_JOINTS],
         calibration: &[JointCalibration],
         joint_idx: usize,
+        dark_mode: bool,
     ) {
         let Some(jm) = rig.joints.get(joint_idx) else {
             return;
@@ -1505,28 +1521,39 @@ impl HumanoidViewport {
             painter.circle_filled(tip_2d, 5.0, Color32::from_rgb(2, 132, 199));
         }
 
-        // 5. Crisp floating daylight angle readout beside the pivot
+        // 5. Crisp floating angle readout beside the pivot
         let badge_text = format!("{}  {:+.1}°", jm.label, cur_rad.to_degrees());
         let font = FontId::monospace(12.0);
-        let galley = painter.layout_no_wrap(badge_text, font, Color32::from_rgb(15, 23, 42));
+        let text_col = if dark_mode {
+            Color32::from_rgb(241, 245, 249)
+        } else {
+            Color32::from_rgb(15, 23, 42)
+        };
+        let fill_col = if dark_mode {
+            Color32::from_rgba_unmultiplied(20, 27, 38, 242)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 242)
+        };
+        let stroke_col = if dark_mode {
+            Color32::from_rgb(56, 189, 248)
+        } else {
+            Color32::from_rgb(2, 132, 199)
+        };
+        let galley = painter.layout_no_wrap(badge_text, font, text_col);
         let pad = vec2(8.0, 4.5);
         let pill_pos = pos2(
             (center_2d.x + 14.0).clamp(rect.left() + 8.0, rect.right() - galley.size().x - 24.0),
             (center_2d.y - 28.0).clamp(rect.top() + 8.0, rect.bottom() - 34.0),
         );
         let pill_rect = Rect::from_min_size(pill_pos, galley.size() + pad * 2.0);
-        painter.rect_filled(
-            pill_rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 242),
-        );
+        painter.rect_filled(pill_rect, CornerRadius::same(6), fill_col);
         painter.rect_stroke(
             pill_rect,
             CornerRadius::same(6),
-            Stroke::new(1.2, Color32::from_rgb(2, 132, 199)),
+            Stroke::new(1.2, stroke_col),
             egui::StrokeKind::Inside,
         );
-        painter.galley(pill_rect.min + pad, galley, Color32::from_rgb(15, 23, 42));
+        painter.galley(pill_rect.min + pad, galley, text_col);
     }
 }
 

@@ -49,14 +49,14 @@ impl RockyStudioApp {
         match tool {
             ControlTool::Telemetry => {
                 if self.fall_event_active || !self.model.latest_telemetry.faults.is_empty() {
-                    Some(theme::ACCENT_DANGER)
+                    Some(theme::accent_danger())
                 } else {
                     None
                 }
             }
             ControlTool::Actions => {
                 if self.model.playback.is_some() {
-                    Some(theme::ACCENT_NOMINAL)
+                    Some(theme::accent_nominal())
                 } else {
                     None
                 }
@@ -160,6 +160,7 @@ impl RockyStudioApp {
                 world_offset: telem.world_offset(),
                 world_yaw_rad: telem.imu.yaw_rad,
                 world_valid,
+                dark_mode: self.resolved_dark_mode,
             },
         );
         self.apply_viewport_interaction(&interaction);
@@ -283,28 +284,33 @@ impl RockyStudioApp {
                         RichText::new("ARENA HUD")
                             .strong()
                             .size(11.5)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_jogging = phase == uvc_phase::WALKING
+                            && self.model.walk_cmd.locomotion_mode == LocomotionMode::Walk
+                            && self.model.walk_cmd.vx.abs() > 0.65_f32;
                         let (badge, col) = if fallen {
-                            ("FALL", theme::ACCENT_DANGER)
+                            ("FALL", theme::accent_danger())
                         } else if phase == uvc_phase::FALL_TUCK {
-                            ("TUCK", theme::ACCENT_DANGER)
-                        } else if phase == uvc_phase::CRAWLING {
-                            ("CRAWL", theme::ACCENT_DRIVE)
+                            ("TUCK", theme::accent_danger())
+                        } else if uvc_phase::is_crawl_active(phase) {
+                            (phase_label, theme::accent_drive())
+                        } else if is_jogging {
+                            ("JOG", theme::accent_primary())
                         } else if phase == uvc_phase::WALKING {
-                            ("WALK", theme::ACCENT_PRIMARY)
+                            ("WALK", theme::accent_primary())
                         } else if phase == uvc_phase::ACTIVE_CATCH_STEP {
-                            ("CATCH", theme::ACCENT_DRIVE)
+                            ("CATCH", theme::accent_drive())
                         } else if phase == uvc_phase::POST_STEP_SETTLE
                             || phase == uvc_phase::RETURN_TO_NEUTRAL
                             || phase == uvc_phase::RECOVERY_SETTLE
                         {
-                            (phase_label, theme::ACCENT_PRIMARY)
+                            (phase_label, theme::accent_primary())
                         } else if phase == uvc_phase::READY_WATCH {
-                            ("READY", theme::ACCENT_NOMINAL)
+                            ("READY", theme::accent_nominal())
                         } else {
-                            (phase_label, theme::INK_MUTED)
+                            (phase_label, theme::ink_muted())
                         };
                         ui.label(RichText::new(badge).monospace().strong().size(11.5).color(col));
 
@@ -320,7 +326,7 @@ impl RockyStudioApp {
                             RichText::new(sup_lbl)
                                 .monospace()
                                 .size(11.0)
-                                .color(theme::INK_MUTED),
+                                .color(theme::ink_muted()),
                         );
                     });
                 });
@@ -335,7 +341,7 @@ impl RockyStudioApp {
                         RichText::new("No IMU · Upright Lock")
                             .monospace()
                             .size(11.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                 }
 
@@ -367,11 +373,11 @@ impl RockyStudioApp {
                         .friction_util_left
                         .max(telem.estimator.friction_util_right);
                     let slip_col = if max_util >= 0.98 {
-                        theme::ACCENT_DANGER
+                        theme::accent_danger()
                     } else if max_util >= 0.65 {
-                        theme::ACCENT_DRIVE_INK
+                        theme::accent_drive_ink()
                     } else {
-                        theme::INK_SECONDARY
+                        theme::ink_secondary()
                     };
                     ui.label(
                         RichText::new(format!(
@@ -396,20 +402,20 @@ impl RockyStudioApp {
                             .color(if bal_on {
                                 Color32::WHITE
                             } else {
-                                theme::INK_SECONDARY
+                                theme::ink_secondary()
                             }),
                     )
                     .fill(if bal_on {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     } else {
-                        theme::BG_SUBTLE
+                        theme::bg_subtle()
                     })
                     .stroke(Stroke::new(
                         1.0,
                         if bal_on {
-                            theme::ACCENT_PRIMARY_DARK
+                            theme::accent_primary_dark()
                         } else {
-                            theme::BORDER_HAIRLINE
+                            theme::border_hairline()
                         },
                     ))
                     .min_size(Vec2::new(bal_w, 34.0))
@@ -427,10 +433,10 @@ impl RockyStudioApp {
                         RichText::new("Reset")
                             .strong()
                             .size(12.0)
-                            .color(theme::INK_PRIMARY),
+                            .color(theme::ink_primary()),
                     )
-                    .fill(theme::BG_SUBTLE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .fill(theme::bg_subtle())
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                     .min_size(Vec2::new(62.0, 34.0))
                     .corner_radius(CornerRadius::same(7));
                     if ui.add(reset_btn).clicked() {
@@ -449,8 +455,8 @@ impl RockyStudioApp {
                             .size(12.5)
                             .color(Color32::WHITE),
                     )
-                    .fill(theme::ACCENT_DRIVE)
-                    .stroke(Stroke::new(1.0, theme::ACCENT_DRIVE_INK))
+                    .fill(theme::accent_drive())
+                    .stroke(Stroke::new(1.0, theme::accent_drive_ink()))
                     .min_size(Vec2::new(ui.available_width(), 38.0))
                     .corner_radius(CornerRadius::same(7));
                     if ui.add(drive_cta).clicked() {
@@ -480,14 +486,14 @@ impl RockyStudioApp {
                             RichText::new("Drag")
                                 .strong()
                                 .size(11.5)
-                                .color(theme::INK_SECONDARY),
+                                .color(theme::ink_secondary()),
                         );
                         for mode in [DragMode::Auto, DragMode::FkJoint, DragMode::LimbIk] {
                             let active = self.viewport.drag_mode == mode;
                             let btn = theme::segmented_button(
                                 mode.label(),
                                 active,
-                                theme::ACCENT_PRIMARY,
+                                theme::accent_primary(),
                                 Vec2::new(50.0, 30.0),
                             );
                             if ui.add(btn).clicked() {
@@ -528,17 +534,17 @@ impl RockyStudioApp {
             );
             let (fill, stroke, badge_txt, badge_col) = if is_recovering {
                 (
-                    theme::ACCENT_DRIVE_SOFT,
-                    theme::ACCENT_DRIVE,
+                    theme::accent_drive_soft(),
+                    theme::accent_drive(),
                     "Recovering",
-                    theme::ACCENT_DRIVE_INK,
+                    theme::accent_drive_ink(),
                 )
             } else {
                 (
-                    theme::ACCENT_DANGER_SOFT,
-                    theme::ACCENT_DANGER,
+                    theme::accent_danger_soft(),
+                    theme::accent_danger(),
                     "Fall Detected",
-                    theme::ACCENT_DANGER_INK,
+                    theme::accent_danger_ink(),
                 )
             };
 
@@ -564,7 +570,7 @@ impl RockyStudioApp {
                                 RichText::new(self.recovery_state.label())
                                     .monospace()
                                     .size(11.0)
-                                    .color(theme::INK_SECONDARY),
+                                    .color(theme::ink_secondary()),
                             );
                         });
                     });
@@ -582,7 +588,7 @@ impl RockyStudioApp {
                             ui.add(
                                 egui::ProgressBar::new(pb.progress.clamp(0.0, 1.0))
                                     .desired_height(16.0)
-                                    .fill(theme::ACCENT_DRIVE)
+                                    .fill(theme::accent_drive())
                                     .text(format!("{step_lbl} ({:.0}%)", pb.progress * 100.0)),
                             );
                         }
@@ -608,20 +614,20 @@ impl RockyStudioApp {
                             .color(if can_get_up {
                                 Color32::WHITE
                             } else {
-                                theme::INK_MUTED
+                                theme::ink_muted()
                             }),
                     )
                     .fill(if can_get_up {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     } else {
-                        theme::BG_SUBTLE
+                        theme::bg_subtle()
                     })
                     .stroke(Stroke::new(
                         1.0,
                         if can_get_up {
-                            theme::ACCENT_PRIMARY_DARK
+                            theme::accent_primary_dark()
                         } else {
-                            theme::BORDER_HAIRLINE
+                            theme::border_hairline()
                         },
                     ))
                     .min_size(Vec2::new(ui.available_width(), 42.0))
@@ -673,7 +679,7 @@ impl RockyStudioApp {
                             RichText::new("HEIGHT · STRAFE")
                                 .strong()
                                 .size(11.0)
-                                .color(theme::INK_SECONDARY),
+                                .color(theme::ink_secondary()),
                         );
                     });
 
@@ -718,9 +724,9 @@ impl RockyStudioApp {
                             self.model.walk_cmd.height_offset,
                             stick_resp.dragged() || height_active || strafe_active,
                             if height_active && !strafe_active {
-                                theme::ACCENT_DRIVE
+                                theme::accent_drive()
                             } else {
-                                theme::ACCENT_PRIMARY
+                                theme::accent_primary()
                             },
                             ["▲", "▼", "◄", "►"],
                         );
@@ -740,7 +746,7 @@ impl RockyStudioApp {
                             ))
                             .monospace()
                             .size(10.5)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                         );
                     });
                 });
@@ -773,7 +779,7 @@ impl RockyStudioApp {
                                 RichText::new("WALK · TURN")
                                     .strong()
                                     .size(11.0)
-                                    .color(theme::INK_SECONDARY),
+                                    .color(theme::ink_secondary()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(gp) = &self.active_gamepad_name {
@@ -782,7 +788,7 @@ impl RockyStudioApp {
                                             .monospace()
                                             .strong()
                                             .size(10.0)
-                                            .color(theme::ACCENT_PRIMARY_DARK),
+                                            .color(theme::accent_primary_dark()),
                                     )
                                     .on_hover_text(gp);
                                 }
@@ -831,7 +837,7 @@ impl RockyStudioApp {
                                 -self.model.walk_cmd.yaw_rate,
                                 self.model.walk_cmd.vx,
                                 stick_resp.dragged() || drive_active,
-                                theme::ACCENT_PRIMARY,
+                                theme::accent_primary(),
                                 ["▲", "▼", "↺", "↻"],
                             );
                         });
@@ -845,7 +851,7 @@ impl RockyStudioApp {
                                 ))
                                 .monospace()
                                 .size(10.5)
-                                .color(theme::INK_SECONDARY),
+                                .color(theme::ink_secondary()),
                             );
                         });
                     });
@@ -883,16 +889,16 @@ impl RockyStudioApp {
                                         RichText::new("COMBAT PAD")
                                             .strong()
                                             .size(11.0)
-                                            .color(theme::INK_SECONDARY),
+                                            .color(theme::ink_secondary()),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let open_actions = egui::Button::new(
                                             RichText::new("Moves →")
                                                 .strong()
                                                 .size(11.0)
-                                                .color(theme::ACCENT_PRIMARY_DARK),
+                                                .color(theme::accent_primary_dark()),
                                         )
-                                        .fill(theme::ACCENT_PRIMARY_SOFT)
+                                        .fill(theme::accent_primary_soft())
                                         .stroke(Stroke::NONE)
                                         .min_size(Vec2::new(62.0, 22.0))
                                         .corner_radius(CornerRadius::same(6));
@@ -922,18 +928,18 @@ impl RockyStudioApp {
                                         RichText::new(mv_name)
                                             .strong()
                                             .size(13.0)
-                                            .color(theme::INK_PRIMARY),
+                                            .color(theme::ink_primary()),
                                     );
                                     ui.label(
                                         RichText::new(kf_lbl)
                                             .size(11.0)
-                                            .color(theme::INK_SECONDARY),
+                                            .color(theme::ink_secondary()),
                                     );
                                     ui.add_space(4.0);
                                     ui.add(
                                         egui::ProgressBar::new(pb.progress.clamp(0.0, 1.0))
                                             .desired_height(16.0)
-                                            .fill(theme::ACCENT_DRIVE)
+                                            .fill(theme::accent_drive())
                                             .text(format!("{:.0}%", pb.progress * 100.0)),
                                     );
                                     ui.add_space(6.0);
@@ -943,8 +949,8 @@ impl RockyStudioApp {
                                             .size(12.5)
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(theme::ACCENT_DANGER)
-                                    .stroke(Stroke::new(1.2, theme::ACCENT_DANGER_INK))
+                                    .fill(theme::accent_danger())
+                                    .stroke(Stroke::new(1.2, theme::accent_danger_ink()))
                                     .min_size(Vec2::new(ui.available_width(), 36.0))
                                     .corner_radius(CornerRadius::same(8));
                                     if ui.add(stop_btn).clicked() {
@@ -960,24 +966,24 @@ impl RockyStudioApp {
                                             for (idx, slot) in slots.iter().enumerate() {
                                                 let (fill, stroke, text_col) = match slot.role {
                                                     CombatRole::Defense => (
-                                                        theme::ACCENT_PRIMARY_SOFT,
-                                                        theme::ACCENT_PRIMARY,
-                                                        theme::ACCENT_PRIMARY_DARK,
+                                                        theme::accent_primary_soft(),
+                                                        theme::accent_primary(),
+                                                        theme::accent_primary_dark(),
                                                     ),
                                                     CombatRole::Strike => (
-                                                        theme::ACCENT_DRIVE_SOFT,
-                                                        theme::ACCENT_DRIVE,
-                                                        theme::ACCENT_DRIVE_INK,
+                                                        theme::accent_drive_soft(),
+                                                        theme::accent_drive(),
+                                                        theme::accent_drive_ink(),
                                                     ),
                                                     CombatRole::Combo => (
-                                                        theme::ACCENT_COMBO_SOFT,
-                                                        theme::ACCENT_COMBO,
-                                                        theme::ACCENT_COMBO,
+                                                        theme::accent_combo_soft(),
+                                                        theme::accent_combo(),
+                                                        theme::accent_combo(),
                                                     ),
                                                     CombatRole::Recovery => (
-                                                        theme::ACCENT_NOMINAL_SOFT,
-                                                        theme::ACCENT_NOMINAL,
-                                                        theme::ACCENT_NOMINAL,
+                                                        theme::accent_nominal_soft(),
+                                                        theme::accent_nominal(),
+                                                        theme::accent_nominal(),
                                                     ),
                                                 };
                                                 let caption = if show_pad_hints {
@@ -1055,23 +1061,18 @@ impl RockyStudioApp {
                         let inner_w = dock_w - 18.0;
                         ui.set_width(inner_w);
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            // Row 1: Locomotion Modes (Walk | Crouch | Crawl | Jog)
+                            // Row 1: Locomotion Modes (Walk | Crouch | Crawl)
                             let mode_gap = 4.0;
-                            let mode_w = ((inner_w - mode_gap * 3.0) / 4.0).floor().max(48.0);
+                            let mode_w = ((inner_w - mode_gap * 2.0) / 3.0).floor().max(64.0);
                             let cur_mode = self.model.walk_cmd.locomotion_mode;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = mode_gap;
-                                for mode in [
-                                    LocomotionMode::Walk,
-                                    LocomotionMode::Crouch,
-                                    LocomotionMode::Crawl,
-                                    LocomotionMode::Jog,
-                                ] {
+                                for mode in LocomotionMode::ALL {
                                     let active = cur_mode == mode;
                                     let accent = if mode == LocomotionMode::Crawl {
-                                        theme::ACCENT_DRIVE
+                                        theme::accent_drive()
                                     } else {
-                                        theme::ACCENT_PRIMARY
+                                        theme::accent_primary()
                                     };
                                     let btn = theme::segmented_button(
                                         mode.label(),
@@ -1105,6 +1106,7 @@ impl RockyStudioApp {
                                 ] {
                                     let active = (cur_mu - preset.friction_mu()).abs() < 0.04;
                                     let lbl = format!("{} {:.2}", preset.label(), preset.friction_mu());
+                                    let active_bg = theme::accent_primary();
                                     let btn = egui::Button::new(
                                         RichText::new(lbl)
                                             .strong()
@@ -1112,20 +1114,20 @@ impl RockyStudioApp {
                                             .color(if active {
                                                 Color32::WHITE
                                             } else {
-                                                theme::INK_SECONDARY
+                                                theme::ink_secondary()
                                             }),
                                     )
                                     .fill(if active {
-                                        theme::INK_PRIMARY
+                                        active_bg
                                     } else {
-                                        theme::BG_SUBTLE
+                                        theme::bg_subtle()
                                     })
                                     .stroke(Stroke::new(
                                         1.0,
                                         if active {
-                                            theme::INK_PRIMARY
+                                            active_bg
                                         } else {
-                                            theme::BORDER_HAIRLINE
+                                            theme::border_hairline()
                                         },
                                     ))
                                     .min_size(Vec2::new(surf_w, 26.0))
@@ -1150,20 +1152,20 @@ impl RockyStudioApp {
                                         .color(if slip_on {
                                             Color32::WHITE
                                         } else {
-                                            theme::INK_SECONDARY
+                                            theme::ink_secondary()
                                         }),
                                 )
                                 .fill(if slip_on {
-                                    theme::ACCENT_NOMINAL
+                                    theme::accent_nominal()
                                 } else {
-                                    theme::BG_SUBTLE
+                                    theme::bg_subtle()
                                 })
                                 .stroke(Stroke::new(
                                     1.0,
                                     if slip_on {
-                                        theme::ACCENT_NOMINAL
+                                        theme::accent_nominal()
                                     } else {
-                                        theme::BORDER_HAIRLINE
+                                        theme::border_hairline()
                                     },
                                 ))
                                 .min_size(Vec2::new(slip_w, 26.0))
@@ -1221,10 +1223,10 @@ impl RockyStudioApp {
         drawer_ui.set_clip_rect(vp_rect);
 
         let frame = egui::Frame::new()
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(12, 10))
-            .stroke(Stroke::new(1.2, theme::BORDER_STRONG))
+            .stroke(Stroke::new(1.2, theme::border_strong()))
             .shadow(egui::epaint::Shadow {
                 offset: [-2, 4],
                 blur: 18,
@@ -1243,17 +1245,17 @@ impl RockyStudioApp {
                     RichText::new(tool.title())
                         .strong()
                         .size(14.5)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let close_btn = egui::Button::new(
                         RichText::new("✕")
                             .strong()
                             .size(13.5)
-                            .color(theme::INK_SECONDARY),
+                            .color(theme::ink_secondary()),
                     )
-                    .fill(theme::BG_SUBTLE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .fill(theme::bg_subtle())
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                     .min_size(Vec2::new(34.0, 32.0))
                     .corner_radius(CornerRadius::same(7));
                     if ui.add(close_btn).on_hover_text("Close Tools Drawer").clicked() {
@@ -1284,20 +1286,20 @@ impl RockyStudioApp {
                             .color(if active {
                                 Color32::WHITE
                             } else {
-                                theme::INK_SECONDARY
+                                theme::ink_secondary()
                             }),
                     )
                     .fill(if active {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     } else {
-                        theme::BG_SUBTLE
+                        theme::bg_subtle()
                     })
                     .stroke(Stroke::new(
                         1.0,
                         if active {
-                            theme::ACCENT_PRIMARY_DARK
+                            theme::accent_primary_dark()
                         } else {
-                            theme::BORDER_HAIRLINE
+                            theme::border_hairline()
                         },
                     ))
                     .min_size(Vec2::new(tab_w, 34.0))
@@ -1359,7 +1361,7 @@ impl RockyStudioApp {
                     let btn = theme::segmented_button(
                         mode.label(),
                         active,
-                        theme::ACCENT_PRIMARY,
+                        theme::accent_primary(),
                         Vec2::new(btn_w, 38.0),
                     );
                     if ui.add(btn).clicked() {
@@ -1463,23 +1465,18 @@ impl RockyStudioApp {
             theme::section_heading(ui, "Natural Human Walking Gait");
             theme::muted_caption(
                 ui,
-                "Flat-ground toes, double-pendulum arm swing, zero-shear double support, and selectable locomotion modes.",
+                "Flat-ground toes, adaptive walk-to-jog (>65% speed), double-gated knee + backbone deep squat, and safe 3-stage low crawl.",
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                let mw = ((ui.available_width() - 15.0) / 4.0).floor().max(52.0);
-                for mode in [
-                    LocomotionMode::Walk,
-                    LocomotionMode::Crouch,
-                    LocomotionMode::Crawl,
-                    LocomotionMode::Jog,
-                ] {
+                let mw = ((ui.available_width() - 10.0) / 3.0).floor().max(64.0);
+                for mode in LocomotionMode::ALL {
                     let active = self.model.walk_cmd.locomotion_mode == mode;
                     let accent = if mode == LocomotionMode::Crawl {
-                        theme::ACCENT_DRIVE
+                        theme::accent_drive()
                     } else {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     };
                     if ui
                         .add(theme::segmented_button(mode.label(), active, accent, Vec2::new(mw, 32.0)))
@@ -1672,7 +1669,7 @@ impl RockyStudioApp {
                         let b = theme::segmented_button(
                             strength.label(),
                             active,
-                            theme::ACCENT_DRIVE,
+                            theme::accent_drive(),
                             Vec2::new(50.0, 30.0),
                         );
                         if ui.add(b).clicked() {
@@ -1696,10 +1693,10 @@ impl RockyStudioApp {
                         RichText::new(lbl)
                             .strong()
                             .size(12.0)
-                            .color(theme::INK_PRIMARY),
+                            .color(theme::ink_primary()),
                     )
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                    .fill(theme::bg_panel())
+                    .stroke(Stroke::new(1.0, theme::border_strong()))
                     .min_size(Vec2::new(btn_w, 38.0))
                     .corner_radius(CornerRadius::same(8));
                     if ui.add(b).clicked() {
@@ -1731,7 +1728,7 @@ impl RockyStudioApp {
                 RichText::new("IMU Pitch / Roll (deg)")
                     .strong()
                     .size(12.0)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
             );
             let pitch_pts = history_points(&self.history, |p| p.pitch_deg);
             let roll_pts = history_points(&self.history, |p| p.roll_deg);
@@ -1742,12 +1739,12 @@ impl RockyStudioApp {
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new("Pitch (deg)", pitch_pts)
-                            .color(theme::ACCENT_PRIMARY)
+                            .color(theme::accent_primary())
                             .width(2.0),
                     );
                     plot_ui.line(
                         Line::new("Roll (deg)", roll_pts)
-                            .color(theme::ACCENT_DRIVE)
+                            .color(theme::accent_drive())
                             .width(2.0),
                     );
                 });
@@ -1757,7 +1754,7 @@ impl RockyStudioApp {
                 RichText::new("Achieved CoM — Ground Frame (m)")
                     .strong()
                     .size(12.0)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
             );
             let com_x_pts = history_points(&self.history, |p| p.com_x_m);
             let com_z_pts = history_points(&self.history, |p| p.com_z_m);
@@ -1768,12 +1765,12 @@ impl RockyStudioApp {
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new("CoM X (m)", com_x_pts)
-                            .color(theme::INK_SECONDARY)
+                            .color(theme::ink_secondary())
                             .width(1.8),
                     );
                     plot_ui.line(
                         Line::new("CoM Z (m)", com_z_pts)
-                            .color(theme::ACCENT_PRIMARY)
+                            .color(theme::accent_primary())
                             .width(1.8),
                     );
                 });
@@ -1783,7 +1780,7 @@ impl RockyStudioApp {
                 RichText::new("Achieved GRF (N) & Contact Mask")
                     .strong()
                     .size(12.0)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
             );
             let grf_l_pts = history_points(&self.history, |p| p.grf_left_n);
             let grf_r_pts = history_points(&self.history, |p| p.grf_right_n);
@@ -1795,17 +1792,17 @@ impl RockyStudioApp {
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new("GRF Left (N)", grf_l_pts)
-                            .color(theme::ACCENT_NOMINAL)
+                            .color(theme::accent_nominal())
                             .width(1.8),
                     );
                     plot_ui.line(
                         Line::new("GRF Right (N)", grf_r_pts)
-                            .color(theme::ACCENT_DRIVE)
+                            .color(theme::accent_drive())
                             .width(1.8),
                     );
                     plot_ui.line(
                         Line::new("Contact ×10", contact_pts)
-                            .color(theme::ACCENT_COMBO)
+                            .color(theme::accent_combo())
                             .width(1.4),
                     );
                 });
@@ -1816,7 +1813,7 @@ impl RockyStudioApp {
                 RichText::new("Torso Tilt Rate (deg/s)")
                     .strong()
                     .size(12.0)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
             );
             let tilt_rate_pts = history_points(&self.history, |p| p.tilt_rate_dps);
             Plot::new("tilt_rate_plot")
@@ -1826,7 +1823,7 @@ impl RockyStudioApp {
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new("Tilt rate (deg/s)", tilt_rate_pts)
-                            .color(theme::ACCENT_DRIVE)
+                            .color(theme::accent_drive())
                             .width(1.8),
                     );
                 });
@@ -1854,25 +1851,25 @@ impl RockyStudioApp {
                 theme::section_heading(ui, "Gait & Estimator");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let led_col = if sim_led_on {
-                        theme::ACCENT_NOMINAL
+                        theme::accent_nominal()
                     } else {
-                        theme::BORDER_STRONG
+                        theme::border_strong()
                     };
                     ui.label(
                         RichText::new("LED")
                             .monospace()
                             .size(10.5)
-                            .color(theme::INK_MUTED),
+                            .color(theme::ink_muted()),
                     );
                     let (led_rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
                     ui.painter().circle_filled(led_rect.center(), 4.5, led_col);
 
                     let (badge, col) = if bal.walk_active {
-                        ("Walk", theme::ACCENT_PRIMARY)
+                        ("Walk", theme::accent_primary())
                     } else if bal.balance_active {
-                        ("Balance", theme::ACCENT_NOMINAL)
+                        ("Balance", theme::accent_nominal())
                     } else {
-                        ("Idle", theme::INK_MUTED)
+                        ("Idle", theme::ink_muted())
                     };
                     ui.label(RichText::new(badge).strong().size(12.0).color(col));
                 });
@@ -1890,7 +1887,7 @@ impl RockyStudioApp {
                     RichText::new(format!("φ {phase_deg:5.0}°  ({phase_frac:.2})"))
                         .monospace()
                         .size(12.0)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let sup = if bal.support_foot == 1 {
@@ -1899,9 +1896,9 @@ impl RockyStudioApp {
                         "Support Right"
                     };
                     let col = if bal.support_foot == 1 {
-                        theme::ACCENT_PRIMARY_DARK
+                        theme::accent_primary_dark()
                     } else {
-                        theme::ACCENT_DRIVE_INK
+                        theme::accent_drive_ink()
                     };
                     ui.label(RichText::new(sup).strong().size(11.5).color(col));
                 });
@@ -1924,15 +1921,15 @@ impl RockyStudioApp {
                 ))
                 .monospace()
                 .size(11.0)
-                .color(theme::INK_SECONDARY),
+                .color(theme::ink_secondary()),
             );
 
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(4.0);
 
-            let active_ink = theme::INK_PRIMARY;
-            let dim_ink = theme::INK_MUTED;
+            let active_ink = theme::ink_primary();
+            let dim_ink = theme::ink_muted();
             let com_col = if com_ok { active_ink } else { dim_ink };
             let dcm_col = if dcm_ok { active_ink } else { dim_ink };
 
@@ -1971,9 +1968,9 @@ impl RockyStudioApp {
                 .color(dcm_col),
             );
             let margin_col = if est.foot_margin_m < 0.0 {
-                theme::ACCENT_DANGER
+                theme::accent_danger()
             } else {
-                theme::ACCENT_NOMINAL
+                theme::accent_nominal()
             };
             ui.label(
                 RichText::new(format!("Foot Margin {} mm", fmt_signed_mm(est.foot_margin_m)))
@@ -2031,7 +2028,7 @@ impl RockyStudioApp {
                 ))
                 .monospace()
                 .size(11.0)
-                .color(theme::INK_SECONDARY),
+                .color(theme::ink_secondary()),
             );
         });
 
@@ -2044,9 +2041,9 @@ impl RockyStudioApp {
                 theme::section_heading(ui, "Fall Recovery");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (st, col) = if self.fall_event_active {
-                        ("Fall Active", theme::ACCENT_DANGER)
+                        ("Fall Active", theme::accent_danger())
                     } else {
-                        ("Stable", theme::ACCENT_NOMINAL)
+                        ("Stable", theme::accent_nominal())
                     };
                     ui.label(RichText::new(st).strong().size(12.0).color(col));
                 });
@@ -2059,7 +2056,7 @@ impl RockyStudioApp {
                 ))
                 .monospace()
                 .size(11.5)
-                .color(theme::INK_SECONDARY),
+                .color(theme::ink_secondary()),
             );
             ui.add_space(6.0);
             ui.checkbox(
@@ -2082,13 +2079,13 @@ impl RockyStudioApp {
                 .color(if can_get_up {
                     Color32::WHITE
                 } else {
-                    theme::INK_MUTED
+                    theme::ink_muted()
                 }),
             )
             .fill(if can_get_up {
-                theme::ACCENT_PRIMARY
+                theme::accent_primary()
             } else {
-                theme::BG_SUBTLE
+                theme::bg_subtle()
             })
             .min_size(Vec2::new(ui.available_width(), 38.0))
             .corner_radius(CornerRadius::same(8));
@@ -2117,10 +2114,10 @@ impl RockyStudioApp {
                         RichText::new(lbl)
                             .strong()
                             .size(12.0)
-                            .color(theme::ACCENT_DANGER_INK),
+                            .color(theme::accent_danger_ink()),
                     )
-                    .fill(theme::ACCENT_DANGER_SOFT)
-                    .stroke(Stroke::new(1.0, theme::ACCENT_DANGER))
+                    .fill(theme::accent_danger_soft())
+                    .stroke(Stroke::new(1.0, theme::accent_danger()))
                     .min_size(Vec2::new(btn_w, 36.0))
                     .corner_radius(CornerRadius::same(7));
                     if ui
@@ -2157,15 +2154,15 @@ impl RockyStudioApp {
                     .color(if rec {
                         Color32::WHITE
                     } else {
-                        theme::INK_PRIMARY
+                        theme::ink_primary()
                     }),
                 )
                 .fill(if rec {
-                    theme::ACCENT_DANGER
+                    theme::accent_danger()
                 } else {
-                    theme::BG_PANEL
+                    theme::bg_panel()
                 })
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .min_size(Vec2::new(124.0, 38.0))
                 .corner_radius(CornerRadius::same(8));
                 if ui.add(rec_btn).clicked() {
@@ -2210,9 +2207,9 @@ impl RockyStudioApp {
                         .monospace()
                         .strong()
                         .color(if ver.exact_match {
-                            theme::ACCENT_NOMINAL
+                            theme::accent_nominal()
                         } else {
-                            theme::ACCENT_DANGER
+                            theme::accent_danger()
                         }),
                     );
                 }
@@ -2284,6 +2281,48 @@ impl RockyStudioApp {
                     self.toggle_urdf_up_axis();
                 }
             });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Appearance")
+                        .strong()
+                        .size(12.5)
+                        .color(theme::ink_primary()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let active_txt = if self.resolved_dark_mode {
+                        "Active: Dark"
+                    } else {
+                        "Active: Light"
+                    };
+                    ui.label(
+                        RichText::new(active_txt)
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::ink_muted()),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let bw = ((ui.available_width() - 12.0) / 3.0).floor().max(64.0);
+                for pref in theme::ThemePreference::ALL {
+                    let active = self.theme_preference == pref;
+                    if ui
+                        .add(theme::segmented_button(
+                            pref.label(),
+                            active,
+                            theme::accent_primary(),
+                            Vec2::new(bw, 34.0),
+                        ))
+                        .clicked()
+                    {
+                        self.theme_preference = pref;
+                    }
+                }
+            });
         });
 
         ui.add_space(10.0);
@@ -2334,10 +2373,10 @@ impl RockyStudioApp {
                         })
                         .strong()
                         .size(12.5)
-                        .color(theme::ACCENT_PRIMARY_DARK),
+                        .color(theme::accent_primary_dark()),
                     )
-                    .fill(theme::ACCENT_PRIMARY_SOFT)
-                    .stroke(Stroke::new(1.0, theme::ACCENT_PRIMARY))
+                    .fill(theme::accent_primary_soft())
+                    .stroke(Stroke::new(1.0, theme::accent_primary()))
                     .min_size(Vec2::new(134.0, 38.0))
                     .corner_radius(CornerRadius::same(8));
                     if ui.add(mcp_btn).clicked() {
@@ -2351,10 +2390,10 @@ impl RockyStudioApp {
                 RichText::new("Disconnect Robot")
                     .strong()
                     .size(13.5)
-                    .color(theme::ACCENT_DANGER_INK),
+                    .color(theme::accent_danger_ink()),
             )
-            .fill(theme::ACCENT_DANGER_SOFT)
-            .stroke(Stroke::new(1.0, theme::ACCENT_DANGER))
+            .fill(theme::accent_danger_soft())
+            .stroke(Stroke::new(1.0, theme::accent_danger()))
             .min_size(Vec2::new(ui.available_width(), 42.0))
             .corner_radius(CornerRadius::same(8));
             if ui.add(disc_btn).clicked() {
@@ -2382,7 +2421,7 @@ fn paint_game_joystick(
     axis_glyphs: [&str; 4],
 ) {
     // Outer bezel & recessed dish
-    p.circle_filled(center, radius, theme::BG_SUBTLE);
+    p.circle_filled(center, radius, theme::bg_subtle());
     p.circle_stroke(
         center,
         radius,
@@ -2391,7 +2430,7 @@ fn paint_game_joystick(
             if active {
                 accent
             } else {
-                theme::BORDER_STRONG
+                theme::border_strong()
             },
         ),
     );
@@ -2399,7 +2438,7 @@ fn paint_game_joystick(
     p.circle_stroke(
         center,
         radius * 0.38,
-        Stroke::new(1.0, theme::BORDER_HAIRLINE),
+        Stroke::new(1.0, theme::border_hairline()),
     );
     // Subtle crosshairs
     p.line_segment(
@@ -2407,14 +2446,14 @@ fn paint_game_joystick(
             pos2(center.x - radius + 12.0, center.y),
             pos2(center.x + radius - 12.0, center.y),
         ],
-        Stroke::new(1.0, theme::BORDER_HAIRLINE),
+        Stroke::new(1.0, theme::border_hairline()),
     );
     p.line_segment(
         [
             pos2(center.x, center.y - radius + 12.0),
             pos2(center.x, center.y + radius - 12.0),
         ],
-        Stroke::new(1.0, theme::BORDER_HAIRLINE),
+        Stroke::new(1.0, theme::border_hairline()),
     );
     // Directional axis markers around perimeter: [top, bottom, left, right]
     let chev_r = radius - 9.0;
@@ -2429,7 +2468,7 @@ fn paint_game_joystick(
             egui::Align2::CENTER_CENTER,
             sym,
             FontId::proportional(10.0),
-            theme::INK_MUTED,
+            theme::ink_muted(),
         );
     }
 
@@ -2448,7 +2487,7 @@ fn paint_game_joystick(
         if active {
             accent
         } else {
-            theme::ACCENT_PRIMARY_DARK
+            theme::accent_primary_dark()
         },
     );
     p.circle_stroke(knob_pos, knob_r, Stroke::new(2.2, Color32::WHITE));
@@ -2465,30 +2504,30 @@ fn paint_tilt_bar(ui: &mut egui::Ui, label: &str, deg: f32, max_deg: f32) {
             RichText::new(format!("{label} {:+5.1}°", deg))
                 .monospace()
                 .size(11.5)
-                .color(theme::INK_PRIMARY),
+                .color(theme::ink_primary()),
         );
         let bar_w = ui.available_width().max(58.0);
         let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 10.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(4), theme::BG_SUBTLE);
+        p.rect_filled(rect, CornerRadius::same(4), theme::bg_subtle());
         p.rect_stroke(
             rect,
             CornerRadius::same(4),
-            Stroke::new(0.8, theme::BORDER_HAIRLINE),
+            Stroke::new(0.8, theme::border_hairline()),
             egui::StrokeKind::Inside,
         );
         let mid_x = rect.center().x;
         p.line_segment(
             [Pos2::new(mid_x, rect.top()), Pos2::new(mid_x, rect.bottom())],
-            Stroke::new(1.0, theme::BORDER_STRONG),
+            Stroke::new(1.0, theme::border_strong()),
         );
         let norm = (deg / max_deg.max(1.0)).clamp(-1.0, 1.0);
         let fill_col = if deg.abs() > 26.0 {
-            theme::ACCENT_DANGER
+            theme::accent_danger()
         } else if deg.abs() > 9.0 {
-            theme::ACCENT_DRIVE
+            theme::accent_drive()
         } else {
-            theme::ACCENT_PRIMARY
+            theme::accent_primary()
         };
         let x0 = mid_x.min(mid_x + norm * (rect.width() * 0.5));
         let x1 = mid_x.max(mid_x + norm * (rect.width() * 0.5));
@@ -2542,18 +2581,18 @@ fn fmt_signed_m(v: f32) -> String {
 fn paint_gait_phase_bar(ui: &mut egui::Ui, phase_frac: f32, support_foot: u8) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(4), theme::BG_RECESSED);
+    p.rect_filled(rect, CornerRadius::same(4), theme::bg_recessed());
     p.line_segment(
         [
             pos2(rect.center().x, rect.top()),
             pos2(rect.center().x, rect.bottom()),
         ],
-        Stroke::new(1.0, theme::BORDER_STRONG),
+        Stroke::new(1.0, theme::border_strong()),
     );
     let col = if support_foot == 1 {
-        theme::ACCENT_PRIMARY
+        theme::accent_primary()
     } else {
-        theme::ACCENT_DRIVE
+        theme::accent_drive()
     };
     if phase_frac.is_finite() {
         let frac = phase_frac.clamp(0.0, 1.0);

@@ -375,7 +375,7 @@ pub const PROFILE: RobotProfile = RobotProfile {
         hip_ankle_offset: 0.0_f32,
         half_hip_spacing: 0.026_f32,
         nominal_height: 0.195_f32,
-        min_height: 0.145_f32,
+        min_height: 0.100_f32,
         max_reach: 0.196_f32,
         max_dx: 0.05_f32,
         max_dy: 0.045_f32,

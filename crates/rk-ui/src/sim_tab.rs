@@ -44,7 +44,7 @@ impl RockyStudioApp {
                             .add(theme::segmented_button(
                                 &lbl,
                                 active,
-                                theme::ACCENT_PRIMARY,
+                                theme::accent_primary(),
                                 Vec2::new(bw, 32.0),
                             ))
                             .clicked()
@@ -98,7 +98,7 @@ impl RockyStudioApp {
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -111,7 +111,7 @@ impl RockyStudioApp {
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(theme::INK_SECONDARY),
+                    .color(theme::ink_secondary()),
                 );
             }
         });
@@ -163,10 +163,10 @@ impl RockyStudioApp {
                 let cobs_btn = egui::Button::new(
                     RichText::new("Inject Corrupted COBS Frame")
                         .size(12.0)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 )
-                .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .fill(theme::bg_panel())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .min_size(Vec2::new(0.0, 36.0))
                 .corner_radius(CornerRadius::same(7));
                 if ui.add(cobs_btn).clicked() {
@@ -178,10 +178,10 @@ impl RockyStudioApp {
                 let jump_btn = egui::Button::new(
                     RichText::new("Step +90° Jump Test")
                         .size(12.0)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 )
-                .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .fill(theme::bg_panel())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .min_size(Vec2::new(0.0, 36.0))
                 .corner_radius(CornerRadius::same(7));
                 if ui.add(jump_btn).clicked() {
@@ -239,7 +239,7 @@ impl RockyStudioApp {
                     RichText::new("Switch to Teach mode (Torque OFF) to hand-pose limbs.")
                         .strong()
                         .size(12.0)
-                        .color(theme::ACCENT_DRIVE_INK),
+                        .color(theme::accent_drive_ink()),
                 );
             }
 
@@ -252,7 +252,7 @@ impl RockyStudioApp {
                         ui.label(
                             RichText::new(&j.label)
                                 .size(12.0)
-                                .color(theme::INK_PRIMARY),
+                                .color(theme::ink_primary()),
                         );
                         if ui
                             .add(

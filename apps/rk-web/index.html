@@ -100,6 +100,27 @@
         0% { transform: translateX(-110%); }
         100% { transform: translateX(260%); }
       }
+      @media (prefers-color-scheme: dark) {
+        html, body {
+          background: #0f141c;
+          color: #f1f5f9;
+        }
+        #rocky_loading {
+          background: radial-gradient(circle at 50% 42%, #182130 0%, #0f141c 72%);
+        }
+        .rocky-title {
+          color: #f1f5f9;
+        }
+        .rocky-subtitle {
+          color: #a3b3c6;
+        }
+        .rocky-progress-track {
+          background: #2c394e;
+        }
+        .rocky-progress-bar {
+          background: linear-gradient(90deg, rgba(56, 189, 248, 0.2), #38bdf8, rgba(56, 189, 248, 0.2));
+        }
+      }
     </style>
   </head>
   <body>

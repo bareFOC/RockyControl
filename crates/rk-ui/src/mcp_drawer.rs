@@ -24,15 +24,15 @@ impl RockyStudioApp {
         let enabled = self.mcp.policy.enabled;
         let armed = self.mcp.policy.drive_armed;
         let (status_label, status_col, border_col) = if !enabled {
-            ("Off", theme::INK_MUTED, theme::BORDER_HAIRLINE)
+            ("Off", theme::ink_muted(), theme::border_hairline())
         } else if armed {
-            ("Armed", theme::ACCENT_DRIVE, theme::ACCENT_DRIVE)
+            ("Armed", theme::accent_drive(), theme::accent_drive())
         } else {
-            ("Ready", theme::ACCENT_PRIMARY, theme::BORDER_HAIRLINE)
+            ("Ready", theme::accent_primary(), theme::border_hairline())
         };
 
         egui::Frame::new()
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(16, 12))
             .stroke(Stroke::new(1.0, border_col))
@@ -50,7 +50,7 @@ impl RockyStudioApp {
                                 RichText::new("MCP Agent Access")
                                     .strong()
                                     .size(13.5)
-                                    .color(theme::INK_PRIMARY),
+                                    .color(theme::ink_primary()),
                             );
                             ui.label(
                                 RichText::new(format!("· {status_label}"))
@@ -76,7 +76,7 @@ impl RockyStudioApp {
                         ui.label(
                             RichText::new(sub)
                                 .size(12.0)
-                                .color(theme::INK_SECONDARY),
+                                .color(theme::ink_secondary()),
                         );
                     });
 
@@ -90,10 +90,10 @@ impl RockyStudioApp {
                             })
                             .strong()
                             .size(12.5)
-                            .color(theme::INK_PRIMARY),
+                            .color(theme::ink_primary()),
                         )
-                        .fill(theme::BG_SUBTLE)
-                        .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                        .fill(theme::bg_subtle())
+                        .stroke(Stroke::new(1.0, theme::border_hairline()))
                         .min_size(Vec2::new(120.0, 38.0))
                         .corner_radius(CornerRadius::same(8));
                         if ui.add(panel_btn).clicked() {
@@ -106,22 +106,22 @@ impl RockyStudioApp {
                                 .strong()
                                 .size(12.5)
                                 .color(if enabled {
-                                    theme::ACCENT_DANGER_INK
+                                    theme::accent_danger_ink()
                                 } else {
                                     Color32::WHITE
                                 }),
                         )
                         .fill(if enabled {
-                            theme::ACCENT_DANGER_SOFT
+                            theme::accent_danger_soft()
                         } else {
-                            theme::ACCENT_PRIMARY
+                            theme::accent_primary()
                         })
                         .stroke(Stroke::new(
                             1.0,
                             if enabled {
-                                theme::ACCENT_DANGER
+                                theme::accent_danger()
                             } else {
-                                theme::ACCENT_PRIMARY_DARK
+                                theme::accent_primary_dark()
                             },
                         ))
                         .min_size(Vec2::new(104.0, 38.0))
@@ -166,8 +166,8 @@ impl RockyStudioApp {
             .interactable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.2, theme::BORDER_STRONG))
+                    .fill(theme::bg_panel())
+                    .stroke(Stroke::new(1.2, theme::border_strong()))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_min_size(vec2(drawer_w - 28.0, drawer_h - 28.0));
@@ -179,7 +179,7 @@ impl RockyStudioApp {
                                 RichText::new("MCP Agent Control")
                                     .strong()
                                     .size(15.5)
-                                    .color(theme::INK_PRIMARY),
+                                    .color(theme::ink_primary()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -192,9 +192,9 @@ impl RockyStudioApp {
                                     self.mcp.drawer_open = false;
                                 }
                                 let bridge_tag = if self.mcp.bridge_connected {
-                                    ("Bridge Live", theme::ACCENT_NOMINAL)
+                                    ("Bridge Live", theme::accent_nominal())
                                 } else {
-                                    ("Local", theme::INK_MUTED)
+                                    ("Local", theme::ink_muted())
                                 };
                                 ui.label(
                                     RichText::new(bridge_tag.0)
@@ -230,7 +230,7 @@ impl RockyStudioApp {
                                             RichText::new("Enable MCP Agent Access")
                                                 .strong()
                                                 .size(13.0)
-                                                .color(theme::INK_PRIMARY),
+                                                .color(theme::ink_primary()),
                                         )
                                         .changed()
                                     {
@@ -250,9 +250,9 @@ impl RockyStudioApp {
                                             "Allow Agent Drive (Disarmed)"
                                         };
                                         let arm_color = if armed {
-                                            theme::ACCENT_DRIVE_INK
+                                            theme::accent_drive_ink()
                                         } else {
-                                            theme::INK_PRIMARY
+                                            theme::ink_primary()
                                         };
                                         if ui
                                             .checkbox(
@@ -314,7 +314,7 @@ impl RockyStudioApp {
                                         let btn = theme::segmented_button(
                                             tab.label(),
                                             active,
-                                            theme::ACCENT_PRIMARY,
+                                            theme::accent_primary(),
                                             Vec2::new(0.0, 32.0),
                                         );
                                         if ui.add(btn).clicked() {
@@ -326,17 +326,17 @@ impl RockyStudioApp {
                                 let snippet_text =
                                     build_snippet(self.mcp.snippet_tab, &self.mcp.http_url());
                                 egui::Frame::new()
-                                    .fill(theme::BG_CODE)
+                                    .fill(theme::bg_code())
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::same(10))
-                                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.label(
                                             RichText::new(snippet_text)
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(theme::INK_PRIMARY),
+                                                .color(theme::ink_primary()),
                                         );
                                     });
 
@@ -353,7 +353,7 @@ impl RockyStudioApp {
                                         let btn = theme::segmented_button(
                                             label,
                                             active,
-                                            theme::ACCENT_PRIMARY,
+                                            theme::accent_primary(),
                                             Vec2::new(0.0, 34.0),
                                         );
                                         if ui.add(btn).clicked() {
@@ -365,10 +365,10 @@ impl RockyStudioApp {
                                 if !self.mcp.last_test_output.is_empty() {
                                     ui.add_space(6.0);
                                     egui::Frame::new()
-                                        .fill(theme::BG_CODE)
+                                        .fill(theme::bg_code())
                                         .corner_radius(CornerRadius::same(8))
                                         .inner_margin(Margin::same(10))
-                                        .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                        .stroke(Stroke::new(1.0, theme::border_hairline()))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             let preview: String = self
@@ -381,7 +381,7 @@ impl RockyStudioApp {
                                                 RichText::new(preview)
                                                     .monospace()
                                                     .size(10.5)
-                                                    .color(theme::INK_PRIMARY),
+                                                    .color(theme::ink_primary()),
                                             );
                                         });
                                 }
@@ -418,15 +418,15 @@ impl RockyStudioApp {
                                 } else {
                                     for entry in self.mcp.activity.iter().rev().take(24) {
                                         let badge_col = match entry.outcome {
-                                            McpCallOutcome::Ok => theme::ACCENT_NOMINAL,
-                                            McpCallOutcome::Guarded => theme::ACCENT_DRIVE_INK,
-                                            McpCallOutcome::Error => theme::ACCENT_DANGER,
+                                            McpCallOutcome::Ok => theme::accent_nominal(),
+                                            McpCallOutcome::Guarded => theme::accent_drive_ink(),
+                                            McpCallOutcome::Error => theme::accent_danger(),
                                         };
                                         egui::Frame::new()
-                                            .fill(theme::BG_CANVAS)
+                                            .fill(theme::bg_canvas())
                                             .corner_radius(CornerRadius::same(7))
                                             .inner_margin(Margin::symmetric(10, 7))
-                                            .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                            .stroke(Stroke::new(1.0, theme::border_hairline()))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.horizontal(|ui| {
@@ -434,7 +434,7 @@ impl RockyStudioApp {
                                                         RichText::new(format!("#{}", entry.seq))
                                                             .monospace()
                                                             .size(10.5)
-                                                            .color(theme::INK_MUTED),
+                                                            .color(theme::ink_muted()),
                                                     );
                                                     ui.label(
                                                         RichText::new(entry.outcome.label())
@@ -448,14 +448,14 @@ impl RockyStudioApp {
                                                             .strong()
                                                             .monospace()
                                                             .size(11.0)
-                                                            .color(theme::INK_PRIMARY),
+                                                            .color(theme::ink_primary()),
                                                     );
                                                 });
                                                 if !entry.detail.is_empty() {
                                                     ui.label(
                                                         RichText::new(&entry.detail)
                                                             .size(11.0)
-                                                            .color(theme::INK_SECONDARY),
+                                                            .color(theme::ink_secondary()),
                                                     );
                                                 }
                                             });

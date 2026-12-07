@@ -55,9 +55,9 @@ impl RockyStudioApp {
             ] {
                 let active = self.action_category_filter == filter;
                 let accent = match filter {
-                    ActionCategoryFilter::Recovery => theme::ACCENT_DRIVE,
-                    ActionCategoryFilter::Combo => theme::ACCENT_COMBO,
-                    _ => theme::ACCENT_PRIMARY,
+                    ActionCategoryFilter::Recovery => theme::accent_drive(),
+                    ActionCategoryFilter::Combo => theme::accent_combo(),
+                    _ => theme::accent_primary(),
                 };
                 let btn = theme::segmented_button(
                     filter.label(),
@@ -102,36 +102,36 @@ impl RockyStudioApp {
 
                 let (fill, stroke, text_col) = if is_playing {
                     (
-                        theme::ACCENT_NOMINAL,
-                        Stroke::new(1.2, theme::ACCENT_NOMINAL),
+                        theme::accent_nominal(),
+                        Stroke::new(1.2, theme::accent_nominal()),
                         Color32::WHITE,
                     )
                 } else if is_sel {
                     let accent = if is_recovery {
-                        theme::ACCENT_DRIVE
+                        theme::accent_drive()
                     } else if is_combo {
-                        theme::ACCENT_COMBO
+                        theme::accent_combo()
                     } else {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     };
                     (accent, Stroke::new(1.2, accent), Color32::WHITE)
                 } else if is_recovery {
                     (
-                        theme::ACCENT_DRIVE_SOFT,
-                        Stroke::new(1.0, theme::ACCENT_DRIVE),
-                        theme::ACCENT_DRIVE_INK,
+                        theme::accent_drive_soft(),
+                        Stroke::new(1.0, theme::accent_drive()),
+                        theme::accent_drive_ink(),
                     )
                 } else if is_combo {
                     (
-                        theme::ACCENT_COMBO_SOFT,
-                        Stroke::new(1.0, theme::ACCENT_COMBO),
-                        theme::ACCENT_COMBO,
+                        theme::accent_combo_soft(),
+                        Stroke::new(1.0, theme::accent_combo()),
+                        theme::accent_combo(),
                     )
                 } else {
                     (
-                        theme::BG_SUBTLE,
-                        Stroke::new(1.0, theme::BORDER_HAIRLINE),
-                        theme::INK_PRIMARY,
+                        theme::bg_subtle(),
+                        Stroke::new(1.0, theme::border_hairline()),
+                        theme::ink_primary(),
                     )
                 };
 
@@ -178,7 +178,7 @@ impl RockyStudioApp {
                     RichText::new(&mv_snapshot.name)
                         .strong()
                         .size(14.5)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -190,9 +190,9 @@ impl RockyStudioApp {
                     .monospace()
                     .size(11.5)
                     .color(if is_recovery {
-                        theme::ACCENT_DRIVE_INK
+                        theme::accent_drive_ink()
                     } else {
-                        theme::INK_SECONDARY
+                        theme::ink_secondary()
                     }),
                 );
             });
@@ -207,7 +207,7 @@ impl RockyStudioApp {
                 ui.add(
                     egui::ProgressBar::new(pb.progress.clamp(0.0, 1.0))
                         .desired_height(16.0)
-                        .fill(theme::ACCENT_PRIMARY)
+                        .fill(theme::accent_primary())
                         .text(format!(
                             "Step {}/{}: {} ({:.0}%)",
                             pb.active_keyframe + 1,
@@ -231,8 +231,8 @@ impl RockyStudioApp {
                             .size(13.0)
                             .color(Color32::WHITE),
                     )
-                    .fill(theme::ACCENT_DANGER)
-                    .stroke(Stroke::new(1.0, theme::ACCENT_DANGER_INK))
+                    .fill(theme::accent_danger())
+                    .stroke(Stroke::new(1.0, theme::accent_danger_ink()))
                     .min_size(Vec2::new(124.0, 40.0))
                     .corner_radius(CornerRadius::same(8));
                     if ui.add(stop_btn).clicked() {
@@ -245,18 +245,18 @@ impl RockyStudioApp {
                         "Play Sequence"
                     };
                     let play_fill = if estop {
-                        theme::BG_SUBTLE
+                        theme::bg_subtle()
                     } else if is_recovery {
-                        theme::ACCENT_DRIVE
+                        theme::accent_drive()
                     } else {
-                        theme::ACCENT_PRIMARY
+                        theme::accent_primary()
                     };
                     let play_btn = egui::Button::new(
                         RichText::new(play_lbl)
                             .strong()
                             .size(13.0)
                             .color(if estop {
-                                theme::INK_MUTED
+                                theme::ink_muted()
                             } else {
                                 Color32::WHITE
                             }),
@@ -278,10 +278,10 @@ impl RockyStudioApp {
                     RichText::new("+ Capture Pose")
                         .strong()
                         .size(12.5)
-                        .color(theme::INK_PRIMARY),
+                        .color(theme::ink_primary()),
                 )
-                .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .fill(theme::bg_panel())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .min_size(Vec2::new(118.0, 40.0))
                 .corner_radius(CornerRadius::same(8));
                 if ui
@@ -317,9 +317,9 @@ impl RockyStudioApp {
                             .is_some_and(|pb| pb.active_keyframe == kf_idx);
                         ui.horizontal(|ui| {
                             let row_col = if is_active_kf {
-                                theme::ACCENT_NOMINAL
+                                theme::accent_nominal()
                             } else {
-                                theme::INK_PRIMARY
+                                theme::ink_primary()
                             };
                             ui.label(
                                 RichText::new(format!(
@@ -338,10 +338,10 @@ impl RockyStudioApp {
                                     let preview_btn = egui::Button::new(
                                         RichText::new("Preview")
                                             .size(11.5)
-                                            .color(theme::INK_PRIMARY),
+                                            .color(theme::ink_primary()),
                                     )
-                                    .fill(theme::BG_PANEL)
-                                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                    .fill(theme::bg_panel())
+                                    .stroke(Stroke::new(1.0, theme::border_hairline()))
                                     .min_size(Vec2::new(66.0, 30.0))
                                     .corner_radius(CornerRadius::same(6));
                                     if ui
