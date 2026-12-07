@@ -1141,11 +1141,11 @@ impl UvcController {
                         ((progress - ds) / (1.0_f32 - ds)).clamp(0.0_f32, 1.0_f32)
                     };
 
-                    // 1. Stance foot backward ground sweep (+stride_half -> -stride_half) over single support
-                    let stride_half_x = vx * self.gait.max_dx * 0.96_f32;
+                    // 1. Stance foot continuous backward ground sweep (+stride_half -> -stride_half)
+                    let stride_half_x = vx * self.gait.max_dx;
                     let stance_end_x = -stride_half_x;
                     let stance_sweep_x =
-                        self.stance_start_x + (stance_end_x - self.stance_start_x) * sweep_t;
+                        self.stance_start_x + (stance_end_x - self.stance_start_x) * progress;
                     self.dxi = (stance_sweep_x + self.bal_dxi)
                         .clamp(-self.gait.max_dx, self.gait.max_dx);
 
@@ -1204,11 +1204,16 @@ impl UvcController {
                     let toe_rad =
                         self.gait.toe_off_rad.clamp(0.0_f32, 0.35_f32) * toe_mult * fwd_scale;
 
+                    let ds_shift_x = stance_sweep_x - self.stance_start_x;
+                    let swing_liftoff_x = (self.swing_start_x
+                        + (stance_end_x - self.stance_start_x) * ds)
+                        .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
+
                     if progress < ds {
                         self.in_double_support = true;
                         let ds_t = (progress / ds).clamp(0.0_f32, 1.0_f32);
-                        // Both soles stay grounded with zero relative horizontal/yaw shear
-                        self.dxis = self.swing_start_x
+                        // Both soles stay grounded and co-translate together with zero relative shear
+                        self.dxis = (self.swing_start_x + ds_shift_x)
                             .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
                         self.dyis = self.dyi.min(self.gait.max_swing_dy);
                         self.swg_world_yaw = self.swing_start_yaw;
@@ -1221,31 +1226,37 @@ impl UvcController {
                     } else {
                         self.in_double_support = false;
                         let s_p = sweep_t;
-                        // Smooth cosine S-curve: zero horizontal velocity at liftoff & touchdown
-                        let swing_s = 0.5_f32 - 0.5_f32 * cosf(PI * s_p);
-                        self.dxis = (self.swing_start_x + (land_x - self.swing_start_x) * swing_s)
+                        // Lift-first, advance-second, descend-vertically: let the knee clear the floor
+                        // before sweeping forward, and finish horizontal advance before touchdown so the
+                        // sole descends vertically with zero forward scuffing or late knee lag.
+                        let horiz_p = ((s_p - 0.14_f32) / 0.74_f32).clamp(0.0_f32, 1.0_f32);
+                        let swing_s = 0.5_f32 - 0.5_f32 * cosf(PI * horiz_p);
+                        self.dxis = (swing_liftoff_x + (land_x - swing_liftoff_x) * swing_s)
                             .clamp(-self.gait.max_swing_dx, self.gait.max_swing_dx);
                         self.dyis = (self.dyi * (1.0_f32 - swing_s) + land_y * swing_s)
                             .clamp(-self.gait.max_swing_dy, self.gait.max_swing_dy);
                         self.swg_world_yaw = self.swing_start_yaw
                             + (half_turn - self.swing_start_yaw) * swing_s;
 
-                        // Smooth zero-velocity liftoff & touchdown clearance arc
-                        let lift_s = sinf(PI * s_p);
-                        swing_lift_m =
-                            self.gait.max_foot_lift * step_h_scale * lift_s * lift_s;
+                        // Smooth C1 raised-cosine clearance arch completing cleanly by s_p = 0.90 so
+                        // finite-bandwidth knees finish extending right at the step boundary (flat touchdown).
+                        let lift_u = (s_p / 0.90_f32).clamp(0.0_f32, 1.0_f32);
+                        let lift_env = 0.5_f32 - 0.5_f32 * cosf(TWO_PI * lift_u);
+                        swing_lift_m = (self.gait.max_foot_lift * step_h_scale * lift_env)
+                            .min(self.gait.max_foot_lift);
                         // Gentle inverted-pendulum mid-stance hip rise (natural knee straightening)
+                        let vault_s = sinf(PI * s_p).max(0.0_f32);
                         stance_vault_m =
                             self.gait.vertical_vault_m.clamp(0.0_f32, 0.015_f32)
                                 * speed_norm
-                                * lift_s;
+                                * vault_s;
 
-                        // Swing sole rolls from toe-off -> neutral -> toe-up heel-strike
-                        if s_p < 0.35_f32 {
-                            let release_t = (s_p / 0.35_f32).clamp(0.0_f32, 1.0_f32);
+                        // Swing sole immediately dorsiflexes out of toe-off so toe clears the floor cleanly
+                        if s_p < 0.12_f32 {
+                            let release_t = (s_p / 0.12_f32).clamp(0.0_f32, 1.0_f32);
                             swg_foot_pitch = toe_rad * (1.0_f32 - release_t);
                         } else {
-                            let prep_t = ((s_p - 0.35_f32) / 0.65_f32).clamp(0.0_f32, 1.0_f32);
+                            let prep_t = ((s_p - 0.12_f32) / 0.88_f32).clamp(0.0_f32, 1.0_f32);
                             swg_foot_pitch = -heel_rad * prep_t;
                         }
 

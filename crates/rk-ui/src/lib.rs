@@ -31,7 +31,10 @@ pub use mcp_bridge::NativeMcpListenerStatus;
 use rk_link::{RobotTransport, SimTransport, TransportKind};
 use rk_model::{AssetBundle, StudioModel};
 use rk_fw_core::replay::ReplayVerification;
-use rk_proto::{ControlMode, FallOrientation, FaultFlags, ModelFormat, estimator_valid};
+use rk_proto::{
+    ControlMode, FallOrientation, FaultFlags, LocomotionMode, ModelFormat, estimator_valid,
+    uvc_phase,
+};
 use rk_viewport::{HumanoidViewport, ViewportInteraction};
 pub use responsive::{FormFactor, UiMetrics};
 use responsive::apply_responsive_style;
@@ -312,7 +315,9 @@ pub struct RockyStudioApp {
     pub(crate) staged_sim_model: Option<(String, ModelFormat, Vec<u8>, u8)>,
     pub(crate) ui_metrics: UiMetrics,
     applied_form_factor: Option<FormFactor>,
-    pub(crate) viewport_hud_rects: [egui::Rect; 7],
+    pub(crate) viewport_hud_rects: [egui::Rect; 8],
+    /// Live 3D foot contact ring, slip vector, and spin-slip arc visualizer toggle.
+    pub show_slip_visualizer: bool,
     pub(crate) saver: Box<dyn PlatformSaver>,
     pub(crate) selected_transport_ui: TransportKind,
     pub mcp: McpUiState,
@@ -405,7 +410,8 @@ impl RockyStudioApp {
             staged_sim_model: None,
             ui_metrics: default_metrics,
             applied_form_factor: None,
-            viewport_hud_rects: [egui::Rect::NOTHING; 7],
+            viewport_hud_rects: [egui::Rect::NOTHING; 8],
+            show_slip_visualizer: true,
             saver,
             selected_transport_ui: TransportKind::SimKernel,
             mcp: McpUiState::default(),
@@ -1142,9 +1148,33 @@ impl RockyStudioApp {
     /// - `Drive` is entered only after `is_estop_active()` is false in telemetry;
     /// - a get-up move is played only while `requested_mode == Drive` and no fault is latched;
     /// - any new fall / E-Stop during playback cuts torque and re-latches immediately.
+    /// Switches Rocky's active locomotion mode (`Walk | Crouch | Crawl | Jog`)
+    /// cleanly and updates the status readout.
+    pub fn set_locomotion_mode(&mut self, mode: LocomotionMode) {
+        self.model.walk_cmd.locomotion_mode = mode;
+        if !self.model.is_estop_active() {
+            if self.model.requested_mode == ControlMode::Teach {
+                self.model.set_authority_mode(ControlMode::Drive);
+            }
+            self.model.walk_cmd.balance_enabled = true;
+            if mode == LocomotionMode::Crawl {
+                self.fall_event_active = false;
+            }
+        }
+        self.model.status_message = match mode {
+            LocomotionMode::Walk => "Locomotion mode: Walk (upright natural stride).".to_string(),
+            LocomotionMode::Crouch => "Locomotion mode: Crouch (low stealth wide-stance gait).".to_string(),
+            LocomotionMode::Crawl => "Locomotion mode: Army Crawl (prone contralateral crawl).".to_string(),
+            LocomotionMode::Jog => "Locomotion mode: Jog (high-cadence athletic stride).".to_string(),
+        };
+    }
+
     fn update_fall_watcher(&mut self, dt_sec: f32) {
         let telem = &self.model.latest_telemetry;
-        let fall_fault = telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF) && telem.imu.available;
+        let crawling = self.model.walk_cmd.locomotion_mode == LocomotionMode::Crawl
+            || telem.balance.uvc_phase == uvc_phase::CRAWLING;
+        let fall_fault =
+            !crawling && telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF) && telem.imu.available;
         let estop_active = self.model.is_estop_active();
         let imu_ok = telem.imu.available;
         let tilt = telem.imu.pitch_rad.abs().max(telem.imu.roll_rad.abs());
@@ -1162,7 +1192,7 @@ impl RockyStudioApp {
         let orientation = FallOrientation::from_wire(telem.balance.fall_orientation);
         // An action abort in `StudioModel::ingest_telemetry` latches this signal so
         // recovery can take over even when the MCU has not yet published a fall fault.
-        let aborted = self.model.playback_aborted;
+        let aborted = !crawling && self.model.playback_aborted;
         if fall_fault && self.fall_orientation == FallOrientation::Unknown {
             self.fall_orientation = orientation;
         }

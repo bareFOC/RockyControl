@@ -128,6 +128,8 @@ impl RockyStudioApp {
                         ("FALL", theme::ACCENT_DANGER)
                     } else if phase == uvc_phase::FALL_TUCK {
                         ("TUCK", theme::ACCENT_DANGER)
+                    } else if phase == uvc_phase::CRAWLING {
+                        ("CRAWL", theme::ACCENT_DRIVE)
                     } else if phase == uvc_phase::WALKING {
                         ("WALK", theme::ACCENT_PRIMARY)
                     } else if phase == uvc_phase::ACTIVE_CATCH_STEP {

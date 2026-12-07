@@ -66,8 +66,9 @@ enum Support {
 impl Support {
     fn from_mask(mask: u8) -> Self {
         match mask & 0b11 {
-            0b01 => Self::Left,
-            0b10 => Self::Right,
+            // Wire & UVC convention: bit 0 = Right sole, bit 1 = Left sole.
+            0b01 => Self::Right,
+            0b10 => Self::Left,
             0b11 => Self::Double,
             _ => Self::None,
         }
@@ -149,7 +150,12 @@ impl KinematicEstimator {
                 contact_mask: 0b11,
                 ukemi_active: false,
                 valid_mask: 0,
-                ..Default::default()
+                slip_vel_left_xz: [0.0; 2],
+                slip_vel_right_xz: [0.0; 2],
+                spin_slip_left_rad_s: 0.0,
+                spin_slip_right_rad_s: 0.0,
+                friction_util_left: 0.0,
+                friction_util_right: 0.0,
             },
         }
     }

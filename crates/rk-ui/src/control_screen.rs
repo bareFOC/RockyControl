@@ -21,8 +21,8 @@ use egui::{
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use rk_fw_core::replay::verify_deterministic_replay;
 use rk_proto::{
-    BalanceGains, ControlMode, FallOrientation, FaultFlags, UvcGaitConfig, estimator_valid,
-    uvc_phase,
+    BalanceGains, ControlMode, FallOrientation, FaultFlags, LocomotionMode, SurfacePreset,
+    UvcGaitConfig, estimator_valid, uvc_phase,
 };
 use rk_viewport::{CameraPreset, DragMode, FootContactState, ViewportOptions};
 
@@ -81,8 +81,10 @@ impl RockyStudioApp {
         let estop = self.model.is_estop_active();
         let show_ghost = self.show_target_ghost && telem.active_mode == ControlMode::Drive;
 
-        // Gate per-foot contact visualization on simulator/sensor GRF validity.
+        // Gate per-foot contact, CoG load, and slip vector visualization on telemetry validity.
         let grf_valid = telem.estimator.valid_mask & estimator_valid::GRF != 0;
+        let slip_valid = telem.estimator.valid_mask & estimator_valid::SLIP != 0;
+        let world_valid = telem.estimator.valid_mask & estimator_valid::WORLD != 0;
         self.viewport.set_foot_contact_state(FootContactState {
             contact_mask: if grf_valid {
                 telem.estimator.contact_mask
@@ -99,6 +101,38 @@ impl RockyStudioApp {
             } else {
                 0.0
             },
+            left_slip_vel_xz_m_s: if slip_valid {
+                telem.estimator.slip_vel_left_xz
+            } else {
+                [0.0; 2]
+            },
+            right_slip_vel_xz_m_s: if slip_valid {
+                telem.estimator.slip_vel_right_xz
+            } else {
+                [0.0; 2]
+            },
+            left_spin_slip_rad_s: if slip_valid {
+                telem.estimator.spin_slip_left_rad_s
+            } else {
+                0.0
+            },
+            right_spin_slip_rad_s: if slip_valid {
+                telem.estimator.spin_slip_right_rad_s
+            } else {
+                0.0
+            },
+            left_friction_util: if slip_valid {
+                telem.estimator.friction_util_left
+            } else {
+                0.0
+            },
+            right_friction_util: if slip_valid {
+                telem.estimator.friction_util_right
+            } else {
+                0.0
+            },
+            show_slip_visualizer: self.show_slip_visualizer,
+            body_weight_n: 13.67,
         });
 
         let interaction = self.viewport.show(
@@ -125,6 +159,7 @@ impl RockyStudioApp {
                         && telem.imu.available),
                 world_offset: telem.world_offset(),
                 world_yaw_rad: telem.imu.yaw_rad,
+                world_valid,
             },
         );
         self.apply_viewport_interaction(&interaction);
@@ -204,7 +239,7 @@ impl RockyStudioApp {
     }
 
     fn render_control_floating_hud(&mut self, ui: &mut egui::Ui, vp_rect: Rect) {
-        self.viewport_hud_rects = [Rect::NOTHING; 7];
+        self.viewport_hud_rects = [Rect::NOTHING; 8];
         if vp_rect.width() < 220.0 || vp_rect.height() < 180.0 {
             return;
         }
@@ -224,7 +259,7 @@ impl RockyStudioApp {
             .min((vp_rect.width() - right_reserve - pad * 2.0).max(176.0));
         let att_area = Rect::from_min_size(
             pos2(vp_rect.left() + pad, vp_rect.top() + pad),
-            vec2(att_w, 196.0),
+            vec2(att_w, 224.0),
         );
         let mut att_ui = ui.new_child(
             UiBuilder::new()
@@ -255,6 +290,8 @@ impl RockyStudioApp {
                             ("FALL", theme::ACCENT_DANGER)
                         } else if phase == uvc_phase::FALL_TUCK {
                             ("TUCK", theme::ACCENT_DANGER)
+                        } else if phase == uvc_phase::CRAWLING {
+                            ("CRAWL", theme::ACCENT_DRIVE)
                         } else if phase == uvc_phase::WALKING {
                             ("WALK", theme::ACCENT_PRIMARY)
                         } else if phase == uvc_phase::ACTIVE_CATCH_STEP {
@@ -299,6 +336,51 @@ impl RockyStudioApp {
                             .monospace()
                             .size(11.5)
                             .color(theme::INK_MUTED),
+                    );
+                }
+
+                // Live CoG normal-load split (%) & peak sole slip speed (cm/s)
+                let grf_ok = telem.estimator.valid_mask & estimator_valid::GRF != 0;
+                let slip_ok = telem.estimator.valid_mask & estimator_valid::SLIP != 0;
+                if grf_ok || slip_ok {
+                    ui.add_space(4.0);
+                    let gl = telem.estimator.grf_left_n.max(0.0);
+                    let gr = telem.estimator.grf_right_n.max(0.0);
+                    let gsum = (gl + gr).max(1.0e-3);
+                    let l_pct = if grf_ok && (gl + gr) > 0.1 {
+                        (gl / gsum * 100.0).round() as u32
+                    } else {
+                        0
+                    };
+                    let r_pct = if grf_ok && (gl + gr) > 0.1 {
+                        (gr / gsum * 100.0).round() as u32
+                    } else {
+                        0
+                    };
+                    let slip_l = telem.estimator.slip_vel_left_xz[0]
+                        .hypot(telem.estimator.slip_vel_left_xz[1]);
+                    let slip_r = telem.estimator.slip_vel_right_xz[0]
+                        .hypot(telem.estimator.slip_vel_right_xz[1]);
+                    let slip_cm_s = slip_l.max(slip_r) * 100.0;
+                    let max_util = telem
+                        .estimator
+                        .friction_util_left
+                        .max(telem.estimator.friction_util_right);
+                    let slip_col = if max_util >= 0.98 {
+                        theme::ACCENT_DANGER
+                    } else if max_util >= 0.65 {
+                        theme::ACCENT_DRIVE_INK
+                    } else {
+                        theme::INK_SECONDARY
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "L {:2}% · R {:2}% · Slip {:4.1} cm/s",
+                            l_pct, r_pct, slip_cm_s
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(slip_col),
                     );
                 }
 
@@ -944,6 +1026,160 @@ impl RockyStudioApp {
                     self.viewport_hud_rects[6] = moves_resp.response.rect.expand(3.0);
                 }
             }
+
+            // ── Slot 7: Bottom-Center Locomotion Mode & Floor Surface Dock ───
+            let center_left = left_resp.response.rect.right() + 10.0;
+            let center_right = if drawer_open && !is_portrait {
+                vp_rect.right() - right_reserve - 10.0
+            } else {
+                vp_rect.right() - pod_w - pad - 10.0
+            };
+            let center_avail_w = center_right - center_left;
+            if !self.fall_event_active && center_avail_w >= 232.0 {
+                let dock_w = center_avail_w.min(316.0);
+                let dock_h = 84.0;
+                let dock_x = center_left + (center_avail_w - dock_w) * 0.5;
+                let dock_area = Rect::from_min_size(
+                    pos2(dock_x, vp_rect.bottom() - dock_h - pad),
+                    vec2(dock_w, dock_h),
+                );
+                let mut dock_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(dock_area)
+                        .layout(Layout::bottom_up(Align::Center)),
+                );
+                dock_ui.set_clip_rect(vp_rect);
+                let dock_resp = theme::hud_frame()
+                    .inner_margin(Margin::symmetric(9, 7))
+                    .show(&mut dock_ui, |ui| {
+                        let inner_w = dock_w - 18.0;
+                        ui.set_width(inner_w);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            // Row 1: Locomotion Modes (Walk | Crouch | Crawl | Jog)
+                            let mode_gap = 4.0;
+                            let mode_w = ((inner_w - mode_gap * 3.0) / 4.0).floor().max(48.0);
+                            let cur_mode = self.model.walk_cmd.locomotion_mode;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = mode_gap;
+                                for mode in [
+                                    LocomotionMode::Walk,
+                                    LocomotionMode::Crouch,
+                                    LocomotionMode::Crawl,
+                                    LocomotionMode::Jog,
+                                ] {
+                                    let active = cur_mode == mode;
+                                    let accent = if mode == LocomotionMode::Crawl {
+                                        theme::ACCENT_DRIVE
+                                    } else {
+                                        theme::ACCENT_PRIMARY
+                                    };
+                                    let btn = theme::segmented_button(
+                                        mode.label(),
+                                        active,
+                                        accent,
+                                        Vec2::new(mode_w, 30.0),
+                                    );
+                                    if ui.add(btn).clicked() {
+                                        self.set_locomotion_mode(mode);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(5.0);
+
+                            // Row 2: Surface Friction Presets (Mat | Desk | Ice) + Slip Toggle
+                            let cur_mu = self
+                                .transport
+                                .sim_faults_mut()
+                                .map(|f| f.foot_friction_mu)
+                                .unwrap_or(SurfacePreset::Mat.friction_mu());
+                            let gap = 4.0;
+                            let slip_w = 52.0;
+                            let surf_w = ((inner_w - slip_w - gap * 3.0) / 3.0).floor().max(44.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for preset in [
+                                    SurfacePreset::Mat,
+                                    SurfacePreset::Desk,
+                                    SurfacePreset::Ice,
+                                ] {
+                                    let active = (cur_mu - preset.friction_mu()).abs() < 0.04;
+                                    let lbl = format!("{} {:.2}", preset.label(), preset.friction_mu());
+                                    let btn = egui::Button::new(
+                                        RichText::new(lbl)
+                                            .strong()
+                                            .size(10.5)
+                                            .color(if active {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::INK_SECONDARY
+                                            }),
+                                    )
+                                    .fill(if active {
+                                        theme::INK_PRIMARY
+                                    } else {
+                                        theme::BG_SUBTLE
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if active {
+                                            theme::INK_PRIMARY
+                                        } else {
+                                            theme::BORDER_HAIRLINE
+                                        },
+                                    ))
+                                    .min_size(Vec2::new(surf_w, 26.0))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui.add(btn).clicked() {
+                                        if let Some(faults) = self.transport.sim_faults_mut() {
+                                            faults.foot_friction_mu = preset.friction_mu();
+                                            self.model.status_message = format!(
+                                                "Floor surface set to {} (mu = {:.2}).",
+                                                preset.label(),
+                                                preset.friction_mu()
+                                            );
+                                        }
+                                    }
+                                }
+
+                                let slip_on = self.show_slip_visualizer;
+                                let slip_btn = egui::Button::new(
+                                    RichText::new("Slip")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(if slip_on {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::INK_SECONDARY
+                                        }),
+                                )
+                                .fill(if slip_on {
+                                    theme::ACCENT_NOMINAL
+                                } else {
+                                    theme::BG_SUBTLE
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if slip_on {
+                                        theme::ACCENT_NOMINAL
+                                    } else {
+                                        theme::BORDER_HAIRLINE
+                                    },
+                                ))
+                                .min_size(Vec2::new(slip_w, 26.0))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(slip_btn)
+                                    .on_hover_text("Toggle 3D CoG rings, slip arrows & spin arcs")
+                                    .clicked()
+                                {
+                                    self.show_slip_visualizer = !self.show_slip_visualizer;
+                                }
+                            });
+                        });
+                    });
+                self.viewport_hud_rects[7] = dock_resp.response.rect.expand(3.0);
+            }
         }
 
         // ── Slot 5: Unified Collapsible Tools Drawer (Slide-Over, Zero Clipping) ──
@@ -1227,8 +1463,32 @@ impl RockyStudioApp {
             theme::section_heading(ui, "Natural Human Walking Gait");
             theme::muted_caption(
                 ui,
-                "Straighter stance, double-support transfer, heel-to-toe foot roll, contralateral arm swing & head gaze lock.",
+                "Flat-ground toes, double-pendulum arm swing, zero-shear double support, and selectable locomotion modes.",
             );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let mw = ((ui.available_width() - 15.0) / 4.0).floor().max(52.0);
+                for mode in [
+                    LocomotionMode::Walk,
+                    LocomotionMode::Crouch,
+                    LocomotionMode::Crawl,
+                    LocomotionMode::Jog,
+                ] {
+                    let active = self.model.walk_cmd.locomotion_mode == mode;
+                    let accent = if mode == LocomotionMode::Crawl {
+                        theme::ACCENT_DRIVE
+                    } else {
+                        theme::ACCENT_PRIMARY
+                    };
+                    if ui
+                        .add(theme::segmented_button(mode.label(), active, accent, Vec2::new(mw, 32.0)))
+                        .clicked()
+                    {
+                        self.set_locomotion_mode(mode);
+                    }
+                }
+            });
             ui.add_space(6.0);
             ui.add(
                 egui::Slider::new(&mut self.model.walk_cmd.stance_crouch, 0.0..=1.0)
@@ -2008,6 +2268,7 @@ impl RockyStudioApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                 ui.checkbox(&mut self.viewport.show_grid, "Arena Floor");
+                ui.checkbox(&mut self.show_slip_visualizer, "Slip Vectors");
                 ui.checkbox(&mut self.viewport.show_joint_markers, "Joint Markers");
                 ui.checkbox(&mut self.show_target_ghost, "Target Ghost");
                 if ui

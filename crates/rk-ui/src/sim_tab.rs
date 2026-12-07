@@ -1,7 +1,7 @@
 //! Simulation Fault Injection & Virtual Physical Robot Hand-Posing Workbench Section.
 
 use egui::{CornerRadius, RichText, Stroke, Vec2};
-use rk_proto::ControlMode;
+use rk_proto::{ControlMode, SurfacePreset, estimator_valid};
 
 use crate::{RockyStudioApp, theme};
 
@@ -18,6 +18,105 @@ impl RockyStudioApp {
             .get(sel)
             .map(|j| j.label.clone())
             .unwrap_or_else(|| "None".to_string());
+
+        // 0. Floor Surface & Contact Friction (CoG-Weighted Ellipsoidal Coulomb Solver)
+        theme::section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_heading(ui, "Floor Surface & Contact Friction");
+            theme::muted_caption(
+                ui,
+                "Select sole-to-floor friction preset or tune static friction coefficient (mu). Kinetic drop = 0.85x.",
+            );
+            ui.add_space(6.0);
+
+            if let Some(faults) = self.transport.sim_faults_mut() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let bw = ((ui.available_width() - 12.0) / 3.0).floor().max(64.0);
+                    for preset in [
+                        SurfacePreset::Mat,
+                        SurfacePreset::Desk,
+                        SurfacePreset::Ice,
+                    ] {
+                        let active = (faults.foot_friction_mu - preset.friction_mu()).abs() < 0.03;
+                        let lbl = format!("{} ({:.2})", preset.label(), preset.friction_mu());
+                        if ui
+                            .add(theme::segmented_button(
+                                &lbl,
+                                active,
+                                theme::ACCENT_PRIMARY,
+                                Vec2::new(bw, 32.0),
+                            ))
+                            .clicked()
+                        {
+                            faults.foot_friction_mu = preset.friction_mu();
+                            self.model.status_message = format!(
+                                "Floor surface set to {} (mu = {:.2}).",
+                                preset.label(),
+                                preset.friction_mu()
+                            );
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Static Friction (mu):");
+                    ui.add(
+                        egui::Slider::new(&mut faults.foot_friction_mu, 0.05..=1.20)
+                            .max_decimals(2),
+                    );
+                });
+            } else {
+                theme::muted_caption(
+                    ui,
+                    "Surface friction presets are available on the Simulated Rocky MCU Twin.",
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.show_slip_visualizer,
+                "Show 3D CoG Rings, Slip Arrows & Spin Arcs",
+            );
+
+            let est = self.model.latest_telemetry.estimator;
+            if (est.valid_mask & (estimator_valid::GRF | estimator_valid::SLIP)) != 0 {
+                ui.add_space(6.0);
+                let gsum = (est.grf_left_n + est.grf_right_n).max(1.0e-3);
+                let l_pct = (est.grf_left_n / gsum * 100.0).clamp(0.0, 100.0);
+                let r_pct = (est.grf_right_n / gsum * 100.0).clamp(0.0, 100.0);
+                let l_slip = est.slip_vel_left_xz[0].hypot(est.slip_vel_left_xz[1]) * 100.0;
+                let r_slip = est.slip_vel_right_xz[0].hypot(est.slip_vel_right_xz[1]) * 100.0;
+                ui.label(
+                    RichText::new(format!(
+                        "L: {:4.1} N ({:3.0}%) · Slip {:4.1} cm/s · Spin {:+.2} r/s · {:3.0}%",
+                        est.grf_left_n,
+                        l_pct,
+                        l_slip,
+                        est.spin_slip_left_rad_s,
+                        est.friction_util_left * 100.0
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(theme::INK_SECONDARY),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "R: {:4.1} N ({:3.0}%) · Slip {:4.1} cm/s · Spin {:+.2} r/s · {:3.0}%",
+                        est.grf_right_n,
+                        r_pct,
+                        r_slip,
+                        est.spin_slip_right_rad_s,
+                        est.friction_util_right * 100.0
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(theme::INK_SECONDARY),
+                );
+            }
+        });
+
+        ui.add_space(10.0);
 
         // 1. Hardware Fault Injection
         theme::section_frame().show(ui, |ui| {

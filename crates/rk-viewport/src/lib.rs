@@ -90,12 +90,43 @@ impl Default for ViewportInteraction {
 /// validity bit together with nonzero plant forces, while hardware v1 leaves
 /// both the mask and the forces zero. A zero `grf_n` therefore means "unknown /
 /// unloaded" and the feet render dim rather than claiming a load.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FootContactState {
     /// Bit 0 = right foot stance, bit 1 = left foot stance (wire `contact_mask`).
     pub contact_mask: u8,
     pub grf_left_n: f32,
     pub grf_right_n: f32,
+    /// Body-aligned ground-frame tangential slip velocity `[lat, sag]` in m/s.
+    pub left_slip_vel_xz_m_s: [f32; 2],
+    pub right_slip_vel_xz_m_s: [f32; 2],
+    /// Signed yaw spin-slip angular velocity about the vertical axis (rad/s).
+    pub left_spin_slip_rad_s: f32,
+    pub right_spin_slip_rad_s: f32,
+    /// Ellipsoidal Coulomb friction demand / static limit ratio (`>= 1.0` sliding).
+    pub left_friction_util: f32,
+    pub right_friction_util: f32,
+    /// Toggle for drawing 3D CoG rings, slip arrows, and spin arcs.
+    pub show_slip_visualizer: bool,
+    /// Total robot body weight in Newtons for CoG load fraction scaling.
+    pub body_weight_n: f32,
+}
+
+impl Default for FootContactState {
+    fn default() -> Self {
+        Self {
+            contact_mask: 0,
+            grf_left_n: 0.0,
+            grf_right_n: 0.0,
+            left_slip_vel_xz_m_s: [0.0; 2],
+            right_slip_vel_xz_m_s: [0.0; 2],
+            left_spin_slip_rad_s: 0.0,
+            right_spin_slip_rad_s: 0.0,
+            left_friction_util: 0.0,
+            right_friction_util: 0.0,
+            show_slip_visualizer: true,
+            body_weight_n: 13.67,
+        }
+    }
 }
 
 impl FootContactState {
@@ -352,6 +383,10 @@ pub struct ViewportOptions {
     /// Live robot heading angle around world `+Y` (radians; positive = CCW / left turn).
     /// Rotates the dotted grid and arena origin markings beneath the centered robot.
     pub world_yaw_rad: f32,
+    /// True when `world_offset` comes from true-physics simulator telemetry
+    /// (`estimator_valid::WORLD`), bypassing kinematic planted-foot floor locking
+    /// so genuine Coulomb sliding is visible against the floor dot grid.
+    pub world_valid: bool,
 }
 
 impl ViewportOptions {
@@ -394,6 +429,7 @@ impl Default for ViewportOptions {
             fall_event_active: false,
             world_offset: [0.0; 3],
             world_yaw_rad: 0.0,
+            world_valid: false,
         }
     }
 }
@@ -530,17 +566,29 @@ impl HumanoidViewport {
     /// feet. Hardware v1 reports a zero state, which leaves feet neutrally marked.
     /// Non-finite force samples are treated as no load.
     pub fn set_foot_contact_state(&mut self, state: FootContactState) {
+        let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let non_neg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         self.feet = FootContactState {
             contact_mask: state.contact_mask,
-            grf_left_n: if state.grf_left_n.is_finite() {
-                state.grf_left_n.max(0.0)
+            grf_left_n: non_neg(state.grf_left_n),
+            grf_right_n: non_neg(state.grf_right_n),
+            left_slip_vel_xz_m_s: [
+                finite_or_zero(state.left_slip_vel_xz_m_s[0]).clamp(-3.0, 3.0),
+                finite_or_zero(state.left_slip_vel_xz_m_s[1]).clamp(-3.0, 3.0),
+            ],
+            right_slip_vel_xz_m_s: [
+                finite_or_zero(state.right_slip_vel_xz_m_s[0]).clamp(-3.0, 3.0),
+                finite_or_zero(state.right_slip_vel_xz_m_s[1]).clamp(-3.0, 3.0),
+            ],
+            left_spin_slip_rad_s: finite_or_zero(state.left_spin_slip_rad_s).clamp(-8.0, 8.0),
+            right_spin_slip_rad_s: finite_or_zero(state.right_spin_slip_rad_s).clamp(-8.0, 8.0),
+            left_friction_util: non_neg(state.left_friction_util).min(2.0),
+            right_friction_util: non_neg(state.right_friction_util).min(2.0),
+            show_slip_visualizer: state.show_slip_visualizer,
+            body_weight_n: if state.body_weight_n.is_finite() && state.body_weight_n > 0.5 {
+                state.body_weight_n.clamp(1.0, 200.0)
             } else {
-                0.0
-            },
-            grf_right_n: if state.grf_right_n.is_finite() {
-                state.grf_right_n.max(0.0)
-            } else {
-                0.0
+                13.67
             },
         };
     }
@@ -617,19 +665,23 @@ impl HumanoidViewport {
             HashMap::new()
         };
 
-        // Lock the scrolling studio floor grid 1:1 to the grounded sole(s) so
-        // stationary feet have zero drift, walking stance feet stick to grid dots,
-        // and turning rotates the floor cleanly beneath the feet.
+        // Use true-physics simulator world offset directly when available so genuine
+        // Coulomb sliding (e.g. on Ice/Desk or during sharp turns) is visible against
+        // the floor dot grid. Fall back to kinematic planted-foot odometry on hardware.
         let (left_foot_pos, right_foot_pos) =
             find_foot_world_positions(rig, &measured_transforms);
-        let locked_world_offset = self.foot_odometry.update(
-            left_foot_pos,
-            right_foot_pos,
-            self.feet,
-            world_offset,
-            world_yaw_rad,
-            opts.fall_event_active,
-        );
+        let locked_world_offset = if opts.world_valid {
+            [world_offset[0], 0.0, world_offset[2]]
+        } else {
+            self.foot_odometry.update(
+                left_foot_pos,
+                right_foot_pos,
+                self.feet,
+                world_offset,
+                world_yaw_rad,
+                opts.fall_event_active,
+            )
+        };
 
         let marker_radius = (rig.bounds_radius() * 0.018).clamp(0.004, 0.026);
         let pick_scale = self.pick_radius_scale.clamp(0.9, 2.0);
@@ -1065,77 +1117,197 @@ impl HumanoidViewport {
         interaction
     }
 
-    /// Draws a colored disc + halo at each foot's projected world position.
-    ///
-    /// Green intensity tracks GRF magnitude; swinging feet are dimmed. WORLD/GRF
-    /// are simulator-only enrichment — hardware v1 leaves them zero, so feet are
-    /// marked neutral rather than falsely "unloaded" or "loaded".
+    /// Draws ground-plane CoG load rings, Coulomb friction utilization coloring,
+    /// directional tangential slip velocity arrows, and rotational spin-slip arcs.
     fn paint_foot_contact_markers(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         rig: &KinematicRig,
         world_transforms: &HashMap<String, Isometry3<f32>>,
-        marker_radius: f32,
+        _marker_radius: f32,
     ) {
-        // Approximate full-load GRF for a 1/4-scale Rocky (~2 kg → ~20 N split
-        // between two feet). Only used to map Newtons to a visual intensity.
-        const GRF_FULL_SCALE_N: f32 = 12.0;
+        if !self.feet.show_slip_visualizer {
+            return;
+        }
+        let (left_pos, right_pos) = find_foot_world_positions(rig, world_transforms);
+        let body_weight = self.feet.body_weight_n.max(1.0);
 
-        for vis in &rig.visuals {
-            let lower = vis.link_name.to_ascii_lowercase();
-            if !lower.contains("_foot") {
-                continue;
-            }
-            let is_left = lower.contains("l_foot") || lower.contains("left");
-            let is_right = lower.contains("r_foot") || lower.contains("right");
-            if !is_left && !is_right {
-                continue;
-            }
-            let Some(iso) = world_transforms.get(&vis.link_name) else {
+        for (is_left, foot_pos_opt) in [(true, left_pos), (false, right_pos)] {
+            let Some(foot_pos) = foot_pos_opt else {
                 continue;
             };
-            let t = vis.world_center(iso);
-            let Some(pos) = self.project_world_to_screen(t, rect) else {
-                continue;
-            };
-
-            let grf = if is_left { self.feet.grf_left_n } else { self.feet.grf_right_n };
             let loaded = self.feet.loaded(is_left);
-            let radius = (marker_radius * 1.4).clamp(0.006, 0.036);
-            // Screen-space radius from world marker size via the camera projection.
-            let px = (self.project_world_to_screen(
-                Point3::new(t.x + radius, t.y, t.z),
-                rect,
-            )
-            .map(|p| (p.x - pos.x).abs()))
-            .unwrap_or(8.0)
-            .clamp(5.0, 26.0);
+            let grf = self.feet.grf(is_left);
+            let util = if is_left {
+                self.feet.left_friction_util
+            } else {
+                self.feet.right_friction_util
+            };
+            let slip_vel = if is_left {
+                self.feet.left_slip_vel_xz_m_s
+            } else {
+                self.feet.right_slip_vel_xz_m_s
+            };
+            let spin_slip = if is_left {
+                self.feet.left_spin_slip_rad_s
+            } else {
+                self.feet.right_spin_slip_rad_s
+            };
 
-            let (fill, ring) = if loaded {
-                let intensity = (grf / GRF_FULL_SCALE_N).clamp(0.25, 1.0);
+            let y_plane = if loaded { 0.0025_f32 } else { foot_pos[1].max(0.004_f32) };
+            let center_w = Point3::new(foot_pos[0], y_plane, foot_pos[2]);
+            let Some(center_px) = self.project_world_to_screen(center_w, rect) else {
+                continue;
+            };
+
+            // Color encodes ellipsoidal Coulomb friction cone utilization:
+            // emerald (< 0.65 stick), amber (0.65..0.98 near limit), crimson (>= 0.98 sliding).
+            let (fill_col, stroke_col) = if !loaded {
                 (
-                    Color32::from_rgba_unmultiplied(
-                        (18.0 + 48.0 * (1.0 - intensity)) as u8,
-                        (128.0 + 52.0 * intensity) as u8,
-                        (58.0 + 36.0 * (1.0 - intensity)) as u8,
-                        195,
-                    ),
-                    Color32::from_rgba_unmultiplied(21, 128, 61, 240),
+                    Color32::from_rgba_unmultiplied(241, 245, 249, 75),
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 155),
+                )
+            } else if util >= 0.98 {
+                (
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 70),
+                    Color32::from_rgba_unmultiplied(220, 38, 38, 240),
+                )
+            } else if util >= 0.65 {
+                (
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 65),
+                    Color32::from_rgba_unmultiplied(217, 119, 6, 235),
                 )
             } else {
-                // Swinging / unmeasured foot: crisp light slate outline.
                 (
-                    Color32::from_rgba_unmultiplied(241, 245, 249, 150),
-                    Color32::from_rgba_unmultiplied(148, 163, 184, 195),
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 55),
+                    Color32::from_rgba_unmultiplied(5, 150, 105, 225),
                 )
             };
-            painter.circle_filled(pos, px, fill);
-            painter.circle_stroke(
-                pos,
-                px,
-                Stroke::new(if loaded { 2.4 } else { 1.2 }, ring),
-            );
+
+            // CoG normal-load scaled perspective ring flush on the floor plane.
+            let load_frac = if loaded {
+                (grf / body_weight).clamp(0.05, 1.25)
+            } else {
+                0.0
+            };
+            let ring_r_m = if loaded {
+                0.016 + 0.024 * load_frac.sqrt()
+            } else {
+                0.013
+            };
+            const SEGMENTS: usize = 24;
+            let mut ring_pts: Vec<Pos2> = Vec::with_capacity(SEGMENTS + 1);
+            for s in 0..=SEGMENTS {
+                let a = (s as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+                let p = Point3::new(
+                    foot_pos[0] + ring_r_m * a.cos(),
+                    y_plane,
+                    foot_pos[2] + ring_r_m * a.sin(),
+                );
+                if let Some(sp) = self.project_world_to_screen(p, rect) {
+                    ring_pts.push(sp);
+                }
+            }
+            if ring_pts.len() >= 4 {
+                if loaded {
+                    painter.add(egui::Shape::convex_polygon(
+                        ring_pts[..ring_pts.len() - 1].to_vec(),
+                        fill_col,
+                        Stroke::NONE,
+                    ));
+                }
+                painter.add(egui::Shape::line(
+                    ring_pts,
+                    Stroke::new(if loaded { 2.2 } else { 1.1 }, stroke_col),
+                ));
+            }
+
+            if !loaded {
+                continue;
+            }
+
+            // Directional tangential slip velocity vector arrow on the floor (> 8 mm/s).
+            let slip_speed = slip_vel[0].hypot(slip_vel[1]);
+            if slip_speed > 0.008 {
+                let arrow_len_m = (slip_speed * 0.45).clamp(0.028, 0.18);
+                let dir_x = slip_vel[0] / slip_speed;
+                let dir_z = slip_vel[1] / slip_speed;
+                let tip_w = Point3::new(
+                    foot_pos[0] + dir_x * arrow_len_m,
+                    0.0045,
+                    foot_pos[2] + dir_z * arrow_len_m,
+                );
+                if let Some(tip_px) = self.project_world_to_screen(tip_w, rect) {
+                    let arrow_col = if util >= 0.98 {
+                        Color32::from_rgb(220, 38, 38)
+                    } else {
+                        Color32::from_rgb(217, 119, 6)
+                    };
+                    painter.line_segment([center_px, tip_px], Stroke::new(2.6, arrow_col));
+                    let v = tip_px - center_px;
+                    let vlen = v.length();
+                    if vlen > 4.0 {
+                        let u = v / vlen;
+                        let perp = vec2(-u.y, u.x);
+                        let head = 7.5_f32;
+                        let wing = 4.2_f32;
+                        let left_pt = tip_px - u * head + perp * wing;
+                        let right_pt = tip_px - u * head - perp * wing;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![tip_px, left_pt, right_pt],
+                            arrow_col,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+            }
+
+            // Rotational spin-slip arc around the loaded sole (> 0.12 rad/s).
+            if spin_slip.abs() > 0.12 {
+                let arc_r_m = ring_r_m + 0.013;
+                let span_rad = (spin_slip.abs() * 0.85).clamp(0.45, 2.2) * spin_slip.signum();
+                let start_ang = if is_left { 0.35_f32 } else { std::f32::consts::PI + 0.35_f32 };
+                const ARC_STEPS: usize = 12;
+                let mut arc_pts: Vec<Pos2> = Vec::with_capacity(ARC_STEPS + 1);
+                for k in 0..=ARC_STEPS {
+                    let t = k as f32 / ARC_STEPS as f32;
+                    let a = start_ang + span_rad * t;
+                    let p = Point3::new(
+                        foot_pos[0] + arc_r_m * a.cos(),
+                        0.0045,
+                        foot_pos[2] + arc_r_m * a.sin(),
+                    );
+                    if let Some(sp) = self.project_world_to_screen(p, rect) {
+                        arc_pts.push(sp);
+                    }
+                }
+                if arc_pts.len() >= 2 {
+                    let spin_col = if util >= 0.98 {
+                        Color32::from_rgb(220, 38, 38)
+                    } else {
+                        Color32::from_rgb(217, 119, 6)
+                    };
+                    let tip_px = *arc_pts.last().unwrap();
+                    let prev_px = arc_pts[arc_pts.len() - 2];
+                    painter.add(egui::Shape::line(arc_pts, Stroke::new(2.0, spin_col)));
+                    let tangent = tip_px - prev_px;
+                    let tlen = tangent.length();
+                    if tlen > 1.5 {
+                        let u = tangent / tlen;
+                        let perp = vec2(-u.y, u.x);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                tip_px,
+                                tip_px - u * 6.5 + perp * 3.5,
+                                tip_px - u * 6.5 - perp * 3.5,
+                            ],
+                            spin_col,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1486,6 +1658,7 @@ mod tests {
             contact_mask: 0b10,
             grf_left_n: 9.0,
             grf_right_n: 0.0,
+            ..Default::default()
         };
         assert!(s.loaded(true));
         assert!(!s.loaded(false), "right has no contact bit and no GRF");
@@ -1495,6 +1668,7 @@ mod tests {
             contact_mask: 0b11,
             grf_left_n: 0.0,
             grf_right_n: 0.0,
+            ..Default::default()
         };
         assert!(!hw.loaded(true));
         assert!(!hw.loaded(false));
@@ -1507,9 +1681,16 @@ mod tests {
             contact_mask: 0b11,
             grf_left_n: f32::NAN,
             grf_right_n: f32::INFINITY,
+            left_slip_vel_xz_m_s: [f32::NAN, f32::INFINITY],
+            left_spin_slip_rad_s: f32::NEG_INFINITY,
+            left_friction_util: f32::NAN,
+            ..Default::default()
         });
         assert_eq!(vp.feet.grf_left_n, 0.0);
         assert_eq!(vp.feet.grf_right_n, 0.0);
+        assert_eq!(vp.feet.left_slip_vel_xz_m_s, [0.0, 0.0]);
+        assert_eq!(vp.feet.left_spin_slip_rad_s, 0.0);
+        assert_eq!(vp.feet.left_friction_util, 0.0);
         assert!(!vp.feet.loaded(true));
         assert!(!vp.feet.loaded(false));
     }
@@ -1564,16 +1745,19 @@ mod tests {
             contact_mask: 0b11,
             grf_left_n: 10.0,
             grf_right_n: 10.0,
+            ..Default::default()
         };
         let left_only = FootContactState {
             contact_mask: 0b10,
             grf_left_n: 18.0,
             grf_right_n: 0.0,
+            ..Default::default()
         };
         let right_only = FootContactState {
             contact_mask: 0b01,
             grf_left_n: 0.0,
             grf_right_n: 18.0,
+            ..Default::default()
         };
 
         // 1. Stationary double-support: zero drift across frames even if raw telemetry jitters.
@@ -1661,6 +1845,7 @@ mod tests {
             contact_mask: 0b10,
             grf_left_n: 18.0,
             grf_right_n: 0.0,
+            ..Default::default()
         };
         let yaw = std::f32::consts::FRAC_PI_2; // Facing 90 deg left (world +X)
         let _ = odom.update(

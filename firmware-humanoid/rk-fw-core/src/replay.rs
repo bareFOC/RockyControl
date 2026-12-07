@@ -24,7 +24,7 @@ pub type CopperListTick = ControlTick;
 // are the single source of truth for mapping between the two representations.
 const DEFAULT_SIM_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const DEFAULT_SIM_SERVO_LAG_FACTOR: f32 = 0.20;
-const DEFAULT_SIM_FOOT_FRICTION_MU: f32 = 0.7;
+const DEFAULT_SIM_FOOT_FRICTION_MU: f32 = rk_proto::SurfacePreset::Mat.friction_mu();
 
 const fn default_sim_seed() -> u64 {
     DEFAULT_SIM_SEED
@@ -378,7 +378,7 @@ mod tests {
         let snapshot = SimFaultSnapshot::default();
         assert_eq!(snapshot.seed, DEFAULT_SIM_SEED);
         assert_eq!(snapshot.servo_lag_factor, 0.20);
-        assert_eq!(snapshot.foot_friction_mu, 0.7);
+        assert_eq!(snapshot.foot_friction_mu, DEFAULT_SIM_FOOT_FRICTION_MU);
         assert!(snapshot.stalled_joints.iter().all(|stalled| !stalled));
         assert!(snapshot.degraded_joints.iter().all(|degraded| !degraded));
     }

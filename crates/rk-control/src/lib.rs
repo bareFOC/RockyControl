@@ -44,7 +44,7 @@ pub use slip::{FlightDetector, SlipConfig, SlipController, SlipInputs, SlipOutpu
 pub use uvc::{LegIkAngles, UvcController, UvcPhase, UvcStepOutput, solve_leg_ik};
 
 pub const DEFAULT_BASE_SLEW_RAD_PER_SEC: f32 = 2.0;
-pub const BALANCE_SLEW_RAD_PER_SEC: f32 = 5.5;
+pub const BALANCE_SLEW_RAD_PER_SEC: f32 = 6.8;
 pub const OVER_CURRENT_TRIP_MA: u16 = 1950;
 pub const OVER_TEMP_TRIP_C: u8 = 78;
 pub const UNDER_VOLTAGE_TRIP_MV: u16 = 10_500;

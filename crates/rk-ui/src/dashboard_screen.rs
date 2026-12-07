@@ -7,7 +7,7 @@
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use rk_link::TransportKind;
 use rk_model::AssetBundle;
-use rk_proto::{ControlMode, FaultFlags};
+use rk_proto::{ControlMode, FaultFlags, estimator_valid};
 use rk_viewport::{CameraPreset, ViewportOptions};
 
 use crate::{AppScreen, RockyStudioApp, theme};
@@ -407,6 +407,7 @@ impl RockyStudioApp {
                                     && telem.imu.available),
                             world_offset: telem.world_offset(),
                             world_yaw_rad: telem.imu.yaw_rad,
+                            world_valid: telem.estimator.valid_mask & estimator_valid::WORLD != 0,
                         };
                         let _ = self.viewport.show(
                             &mut child,
