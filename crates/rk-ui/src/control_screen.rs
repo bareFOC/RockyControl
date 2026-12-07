@@ -8,8 +8,8 @@
 //!   Balance ON/OFF, Reset, Engage Drive)
 //! - Top-Right interactive 26-region ViewCube (always unobstructed when the drawer is closed)
 //! - Event-driven Top-Center Fall Recovery banner (appears only during a latched fall or recovery)
-//! - Bottom-Left Gamepad Left Stick (`TURN / LEAN`: horizontal yaw turn + vertical torso pitch
-//!   lean + `WALK`/`STAND` toggle + tabular readout)
+//! - Bottom-Left Gamepad Left Stick (`TURN · HEIGHT`: horizontal yaw turn + vertical spring-back
+//!   standing height/crouch + `WALK`/`STAND` toggle + tabular readout)
 //! - Bottom-Right Gamepad Right Stick (`WALK / STRAFE`: vertical forward/back + horizontal lateral
 //!   strafe + tabular readout) with floating 2×3 Robo-One Combat Action Pad stacked directly above it
 //! - Single unified collapsible **Tools Drawer** toggled from the Top HUD Bar with 5 tabs
@@ -573,7 +573,7 @@ impl RockyStudioApp {
                 .min((vp_rect.width() * 0.45 - pad).max(146.0));
             let pod_h = stick_diam + 74.0;
 
-            // ── Slot 2: Bottom-Left Thumbstick (Turn X + Torso Lean Y) ───────
+            // ── Slot 2: Bottom-Left Thumbstick (Turn X + Height / Crouch Y) ─
             let left_area = Rect::from_min_size(
                 pos2(vp_rect.left() + pad, vp_rect.bottom() - pod_h - pad),
                 vec2(pod_w, pod_h),
@@ -591,7 +591,7 @@ impl RockyStudioApp {
                     ui.set_width(inner_w);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("TURN · LEAN")
+                            RichText::new("TURN · HEIGHT")
                                 .strong()
                                 .size(11.0)
                                 .color(theme::INK_SECONDARY),
@@ -641,7 +641,7 @@ impl RockyStudioApp {
                                     delta
                                 };
                                 self.pad_yaw = (-clamped.x / radius).clamp(-1.0, 1.0);
-                                self.pad_lean = (-clamped.y / radius).clamp(-1.0, 1.0);
+                                self.pad_height = (-clamped.y / radius).clamp(-1.0, 1.0);
                                 if self.pad_yaw.abs() > 0.12 && !self.model.walk_cmd.walk_enabled {
                                     self.model.walk_cmd.walk_enabled = true;
                                 }
@@ -653,19 +653,19 @@ impl RockyStudioApp {
                             }
                         } else {
                             self.pad_yaw = 0.0;
-                            self.pad_lean = 0.0;
+                            self.pad_height = 0.0;
                         }
 
-                        let lean_active = self.model.walk_cmd.lean_pitch.abs() > 0.05;
+                        let height_active = self.model.walk_cmd.height_offset.abs() > 0.05;
                         let yaw_active = self.model.walk_cmd.yaw_rate.abs() > 0.05;
                         paint_game_joystick(
                             ui.painter(),
                             center,
                             radius,
                             -self.model.walk_cmd.yaw_rate,
-                            self.model.walk_cmd.lean_pitch,
-                            stick_resp.dragged() || lean_active || yaw_active,
-                            if lean_active && !yaw_active {
+                            self.model.walk_cmd.height_offset,
+                            stick_resp.dragged() || height_active || yaw_active,
+                            if height_active && !yaw_active {
                                 theme::ACCENT_DRIVE
                             } else {
                                 theme::ACCENT_PRIMARY
@@ -676,11 +676,15 @@ impl RockyStudioApp {
 
                     ui.add_space(4.0);
                     ui.vertical_centered(|ui| {
+                        let delta_mm = rk_control::uvc::humanoid_height_delta_mm(
+                            self.model.walk_cmd.stance_crouch,
+                            self.model.walk_cmd.height_offset,
+                        );
                         ui.label(
                             RichText::new(format!(
-                                "YAW {:+.2} · LEAN {:+3.0}°",
+                                "YAW {:+.2} · HGT {:+.0}mm",
                                 self.model.walk_cmd.yaw_rate,
-                                self.model.walk_cmd.lean_pitch * 14.0
+                                delta_mm
                             ))
                             .monospace()
                             .size(10.5)

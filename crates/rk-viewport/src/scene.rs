@@ -14,7 +14,9 @@ use three_d::{
 
 use crate::camera::OrbitState;
 
-pub(crate) const GRID_STEP_M: f32 = 0.20;
+pub(crate) const GRID_STEP_M: f32 = 0.02;
+const DOT_RADIUS_M: f32 = 0.0014;
+const DOT_GRID_RADIUS_M: f32 = 1.24;
 
 /// Snapshot passed each frame into the `PaintCallback` to render the 3D scene.
 #[derive(Clone)]
@@ -592,19 +594,63 @@ fn build_box_wireframe_mesh(hx: f32, hy: f32, hz: f32, thickness: f32) -> CpuMes
     }
 }
 
+/// Builds a single batched `CpuMesh` containing small flat hexagonal dots on a
+/// uniform `step`-spaced XZ lattice clipped to a circular radius `max_radius`.
+/// Winding is strictly CCW viewed from `+Y` so every dot faces upward in WebGL2.
+fn build_dotted_grid_mesh(max_radius: f32, step: f32, dot_radius: f32) -> CpuMesh {
+    const SIDES: usize = 6;
+    let count = (max_radius / step).ceil() as i32;
+    let r2 = max_radius * max_radius;
+    let est_dots = ((std::f32::consts::PI * r2) / (step * step)).ceil() as usize + 64;
+    let mut positions = Vec::with_capacity(est_dots * (SIDES + 1));
+    let mut indices = Vec::with_capacity(est_dots * SIDES * 3);
+    let y = 0.0011_f32;
+
+    let mut ring = [(0.0_f32, 0.0_f32); SIDES];
+    for (k, slot) in ring.iter_mut().enumerate() {
+        let a = (k as f32) * std::f32::consts::TAU / (SIDES as f32);
+        *slot = (dot_radius * a.cos(), -dot_radius * a.sin());
+    }
+
+    for ix in -count..=count {
+        let cx = ix as f32 * step;
+        let cx2 = cx * cx;
+        for iz in -count..=count {
+            let cz = iz as f32 * step;
+            if cx2 + cz * cz > r2 {
+                continue;
+            }
+            let base = positions.len() as u32;
+            positions.push(vec3(cx, y, cz));
+            for &(ox, oz) in &ring {
+                positions.push(vec3(cx + ox, y, cz + oz));
+            }
+            for k in 0..SIDES as u32 {
+                let next = (k + 1) % (SIDES as u32);
+                indices.push(base);
+                indices.push(base + 1 + k);
+                indices.push(base + 1 + next);
+            }
+        }
+    }
+
+    CpuMesh {
+        positions: three_d::Positions::F32(positions),
+        indices: three_d::Indices::U32(indices),
+        ..Default::default()
+    }
+}
+
 fn build_floor_grid_and_rings(
     ctx: &Context,
 ) -> (Vec<Gm<Mesh, ColorMaterial>>, Vec<Gm<Mesh, ColorMaterial>>) {
     let mut grid_lines = Vec::new();
     let mut arena_rings = Vec::new();
-    let half = 1.6_f32;
-    let step = GRID_STEP_M;
-    let count = (half / step) as i32;
 
-    let grid_mat = ColorMaterial::new_opaque(
+    let dot_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
-            albedo: Srgba::new(194, 205, 220, 255),
+            albedo: Srgba::new(152, 166, 188, 255),
             ..Default::default()
         },
     );
@@ -644,27 +690,9 @@ fn build_floor_grid_and_rings(
         },
     );
 
-    // Uniform tiled reference grid (scrolls seamlessly modulo GRID_STEP_M underneath the robot)
-    for i in -count..=count {
-        let offset = i as f32 * step;
-        let thickness = 0.0014;
-
-        // Line parallel to X
-        let mut lx = CpuMesh::cube();
-        let _ = lx.transform(
-            Mat4::from_translation(vec3(0.0, 0.0008, offset))
-                * Mat4::from_nonuniform_scale(half, 0.0008, thickness),
-        );
-        grid_lines.push(Gm::new(Mesh::new(ctx, &lx), grid_mat.clone()));
-
-        // Line parallel to Z
-        let mut lz = CpuMesh::cube();
-        let _ = lz.transform(
-            Mat4::from_translation(vec3(offset, 0.0008, 0.0))
-                * Mat4::from_nonuniform_scale(thickness, 0.0008, half),
-        );
-        grid_lines.push(Gm::new(Mesh::new(ctx, &lz), grid_mat.clone()));
-    }
+    // Uniform fine 2 cm dotted floor lattice in 1 batched GPU mesh (scrolls seamlessly modulo GRID_STEP_M)
+    let dot_mesh = build_dotted_grid_mesh(DOT_GRID_RADIUS_M, GRID_STEP_M, DOT_RADIUS_M);
+    grid_lines.push(Gm::new(Mesh::new(ctx, &dot_mesh), dot_mat));
 
     // World-fixed origin axis crosshairs inside the stance circle
     let mut ox = CpuMesh::cube();
@@ -794,17 +822,40 @@ mod tests {
 
     #[test]
     fn grid_scroll_wraps_smoothly_and_moves_opposite_robot_displacement() {
-        // Walking forward (+Z) scrolls grid lines backward (-Z)
-        let (sx, sz) = grid_scroll_xz([0.04, 0.0, 0.06], GRID_STEP_M);
-        assert!((sx + 0.04).abs() < 1e-6);
-        assert!((sz + 0.06).abs() < 1e-6);
+        // Walking forward (+Z) scrolls the 2 cm dotted grid backward (-Z)
+        let (sx, sz) = grid_scroll_xz([0.004, 0.0, 0.006], GRID_STEP_M);
+        assert!((sx + 0.004).abs() < 1e-6);
+        assert!((sz + 0.006).abs() < 1e-6);
 
-        // Wrapping across a full cell boundary stays strictly within [-step/2, +step/2]
-        let (sx2, sz2) = grid_scroll_xz([0.24, 0.0, 0.26], GRID_STEP_M);
-        assert!((sx2 - sx).abs() < 1e-5, "periodic wrap must repeat every cell");
-        assert!((sz2 - sz).abs() < 1e-5, "periodic wrap must repeat every cell");
+        // Wrapping across a full 2 cm cell boundary stays strictly within [-step/2, +step/2]
+        let (sx2, sz2) = grid_scroll_xz([0.024, 0.0, 0.026], GRID_STEP_M);
+        assert!((sx2 - sx).abs() < 1e-5, "periodic wrap must repeat every 2 cm cell");
+        assert!((sz2 - sz).abs() < 1e-5, "periodic wrap must repeat every 2 cm cell");
 
         // Non-finite telemetry falls back cleanly to zero
         assert_eq!(grid_scroll_xz([f32::NAN, 0.0, f32::INFINITY], GRID_STEP_M), (0.0, 0.0));
+    }
+
+    #[test]
+    fn dotted_grid_mesh_uses_uniform_2cm_pitch_and_single_mesh() {
+        let mesh = build_dotted_grid_mesh(DOT_GRID_RADIUS_M, GRID_STEP_M, DOT_RADIUS_M);
+        let verts = match &mesh.positions {
+            three_d::Positions::F32(v) => v,
+            _ => panic!("expected F32 dot positions"),
+        };
+        let tris = match &mesh.indices {
+            three_d::Indices::U32(idx) => idx.len() / 3,
+            _ => panic!("expected U32 dot indices"),
+        };
+        assert_eq!(verts.len() % 7, 0, "each hexagonal dot uses 1 center + 6 rim vertices");
+        let dot_count = verts.len() / 7;
+        assert!(
+            dot_count > 10_000 && dot_count < 16_000,
+            "2 cm circular lattice across r=1.24 m should have ~12k dots (got {dot_count})"
+        );
+        assert_eq!(tris, dot_count * 6);
+        // Verify first triangle faces upward (+Y)
+        let n = (verts[1] - verts[0]).cross(verts[2] - verts[0]);
+        assert!(n.y > 0.0, "dot faces must be wound CCW facing +Y (got ny={})", n.y);
     }
 }

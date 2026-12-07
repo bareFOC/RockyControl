@@ -298,11 +298,11 @@ pub struct RockyStudioApp {
     gamepad_vx: f32,
     gamepad_vy: f32,
     gamepad_yaw: f32,
-    gamepad_lean: f32,
+    gamepad_height: f32,
     pub(crate) pad_vx: f32,
     pub(crate) pad_vy: f32,
     pub(crate) pad_yaw: f32,
-    pub(crate) pad_lean: f32,
+    pub(crate) pad_height: f32,
     pub(crate) replay_result: Option<ReplayVerification>,
     /// Serialized stopped replay log, ready for platform export (download on WASM).
     pub(crate) copper_export_json: Option<String>,
@@ -393,11 +393,11 @@ impl RockyStudioApp {
             gamepad_vx: 0.0,
             gamepad_vy: 0.0,
             gamepad_yaw: 0.0,
-            gamepad_lean: 0.0,
+            gamepad_height: 0.0,
             pad_vx: 0.0,
             pad_vy: 0.0,
             pad_yaw: 0.0,
-            pad_lean: 0.0,
+            pad_height: 0.0,
             replay_result: None,
             copper_export_json: None,
             calibration_import_buf: String::new(),
@@ -440,11 +440,11 @@ impl RockyStudioApp {
         self.model.walk_cmd.vx = 0.0;
         self.model.walk_cmd.vy = 0.0;
         self.model.walk_cmd.yaw_rate = 0.0;
-        self.model.walk_cmd.lean_pitch = 0.0;
+        self.model.walk_cmd.height_offset = 0.0;
         self.pad_vx = 0.0;
         self.pad_vy = 0.0;
         self.pad_yaw = 0.0;
-        self.pad_lean = 0.0;
+        self.pad_height = 0.0;
 
         match self.selected_transport_ui {
             TransportKind::SimKernel => {
@@ -597,8 +597,8 @@ impl RockyStudioApp {
         self.pad_vx = 0.0;
         self.pad_vy = 0.0;
         self.pad_yaw = 0.0;
-        self.pad_lean = 0.0;
-        self.model.walk_cmd.lean_pitch = 0.0;
+        self.pad_height = 0.0;
+        self.model.walk_cmd.height_offset = 0.0;
         if self.model.is_estop_active() {
             self.model.reset_estop();
         }
@@ -1363,7 +1363,7 @@ impl RockyStudioApp {
         let mut kb_vx = 0.0_f32;
         let mut kb_vy = 0.0_f32;
         let mut kb_yaw = 0.0_f32;
-        let mut kb_lean = 0.0_f32;
+        let mut kb_height = 0.0_f32;
 
         if self.active_screen == AppScreen::Control && !typing && !self.model.is_estop_active() {
             ctx.input(|i| {
@@ -1386,10 +1386,10 @@ impl RockyStudioApp {
                     kb_yaw -= 1.0;
                 }
                 if i.key_down(Key::R) {
-                    kb_lean += 1.0;
+                    kb_height += 1.0;
                 }
                 if i.key_down(Key::F) {
-                    kb_lean -= 1.0;
+                    kb_height -= 1.0;
                 }
             });
         }
@@ -1397,10 +1397,10 @@ impl RockyStudioApp {
         let total_vx = (kb_vx + self.pad_vx + self.gamepad_vx).clamp(-1.0, 1.0);
         let total_vy = (kb_vy + self.pad_vy + self.gamepad_vy).clamp(-1.0, 1.0);
         let total_yaw = (kb_yaw + self.pad_yaw + self.gamepad_yaw).clamp(-1.0, 1.0);
-        let total_lean = (kb_lean + self.pad_lean + self.gamepad_lean).clamp(-1.0, 1.0);
+        let total_height = (kb_height + self.pad_height + self.gamepad_height).clamp(-1.0, 1.0);
         let has_walk_input =
             total_vx.abs() > 0.05 || total_vy.abs() > 0.05 || total_yaw.abs() > 0.05;
-        let has_lean_input = total_lean.abs() > 0.05;
+        let has_height_input = total_height.abs() > 0.05;
 
         if has_walk_input && !self.model.is_estop_active() {
             // Human input always supersedes any prior MCP walk velocity override
@@ -1412,9 +1412,9 @@ impl RockyStudioApp {
             self.model.walk_cmd.vx = total_vx;
             self.model.walk_cmd.vy = total_vy;
             self.model.walk_cmd.yaw_rate = total_yaw;
-            self.model.walk_cmd.lean_pitch = total_lean;
-        } else if has_lean_input && !self.model.is_estop_active() {
-            // Manual torso lean works while standing still or walking without forcing steps.
+            self.model.walk_cmd.height_offset = total_height;
+        } else if has_height_input && !self.model.is_estop_active() {
+            // Momentary stand-tall / crouch works while standing still without forcing steps.
             self.mcp.mcp_walk_override = None;
             if self.model.requested_mode == ControlMode::Teach {
                 self.model.set_authority_mode(ControlMode::Drive);
@@ -1422,26 +1422,26 @@ impl RockyStudioApp {
             self.model.walk_cmd.vx = total_vx;
             self.model.walk_cmd.vy = total_vy;
             self.model.walk_cmd.yaw_rate = total_yaw;
-            self.model.walk_cmd.lean_pitch = total_lean;
+            self.model.walk_cmd.height_offset = total_height;
         } else if let Some((vx, vy, yaw, enabled)) = self.mcp.mcp_walk_override {
             if self.model.is_estop_active() || !self.mcp.policy.drive_armed {
                 self.mcp.mcp_walk_override = None;
                 self.model.walk_cmd.vx = 0.0;
                 self.model.walk_cmd.vy = 0.0;
                 self.model.walk_cmd.yaw_rate = 0.0;
-                self.model.walk_cmd.lean_pitch = 0.0;
+                self.model.walk_cmd.height_offset = 0.0;
             } else {
                 self.model.walk_cmd.vx = vx;
                 self.model.walk_cmd.vy = vy;
                 self.model.walk_cmd.yaw_rate = yaw;
-                self.model.walk_cmd.lean_pitch = 0.0;
+                self.model.walk_cmd.height_offset = 0.0;
                 self.model.walk_cmd.walk_enabled = enabled;
             }
         } else {
             self.model.walk_cmd.vx = total_vx;
             self.model.walk_cmd.vy = total_vy;
             self.model.walk_cmd.yaw_rate = total_yaw;
-            self.model.walk_cmd.lean_pitch = total_lean;
+            self.model.walk_cmd.height_offset = total_height;
         }
     }
 
@@ -1473,9 +1473,9 @@ impl RockyStudioApp {
                     let v = if val.abs() > 0.14 { val } else { 0.0 };
                     self.last_gamepad_event = format!("Axis {:?} = {:.2}", axis, v);
                     match axis {
-                        // Left stick: Turn (X) + Torso Pitch Lean (Y)
+                        // Left stick: Turn (X) + Standing Height / Crouch (Y)
                         gilrs::Axis::LeftStickX => self.gamepad_yaw = -v,
-                        gilrs::Axis::LeftStickY => self.gamepad_lean = v,
+                        gilrs::Axis::LeftStickY => self.gamepad_height = v,
                         // Right stick: Walk Fwd/Back (Y) + Lateral Strafe (X)
                         gilrs::Axis::RightStickY => self.gamepad_vx = v,
                         gilrs::Axis::RightStickX => self.gamepad_vy = -v,

@@ -773,14 +773,18 @@ impl DirectServoKernel {
         // While walking, a sensed sole that disagrees with the gait's support
         // foot is a foot that has not landed yet: use the phase support for the
         // capture origin so the swing trajectory cannot chase a stale sole.
+        let active_walk = self.last_walk_cmd.walk_enabled
+            && (self.last_walk_cmd.vx * self.last_walk_cmd.vx
+                + self.last_walk_cmd.vy * self.last_walk_cmd.vy
+                + self.last_walk_cmd.yaw_rate * self.last_walk_cmd.yaw_rate)
+                > 0.0016_f32;
         let support_mask = if contact_sensed && sensed_mask != 0 {
-            // A sensed sole that disagrees with the controller's support foot is
-            // a sole still in transition (swing/landing), not a stable origin.
-            // Keep the commanded support for the capture origin; telemetry still
-            // reports the raw sensed mask. This holds both while walking and
-            // while a catch step is settling after a shove.
+            // While actively walking, a sensed sole that disagrees with the gait's
+            // support foot is a sole in transition; use phase_mask for the capture origin.
+            // When standing still (`!active_walk`), real double-support (`0b11`) proves
+            // both feet are loaded on the floor and must not be downgraded to single support.
             if sensed_mask != phase_mask
-                && (self.last_walk_cmd.walk_enabled || max_tilt < 0.15_f32)
+                && (active_walk || (sensed_mask != 0b11 && max_tilt < 0.15_f32))
             {
                 phase_mask
             } else {
@@ -816,7 +820,7 @@ impl DirectServoKernel {
             support_mask,
             sensed_grf_n,
             grf_valid,
-            self.last_walk_cmd.walk_enabled,
+            active_walk,
             feedback.imu_source_mask,
             ukemi_active,
             self.balance_gains,
@@ -842,8 +846,9 @@ impl DirectServoKernel {
 
         if self.active_mode == ControlMode::Drive && humanoid_legs_available {
             let walk = self.last_walk_cmd;
-            let uvc_engaged =
-                walk.balance_enabled || walk.walk_enabled || walk.lean_pitch.abs() > 0.02_f32;
+            let uvc_engaged = walk.balance_enabled
+                || walk.walk_enabled
+                || walk.height_offset.abs() > 0.02_f32;
             let tilt_exceeded = pelvis_imu
                 .pitch_rad
                 .abs()

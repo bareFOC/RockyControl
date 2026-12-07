@@ -96,7 +96,7 @@ const SIM_ACTUATOR_NM_PER_AMP: f32 = 1.08;
 /// offset produces a larger moment, so this lumped gain was reduced from
 /// 0.35 to 0.30 to keep the tilt response (and app-level action aborts)
 /// stable. TODO P4: retune together with the swing trajectory.
-const CONTACT_MOMENT_GAIN: f32 = 0.20;
+const CONTACT_MOMENT_GAIN: f32 = 0.06;
 /// Default Coulomb friction coefficient at the sole (`F_t <= mu · GRF`).
 const DEFAULT_FOOT_FRICTION_MU: f32 = 0.7;
 /// Default seed of the deterministic sensor-noise PRNG.
@@ -1408,12 +1408,13 @@ impl SimulatedServoPlant {
         let up_idx = if self.profile.z_up { 2 } else { 1 };
         let lat_idx = if self.profile.z_up { 1 } else { 0 };
         let sag_idx = if self.profile.z_up { 0 } else { 2 };
+        let max_hip_h = (geom.max_reach + geom.hip_ankle_offset).max(geom.nominal_height);
         let hip_h = if self.last_balance.hip_height_m.is_finite()
             && self.last_balance.hip_height_m > 0.1_f32
         {
             self.last_balance
                 .hip_height_m
-                .clamp(geom.min_height, geom.nominal_height)
+                .clamp(geom.min_height, max_hip_h)
         } else {
             geom.nominal_height
         };
@@ -1927,10 +1928,20 @@ impl SimulatedServoPlant {
             };
 
             // Contact-driven torso moment: `tau = r x F` about the CoM from
-            // the ground-reaction CoP. This replaces the old scripted gait
-            // sway — tilt now only changes when the contacts/CoP change.
-            // The gain accounts for the lumped (distributed) body inertia.
-            let h_com = self.last_balance.hip_height_m.clamp(0.42_f32, 0.72_f32);
+            // the ground-reaction CoP. Uses Rocky's true profile-scaled CoM height
+            // (~1.12 * hip_height_m) so crouching genuinely alters pendulum leverage.
+            let geom = self.profile.leg_geometry;
+            let max_hip_h = (geom.max_reach + geom.hip_ankle_offset).max(geom.nominal_height);
+            let h_hip = if self.last_balance.hip_height_m.is_finite()
+                && self.last_balance.hip_height_m > 0.05_f32
+            {
+                self.last_balance
+                    .hip_height_m
+                    .clamp(geom.min_height, max_hip_h)
+            } else {
+                geom.nominal_height
+            };
+            let h_com = (h_hip * 1.12_f32).clamp(0.14_f32, 0.72_f32);
             let mass = self.running_cfg.mass_kg.clamp(0.2_f32, 10.0_f32);
             let inertia = mass * h_com * h_com;
             let cop_pitch_moment = -CONTACT_MOMENT_GAIN * self.world_grf_n
@@ -1941,8 +1952,8 @@ impl SimulatedServoPlant {
                 / inertia;
 
             // UVC catch-step shifts Center of Pressure `(act_foot_dx, act_foot_dy)` under leaning torso
-            let k_cop_pitch = 8.0_f32;
-            let k_cop_roll = 22.0_f32;
+            let k_cop_pitch = 4.2_f32;
+            let k_cop_roll = 11.5_f32;
             let cop_restore_pitch = -(self.act_foot_dx / h_com) * k_cop_pitch;
             let cop_restore_roll = -(self.act_foot_dy / h_com) * k_cop_roll;
 
@@ -5951,7 +5962,8 @@ mod tests {
             last.imu.yaw_rad
         );
 
-        // Now stand still and command forward torso lean -> waist/hip lean activates safely with no fall.
+        // Release turn input while keeping walk_enabled=true -> must settle quietly
+        // into ReadyWatch without marching in place, then crouch smoothly via height_offset.
         for _ in 0..240 {
             let cmd = HostToMcu {
                 seq,
@@ -5959,9 +5971,9 @@ mod tests {
                 torque_mask: (1u64 << 28) - 1,
                 speed_limit_pct: 100,
                 walk: WalkCmd {
-                    walk_enabled: false,
+                    walk_enabled: true,
                     balance_enabled: true,
-                    lean_pitch: 0.75,
+                    height_offset: -0.90,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -5971,12 +5983,23 @@ mod tests {
         }
         assert!(
             !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
-            "cooperative forward lean must not trip fall cutoff"
+            "dynamic crouch must not trip fall cutoff"
+        );
+        assert_eq!(
+            last.balance.uvc_phase,
+            rk_proto::uvc_phase::READY_WATCH,
+            "idle standing with walk_enabled=true must settle into quiet ReadyWatch without marching (pitch={:.4}, roll={:.4}, dcm={:?}, margin={:.4}, mask={:#b}, h={:.4})",
+            last.imu.pitch_rad,
+            last.imu.roll_rad,
+            last.estimator.dcm_xy_m,
+            last.estimator.foot_margin_m,
+            last.estimator.contact_mask,
+            last.balance.hip_height_m,
         );
         assert!(
-            last.measured_rad[16] > 0.05_f32,
-            "forward lean should tilt waist_pitch forward (got {:.3} rad)",
-            last.measured_rad[16]
+            last.balance.hip_height_m < 0.165_f32,
+            "height_offset=-0.90 must crouch hip height below 165 mm (got {:.4} m)",
+            last.balance.hip_height_m
         );
     }
 }

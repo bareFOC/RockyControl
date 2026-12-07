@@ -365,9 +365,10 @@ impl KinematicEstimator {
 
         // 5. Support polygon margin against 7 cm foot (±2.8 cm usable sagittal ankle margin).
         let usable_margin = gains.foot_margin_m.clamp(0.010_f32, foot_half);
+        let hip_half_spacing = profile.leg_geometry.half_hip_spacing;
         let lat_margin = if contact_mask == 0b11 {
-            // Double support widens lateral polygon across both hips
-            usable_margin * 2.4_f32
+            // Double support spans both feet across the hips (half_hip_spacing + usable_margin)
+            (hip_half_spacing + usable_margin).max(usable_margin * 2.4_f32)
         } else {
             usable_margin
         };
@@ -378,7 +379,6 @@ impl KinematicEstimator {
         // Standing balance keeps the strict support-foot margin so a shove is
         // still reported as a breach.
         let next_step_reach = profile.leg_geometry.max_swing_dx;
-        let hip_half_spacing = profile.leg_geometry.half_hip_spacing;
         let (sag_remaining, lat_remaining) = if walk_enabled {
             let mid_dcm_x = self.com_mid_pos[lat_idx] + self.com_mid_vel[lat_idx] * inv_omega;
             let mid_dcm_z = self.com_mid_pos[sag_idx] + self.com_mid_vel[sag_idx] * inv_omega;
