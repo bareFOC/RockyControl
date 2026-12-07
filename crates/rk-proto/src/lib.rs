@@ -78,7 +78,9 @@ pub const MAX_COBS_FRAME_BYTES: usize = 1024;
 /// v7 widens `MAX_JOINTS` to 36 and `torque_mask` to `u64` for 28-DoF humanoid profiles.
 /// v8 adds runtime tuning `ConfigCmd` variants (`SetUvcGait`, `SetActuatorLimits`, `SetImpactConfig`).
 /// v9 adds `uvc_phase::WALKING` and natural human-like gait parameters on [`UvcGaitConfig`].
-pub const PROTOCOL_VERSION: u16 = 9;
+/// v10 adds [`LocomotionMode`] (`Walk`, `Crouch`, `Crawl`, `Jog`), [`SurfacePreset`],
+/// `uvc_phase::CRAWLING`, and per-foot slip/friction telemetry gated by `estimator_valid::SLIP`.
+pub const PROTOCOL_VERSION: u16 = 10;
 pub const MODEL_CHUNK_BYTES: usize = 256;
 pub const MAX_MODEL_NAME_BYTES: usize = 32;
 pub const MAX_MODEL_COBS_FRAME_BYTES: usize = 384;
@@ -142,6 +144,9 @@ pub mod estimator_valid {
     /// kernel falls back to the UVC gait-phase-derived support mask and reports
     /// no GRF, so hardware without a contact sensor stays bit-identical.
     pub const CONTACT_SENSED: u32 = 1 << 9;
+    /// Per-foot Coulomb slip velocity, spin slip, and friction utilization channels on
+    /// [`EstimatorTelemetry`] are live (simulator-enriched; zero on hardware without foot slip sensors).
+    pub const SLIP: u32 = 1 << 10;
 }
 
 #[repr(u8)]
@@ -349,6 +354,80 @@ bitflags! {
 /// at 1.55 Hz) and shared as the single source of truth across control, sim, and UI.
 pub const WALK_SPEED_SCALE_M_S: f32 = 0.30_f32;
 
+/// Selectable locomotion posture and gait regime shared across MCU firmware, simulator, and UI.
+#[repr(u8)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LocomotionMode {
+    /// Standard upright bipedal walking with full-height stance and natural pendulum arm swing.
+    #[default]
+    Walk = 0,
+    /// Low-CoG athletic/stealth crouch-walk with wide stance and high traction stability.
+    Crouch = 1,
+    /// Prone army low-crawl with alternating forearm pull and contralateral frog-kick leg push.
+    Crawl = 2,
+    /// Faster-cadence athletic jog with forward torso lean and brisker pendulum arm pump.
+    Jog = 3,
+}
+
+impl LocomotionMode {
+    pub const ALL: [Self; 4] = [Self::Walk, Self::Crouch, Self::Crawl, Self::Jog];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Walk => "Walk",
+            Self::Crouch => "Crouch",
+            Self::Crawl => "Crawl",
+            Self::Jog => "Jog",
+        }
+    }
+
+    pub const fn is_crawl(self) -> bool {
+        matches!(self, Self::Crawl)
+    }
+}
+
+/// Real-world floor/sole Coulomb friction presets for simulator testing.
+#[repr(u8)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SurfacePreset {
+    /// Rubber sole on competition mat (`mu = 0.75`).
+    #[default]
+    Mat = 0,
+    /// Printed PLA / smooth sole on desk or laminate floor (`mu = 0.35`).
+    Desk = 1,
+    /// Low-traction slippery surface / ice (`mu = 0.12`).
+    Ice = 2,
+}
+
+impl SurfacePreset {
+    pub const ALL: [Self; 3] = [Self::Mat, Self::Desk, Self::Ice];
+
+    pub const fn friction_mu(self) -> f32 {
+        match self {
+            Self::Mat => 0.75,
+            Self::Desk => 0.35,
+            Self::Ice => 0.12,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mat => "Mat",
+            Self::Desk => "Desk",
+            Self::Ice => "Ice",
+        }
+    }
+
+    pub fn from_mu(mu: f32) -> Option<Self> {
+        for preset in Self::ALL {
+            if (mu - preset.friction_mu()).abs() < 0.02 {
+                return Some(preset);
+            }
+        }
+        None
+    }
+}
+
 /// High-level locomotion & upper-body vertical balance command streamed to the MCU.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct WalkCmd {
@@ -365,6 +444,9 @@ pub struct WalkCmd {
     /// `0.0` holds nominal stance height, `-1.0` crouches to deep athletic squat).
     #[serde(default)]
     pub height_offset: f32,
+    /// Active locomotion posture/gait mode (`Walk`, `Crouch`, `Crawl`, `Jog`).
+    #[serde(default)]
+    pub locomotion_mode: LocomotionMode,
     /// Combat crouch depth in `[0.0, 1.0]`.
     pub stance_crouch: f32,
     /// Swing foot lift scale in `[0.1, 1.0]`.
@@ -388,6 +470,7 @@ impl Default for WalkCmd {
             vy: 0.0,
             yaw_rate: 0.0,
             height_offset: 0.0,
+            locomotion_mode: LocomotionMode::Walk,
             stance_crouch: 0.12,
             step_height: 0.55,
             cadence_hz: 1.55,
@@ -543,6 +626,7 @@ pub mod uvc_phase {
     pub const RECOVERY_SETTLE: u8 = 7;
     pub const FALL_TUCK: u8 = 8;
     pub const WALKING: u8 = 9;
+    pub const CRAWLING: u8 = 10;
 
     pub const fn label(phase: u8) -> &'static str {
         match phase {
@@ -556,6 +640,7 @@ pub mod uvc_phase {
             RECOVERY_SETTLE => "RECOVER",
             FALL_TUCK => "TUCK",
             WALKING => "WALK",
+            CRAWLING => "CRAWL",
             _ => "UNKNOWN",
         }
     }
@@ -608,6 +693,9 @@ pub struct BalanceTelemetry {
     /// Plant-derived CoM velocity in the ground frame `[vx, vy, vz]` in m/s.
     /// Valid only when `valid_mask & estimator_valid::WORLD != 0`.
     pub world_vel_m_s: [f32; 3],
+    /// Active locomotion mode reported by the MCU control kernel.
+    #[serde(default)]
+    pub locomotion_mode: LocomotionMode,
 }
 
 /// Runtime-configurable UVC gait, swing clearance, natural foot-roll, and upper-body assist parameters.
@@ -795,6 +883,20 @@ pub struct EstimatorTelemetry {
     pub contact_mask: u8,
     /// True while pre-fall *ukemi* torque relaxation is actively softening joint ceilings.
     pub ukemi_active: bool,
+    /// Simulator-enriched left sole slip velocity `[vx_right, vz_fwd]` in body-aligned ground frame (m/s).
+    /// Valid only when `valid_mask & estimator_valid::SLIP != 0`.
+    pub slip_vel_left_xz: [f32; 2],
+    /// Simulator-enriched right sole slip velocity `[vx_right, vz_fwd]` in body-aligned ground frame (m/s).
+    /// Valid only when `valid_mask & estimator_valid::SLIP != 0`.
+    pub slip_vel_right_xz: [f32; 2],
+    /// Simulator-enriched left sole rotational spin slip rate (rad/s).
+    pub spin_slip_left_rad_s: f32,
+    /// Simulator-enriched right sole rotational spin slip rate (rad/s).
+    pub spin_slip_right_rad_s: f32,
+    /// Normalized ellipsoidal Coulomb friction cone utilization for left sole (`0.0..=1.0+`).
+    pub friction_util_left: f32,
+    /// Normalized ellipsoidal Coulomb friction cone utilization for right sole (`0.0..=1.0+`).
+    pub friction_util_right: f32,
     /// Explicit channel validity bitmask (`estimator_valid::*`).
     pub valid_mask: u32,
 }
@@ -811,6 +913,12 @@ impl Default for EstimatorTelemetry {
             grf_right_n: 0.0,
             contact_mask: 0b11,
             ukemi_active: false,
+            slip_vel_left_xz: [0.0; 2],
+            slip_vel_right_xz: [0.0; 2],
+            spin_slip_left_rad_s: 0.0,
+            spin_slip_right_rad_s: 0.0,
+            friction_util_left: 0.0,
+            friction_util_right: 0.0,
             valid_mask: 0,
         }
     }
@@ -1462,6 +1570,7 @@ mod tests {
                 vy: -0.25,
                 yaw_rate: 0.4,
                 height_offset: -0.35,
+                locomotion_mode: LocomotionMode::Crawl,
                 stance_crouch: 0.35,
                 step_height: 0.6,
                 cadence_hz: 1.7,
@@ -1530,6 +1639,7 @@ mod tests {
                 impact_magnitude_nm: 0.0,
                 world_pos_m: [0.02, 0.24, 1.10],
                 world_vel_m_s: [0.0, 0.0, 0.18],
+                locomotion_mode: LocomotionMode::Walk,
             },
             estimator: EstimatorTelemetry {
                 com_pos_m: [0.004, 0.245, 0.011],
@@ -1541,9 +1651,16 @@ mod tests {
                 grf_right_n: 0.0,
                 contact_mask: 0b11,
                 ukemi_active: false,
+                slip_vel_left_xz: [0.01, -0.02],
+                slip_vel_right_xz: [0.0, 0.0],
+                spin_slip_left_rad_s: 0.15,
+                spin_slip_right_rad_s: 0.0,
+                friction_util_left: 0.85,
+                friction_util_right: 0.32,
                 valid_mask: estimator_valid::COM
                     | estimator_valid::DCM
-                    | estimator_valid::LSM6DSV_OK,
+                    | estimator_valid::LSM6DSV_OK
+                    | estimator_valid::SLIP,
             },
             rx_crc_errors: 2,
             rx_version_mismatches: 1,

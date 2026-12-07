@@ -35,9 +35,9 @@ pub use impact::{
 };
 use rk_proto::{
     BalanceGains, BalanceTelemetry, ConfigCmd, ControlMode, FaultFlags, HostToMcu,
-    ImpactWireConfig, ImuState, JointCommandMode, MAX_JOINTS, McuToHost, PROTOCOL_VERSION,
-    RunningConfig, UvcGaitConfig, WATCHDOG_TIMEOUT_MS, WalkCmd, classify_fall, estimator_valid,
-    fall_orientation, uvc_phase,
+    ImpactWireConfig, ImuState, JointCommandMode, LocomotionMode, MAX_JOINTS, McuToHost,
+    PROTOCOL_VERSION, RunningConfig, UvcGaitConfig, WATCHDOG_TIMEOUT_MS, WalkCmd, classify_fall,
+    estimator_valid, fall_orientation, uvc_phase,
 };
 use serde::{Deserialize, Serialize};
 pub use slip::{FlightDetector, SlipConfig, SlipController, SlipInputs, SlipOutput, SlipPhase};
@@ -846,15 +846,19 @@ impl DirectServoKernel {
 
         if self.active_mode == ControlMode::Drive && humanoid_legs_available {
             let walk = self.last_walk_cmd;
+            let crawl_active =
+                walk.locomotion_mode == LocomotionMode::Crawl || self.uvc.is_crawl_active();
             let uvc_engaged = walk.balance_enabled
                 || walk.walk_enabled
+                || crawl_active
                 || walk.height_offset.abs() > 0.02_f32;
-            let tilt_exceeded = pelvis_imu
-                .pitch_rad
-                .abs()
-                .max(pelvis_imu.roll_rad.abs())
-                >= self.balance_gains.fall_cutoff_rad
-                || max_tilt >= self.balance_gains.fall_cutoff_rad;
+            let tilt_exceeded = !crawl_active
+                && (pelvis_imu
+                    .pitch_rad
+                    .abs()
+                    .max(pelvis_imu.roll_rad.abs())
+                    >= self.balance_gains.fall_cutoff_rad
+                    || max_tilt >= self.balance_gains.fall_cutoff_rad);
 
             if uvc_engaged || tilt_exceeded || self.uvc.phase() == UvcPhase::FallTuck {
                 let uvc_out = self.uvc.step_with_dcm(
@@ -926,8 +930,10 @@ impl DirectServoKernel {
                     add_delta(&mut desired_rad, ji.waist_roll, uvc_out.waist_roll);
                     add_delta(&mut desired_rad, ji.l_shoulder_pitch, uvc_out.l_shoulder_pitch_delta);
                     add_delta(&mut desired_rad, ji.l_shoulder_roll, uvc_out.l_shoulder_roll_delta);
+                    add_delta(&mut desired_rad, ji.l_shoulder_yaw, uvc_out.l_shoulder_yaw_delta);
                     add_delta(&mut desired_rad, ji.r_shoulder_pitch, uvc_out.r_shoulder_pitch_delta);
                     add_delta(&mut desired_rad, ji.r_shoulder_roll, uvc_out.r_shoulder_roll_delta);
+                    add_delta(&mut desired_rad, ji.r_shoulder_yaw, uvc_out.r_shoulder_yaw_delta);
                     add_delta(&mut desired_rad, ji.l_elbow_pitch, uvc_out.l_elbow_pitch_delta);
                     add_delta(&mut desired_rad, ji.r_elbow_pitch, uvc_out.r_elbow_pitch_delta);
                     add_delta(&mut desired_rad, ji.head_yaw, uvc_out.head_yaw);
@@ -953,6 +959,7 @@ impl DirectServoKernel {
                     // Filled in by the impact stage below (after torque control).
                     impact_detected: false,
                     impact_magnitude_nm: 0.0,
+                    locomotion_mode: walk.locomotion_mode,
                     // World-frame position/velocity are published by the plant
                     // backend (rk-sim), not by the hardware-agnostic kernel.
                     ..Default::default()

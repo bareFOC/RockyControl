@@ -149,6 +149,7 @@ impl KinematicEstimator {
                 contact_mask: 0b11,
                 ukemi_active: false,
                 valid_mask: 0,
+                ..Default::default()
             },
         }
     }
@@ -454,6 +455,7 @@ impl KinematicEstimator {
             contact_mask,
             ukemi_active,
             valid_mask,
+            ..Default::default()
         };
         self.last_telemetry = telemetry;
 
