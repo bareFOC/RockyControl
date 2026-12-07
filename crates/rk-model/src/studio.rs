@@ -673,7 +673,7 @@ pub struct StudioModel {
 impl StudioModel {
     pub fn new_default() -> Self {
         let bundle = AssetBundle::bundled_humanoid();
-        let rig = KinematicRig::from_urdf_xml(&bundle.urdf_xml)
+        let rig = KinematicRig::from_bundle(&bundle)
             .expect("bundled humanoid.urdf must be valid");
         let calibration = rig.default_calibration();
         let default_pose = rig.default_pose();
@@ -766,7 +766,7 @@ impl StudioModel {
     }
 
     pub fn load_bundle(&mut self, bundle: AssetBundle) -> Result<(), String> {
-        let rig = KinematicRig::from_urdf_xml(&bundle.urdf_xml)?;
+        let rig = KinematicRig::from_bundle(&bundle)?;
         let default_pose = rig.default_pose();
         self.requested_mode = ControlMode::Teach;
         self.playback = None;

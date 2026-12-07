@@ -1,9 +1,9 @@
 //! Single-row Robo-One Competition HUD Bar shared across Home Dashboard and Control Screen.
 //!
 //! Keeps competition piloting sharp and legible:
-//! - Left: `< Home`, wordmark, segmented `Teach | Drive` authority toggle, and unboxed tabular
+//! - Left: `< Back`, wordmark, segmented `Teach | Drive` authority toggle, and unboxed tabular
 //!   gait phase / heading / battery voltage / foot-load / control-rate readouts
-//! - Right: `Rear | Front` quick-view snap, `Tools` collapsible drawer button (with fault/playback dot),
+//! - Right: `Tools` collapsible drawer button (with fault/playback dot),
 //!   and always-pinned high-visibility `E-STOP` (+ `Reset` when active)
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2, pos2};
@@ -25,16 +25,16 @@ impl RockyStudioApp {
             // Left Zone: Navigation + Wordmark + Authority Toggle + Tabular Match Readout
             if self.active_screen == AppScreen::Control {
                 let back_btn = egui::Button::new(
-                    RichText::new("< Home")
+                    RichText::new("< Back")
                         .strong()
                         .size(13.0)
                         .color(theme::INK_PRIMARY),
                 )
                 .fill(theme::BG_SUBTLE)
                 .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                .min_size(Vec2::new(74.0, m.authority_btn_height))
+                .min_size(Vec2::new(72.0, m.authority_btn_height))
                 .corner_radius(CornerRadius::same(8));
-                if ui.add(back_btn).clicked() {
+                if ui.add(back_btn).on_hover_text("Back to dashboard").clicked() {
                     self.active_screen = AppScreen::Dashboard;
                     self.viewport
                         .apply_preset_for_rig(rk_viewport::CameraPreset::Front, &self.model.rig);
@@ -204,7 +204,7 @@ impl RockyStudioApp {
                 }
             }
 
-            // Right Zone: Always-pinned E-STOP (+ Reset), Tools Drawer toggle, Front Lock toggle
+            // Right Zone: Always-pinned E-STOP (+ Reset) and Tools Drawer toggle
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
 
@@ -252,7 +252,7 @@ impl RockyStudioApp {
                     }
                 }
 
-                // Control Screen quick toggles: Tools Drawer + Front Lock
+                // Control Screen quick toggle: Tools Drawer
                 if self.connected && self.active_screen == AppScreen::Control {
                     let drawer_open = self.active_tool.is_some();
                     let has_fault =
@@ -306,77 +306,6 @@ impl RockyStudioApp {
                         } else {
                             self.active_tool = Some(self.last_tool);
                         }
-                    }
-
-                    if !is_portrait {
-                        let is_rear = self.viewport.orbit.yaw_rad.abs() > std::f32::consts::FRAC_PI_2;
-                        egui::Frame::new()
-                            .fill(theme::BG_SUBTLE)
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::same(3))
-                            .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                let seg_h = (m.authority_btn_height - 6.0).max(32.0);
-
-                                let front_btn = egui::Button::new(
-                                    RichText::new("Front")
-                                        .strong()
-                                        .size(12.0)
-                                        .color(if !is_rear {
-                                            theme::ACCENT_PRIMARY_DARK
-                                        } else {
-                                            theme::INK_SECONDARY
-                                        }),
-                                )
-                                .fill(if !is_rear {
-                                    theme::ACCENT_PRIMARY_SOFT
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(48.0, seg_h))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui
-                                    .add(front_btn)
-                                    .on_hover_text("Snap view facing Rocky's front (+Z) — drag viewport freely to rotate")
-                                    .clicked()
-                                {
-                                    self.viewport.apply_preset_for_rig(
-                                        rk_viewport::CameraPreset::Front,
-                                        &self.model.rig,
-                                    );
-                                }
-
-                                let rear_btn = egui::Button::new(
-                                    RichText::new("Rear")
-                                        .strong()
-                                        .size(12.0)
-                                        .color(if is_rear {
-                                            theme::ACCENT_PRIMARY_DARK
-                                        } else {
-                                            theme::INK_SECONDARY
-                                        }),
-                                )
-                                .fill(if is_rear {
-                                    theme::ACCENT_PRIMARY_SOFT
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(48.0, seg_h))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui
-                                    .add(rear_btn)
-                                    .on_hover_text("Snap behind-the-robot game view — drag viewport freely to rotate")
-                                    .clicked()
-                                {
-                                    self.viewport.apply_preset_for_rig(
-                                        rk_viewport::CameraPreset::Back,
-                                        &self.model.rig,
-                                    );
-                                }
-                            });
                     }
                 }
 

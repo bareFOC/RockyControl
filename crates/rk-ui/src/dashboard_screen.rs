@@ -397,7 +397,6 @@ impl RockyStudioApp {
                                 && telem.active_mode == ControlMode::Drive,
                             estop_active: self.model.is_estop_active(),
                             hud_blocked: true,
-                            show_view_cube: false,
                             show_protractor: false,
                             interactive_drag: false,
                             imu_available: telem.imu.available,
@@ -407,6 +406,7 @@ impl RockyStudioApp {
                                 || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
                                     && telem.imu.available),
                             world_offset: telem.world_offset(),
+                            world_yaw_rad: telem.imu.yaw_rad,
                         };
                         let _ = self.viewport.show(
                             &mut child,

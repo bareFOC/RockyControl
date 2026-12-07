@@ -226,28 +226,7 @@ impl OrbitState {
         self.animate_to_yaw(target_yaw);
     }
 
-    /// Smoothly rotates camera horizontally to face `eye_dir` while preserving upright world `+Y`.
-    pub fn animate_to_dir_up(&mut self, eye_dir: Vector3<f32>, _up_hint: Vector3<f32>) {
-        let horiz = eye_dir.x.hypot(eye_dir.z);
-        let target_yaw = if horiz > 1e-4 {
-            eye_dir.x.atan2(eye_dir.z)
-        } else {
-            HOME_YAW_RAD
-        };
-        self.animate_to_yaw(target_yaw);
-    }
-
-    /// Smoothly animates back to the default Front-Right upright isometric view.
-    pub fn animate_home(&mut self) {
-        self.animate_to_yaw(HOME_YAW_RAD);
-    }
-
-    /// Camera roll is disabled in single-axis upright turntable mode so gravity/top always stays level.
-    pub fn animate_roll(&mut self, _delta_rad: f32) {
-        self.orientation = turntable_orientation_with_pitch(self.yaw_rad, self.pitch_rad);
-    }
-
-    /// Advances any active smooth ViewCube horizontal transition; returns `true` while animating.
+    /// Advances any active smooth horizontal rotation transition; returns `true` while animating.
     pub fn advance(&mut self, dt_sec: f32) -> bool {
         let Some(mut tr) = self.transition.take() else {
             return false;
@@ -361,10 +340,6 @@ mod tests {
             "world +Y must always remain upright on screen"
         );
         assert!(orbit.yaw_rad.abs() > 0.5, "horizontal drag must rotate yaw around +Y");
-
-        // Roll attempts must be ignored so horizon never tilts
-        orbit.animate_roll(FRAC_PI_2);
-        assert!(orbit.right_world().y.abs() < 1e-5);
 
         // 180-degree Front -> Back transition must orbit horizontally, never tipping over top pole
         orbit.apply_preset(CameraPreset::Front);

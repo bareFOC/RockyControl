@@ -272,8 +272,6 @@ pub struct RockyStudioApp {
     pub active_tool: Option<ControlTool>,
     /// Last opened workbench tab so toggling the top-bar Tools button re-opens the user's tab.
     pub last_tool: ControlTool,
-    /// Whether the interactive 26-region 3D ViewCube is displayed in the top-right corner.
-    pub show_view_cube: bool,
     /// Opt-in translucent cyan target pose ghost overlay (off by default in Game Control).
     pub show_target_ghost: bool,
     pub(crate) action_category_filter: ActionCategoryFilter,
@@ -372,7 +370,6 @@ impl RockyStudioApp {
             active_screen: AppScreen::Dashboard,
             active_tool: None,
             last_tool: ControlTool::Tune,
-            show_view_cube: true,
             show_target_ghost: false,
             action_category_filter: ActionCategoryFilter::All,
             push_strength: PushStrength::Shove,
@@ -653,7 +650,7 @@ impl RockyStudioApp {
             self.model.selected_joint = picked_idx;
             if let Some(j) = self.model.rig.joints.get(picked_idx) {
                 self.model.status_message = format!(
-                    "Selected #{:02} {} ({}) — drag robot to pose, or drag empty space / ViewCube to rotate view.",
+                    "Selected #{:02} {} ({}) — drag robot to pose, or drag empty space to rotate view.",
                     picked_idx, j.label, j.name
                 );
             }
@@ -1416,6 +1413,7 @@ impl RockyStudioApp {
         } else if has_height_input && !self.model.is_estop_active() {
             // Momentary stand-tall / crouch works while standing still without forcing steps.
             self.mcp.mcp_walk_override = None;
+            self.model.walk_cmd.walk_enabled = false;
             if self.model.requested_mode == ControlMode::Teach {
                 self.model.set_authority_mode(ControlMode::Drive);
             }
@@ -1426,6 +1424,7 @@ impl RockyStudioApp {
         } else if let Some((vx, vy, yaw, enabled)) = self.mcp.mcp_walk_override {
             if self.model.is_estop_active() || !self.mcp.policy.drive_armed {
                 self.mcp.mcp_walk_override = None;
+                self.model.walk_cmd.walk_enabled = false;
                 self.model.walk_cmd.vx = 0.0;
                 self.model.walk_cmd.vy = 0.0;
                 self.model.walk_cmd.yaw_rate = 0.0;
@@ -1438,6 +1437,7 @@ impl RockyStudioApp {
                 self.model.walk_cmd.walk_enabled = enabled;
             }
         } else {
+            self.model.walk_cmd.walk_enabled = false;
             self.model.walk_cmd.vx = total_vx;
             self.model.walk_cmd.vy = total_vy;
             self.model.walk_cmd.yaw_rate = total_yaw;
@@ -1473,12 +1473,12 @@ impl RockyStudioApp {
                     let v = if val.abs() > 0.14 { val } else { 0.0 };
                     self.last_gamepad_event = format!("Axis {:?} = {:.2}", axis, v);
                     match axis {
-                        // Left stick: Turn (X) + Standing Height / Crouch (Y)
-                        gilrs::Axis::LeftStickX => self.gamepad_yaw = -v,
+                        // Left stick: Lateral Strafe (X) + Standing Height / Crouch (Y)
+                        gilrs::Axis::LeftStickX => self.gamepad_vy = -v,
                         gilrs::Axis::LeftStickY => self.gamepad_height = v,
-                        // Right stick: Walk Fwd/Back (Y) + Lateral Strafe (X)
+                        // Right stick: Walk Fwd/Back (Y) + Turn / Yaw (X)
                         gilrs::Axis::RightStickY => self.gamepad_vx = v,
-                        gilrs::Axis::RightStickX => self.gamepad_vy = -v,
+                        gilrs::Axis::RightStickX => self.gamepad_yaw = -v,
                         _ => {}
                     }
                 }

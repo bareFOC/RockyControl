@@ -3,15 +3,14 @@
 //! Opens immediately after connecting to the robot in **Game Control Mode** (`active_tool = None`):
 //! - Full-bleed daylight 3D Robo-One arena where the robot stays centered and torso-aligned to
 //!   Front (`+Z`) on the world grid while the floor grid scrolls underneath during walking and
-//!   dragging the viewport / ViewCube freely rotates the entire grid + robot 360° horizontally
+//!   dragging the viewport freely rotates the entire grid + robot 360° horizontally
 //! - Top-Left Arena Attitude & Balance card (`WALK`/`READY`/`CATCH`/`FALL`, pitch/roll bars,
 //!   Balance ON/OFF, Reset, Engage Drive)
-//! - Top-Right interactive 26-region ViewCube (always unobstructed when the drawer is closed)
 //! - Event-driven Top-Center Fall Recovery banner (appears only during a latched fall or recovery)
-//! - Bottom-Left Gamepad Left Stick (`TURN · HEIGHT`: horizontal yaw turn + vertical spring-back
-//!   standing height/crouch + `WALK`/`STAND` toggle + tabular readout)
-//! - Bottom-Right Gamepad Right Stick (`WALK / STRAFE`: vertical forward/back + horizontal lateral
-//!   strafe + tabular readout) with floating 2×3 Robo-One Combat Action Pad stacked directly above it
+//! - Bottom-Left Gamepad Left Stick (`HEIGHT · STRAFE`: vertical spring-back standing
+//!   height/crouch + horizontal lateral strafe + tabular readout)
+//! - Bottom-Right Gamepad Right Stick (`WALK · TURN`: vertical forward/back + horizontal yaw turn
+//!   + tabular readout) with floating 2×3 Robo-One Combat Action Pad stacked directly above it
 //! - Single unified collapsible **Tools Drawer** toggled from the Top HUD Bar with 5 tabs
 //!   (`Joints | Moves | Tune | Tele | Setup`) and overflow-safe responsive layout.
 
@@ -116,7 +115,6 @@ impl RockyStudioApp {
                 show_ghost,
                 estop_active: estop,
                 hud_blocked,
-                show_view_cube: self.show_view_cube && self.active_tool.is_none(),
                 show_protractor: self.active_tool == Some(ControlTool::Joints),
                 interactive_drag: !estop,
                 imu_available: telem.imu.available,
@@ -126,6 +124,7 @@ impl RockyStudioApp {
                     || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
                         && telem.imu.available),
                 world_offset: telem.world_offset(),
+                world_yaw_rad: telem.imu.yaw_rad,
             },
         );
         self.apply_viewport_interaction(&interaction);
@@ -218,8 +217,6 @@ impl RockyStudioApp {
         // ── Slot 0: Top-Left Arena Attitude & Balance Card ───────────────────
         let right_reserve = if drawer_open && !is_portrait {
             self.ui_metrics.side_sheet_width.min(vp_rect.width() - 24.0) + pad
-        } else if self.show_view_cube {
-            152.0
         } else {
             24.0
         };
@@ -381,7 +378,7 @@ impl RockyStudioApp {
             });
         self.viewport_hud_rects[0] = att_resp.response.rect.expand(3.0);
 
-        // ── Slot 4: Direct-Pose Drag Strip (Joints Mode only; Top-Right stays clear for ViewCube) ──
+        // ── Slot 4: Direct-Pose Drag Strip (Joints Mode only) ────────────────
         if self.active_tool == Some(ControlTool::Joints) && !self.fall_event_active {
             let strip_w = 248.0_f32.min((vp_rect.width() - pad * 2.0).max(196.0));
             let strip_pos = pos2(vp_rect.left() + pad, att_resp.response.rect.bottom() + 8.0);
@@ -573,7 +570,7 @@ impl RockyStudioApp {
                 .min((vp_rect.width() * 0.45 - pad).max(146.0));
             let pod_h = stick_diam + 74.0;
 
-            // ── Slot 2: Bottom-Left Thumbstick (Turn X + Height / Crouch Y) ─
+            // ── Slot 2: Bottom-Left Thumbstick (Height / Crouch Y + Strafe X) ─
             let left_area = Rect::from_min_size(
                 pos2(vp_rect.left() + pad, vp_rect.bottom() - pod_h - pad),
                 vec2(pod_w, pod_h),
@@ -591,38 +588,11 @@ impl RockyStudioApp {
                     ui.set_width(inner_w);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("TURN · HEIGHT")
+                            RichText::new("HEIGHT · STRAFE")
                                 .strong()
                                 .size(11.0)
                                 .color(theme::INK_SECONDARY),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let walking = self.model.walk_cmd.walk_enabled;
-                            let w_btn = theme::segmented_button(
-                                if walking { "WALK" } else { "STAND" },
-                                walking,
-                                theme::ACCENT_NOMINAL,
-                                Vec2::new(56.0, 24.0),
-                            );
-                            if ui
-                                .add(w_btn)
-                                .on_hover_text("Toggle stepping gait on/off")
-                                .clicked()
-                            {
-                                if !walking
-                                    && self.model.requested_mode == ControlMode::Teach
-                                    && !self.model.is_estop_active()
-                                {
-                                    self.model.set_authority_mode(ControlMode::Drive);
-                                }
-                                self.model.walk_cmd.walk_enabled = !walking;
-                                if !self.model.walk_cmd.walk_enabled {
-                                    self.pad_vx = 0.0;
-                                    self.pad_vy = 0.0;
-                                    self.pad_yaw = 0.0;
-                                }
-                            }
-                        });
                     });
 
                     ui.add_space(5.0);
@@ -640,9 +610,9 @@ impl RockyStudioApp {
                                 } else {
                                     delta
                                 };
-                                self.pad_yaw = (-clamped.x / radius).clamp(-1.0, 1.0);
+                                self.pad_vy = (-clamped.x / radius).clamp(-1.0, 1.0);
                                 self.pad_height = (-clamped.y / radius).clamp(-1.0, 1.0);
-                                if self.pad_yaw.abs() > 0.12 && !self.model.walk_cmd.walk_enabled {
+                                if self.pad_vy.abs() > 0.12 && !self.model.walk_cmd.walk_enabled {
                                     self.model.walk_cmd.walk_enabled = true;
                                 }
                                 if self.model.requested_mode == ControlMode::Teach
@@ -652,25 +622,25 @@ impl RockyStudioApp {
                                 }
                             }
                         } else {
-                            self.pad_yaw = 0.0;
+                            self.pad_vy = 0.0;
                             self.pad_height = 0.0;
                         }
 
                         let height_active = self.model.walk_cmd.height_offset.abs() > 0.05;
-                        let yaw_active = self.model.walk_cmd.yaw_rate.abs() > 0.05;
+                        let strafe_active = self.model.walk_cmd.vy.abs() > 0.05;
                         paint_game_joystick(
                             ui.painter(),
                             center,
                             radius,
-                            -self.model.walk_cmd.yaw_rate,
+                            -self.model.walk_cmd.vy,
                             self.model.walk_cmd.height_offset,
-                            stick_resp.dragged() || height_active || yaw_active,
-                            if height_active && !yaw_active {
+                            stick_resp.dragged() || height_active || strafe_active,
+                            if height_active && !strafe_active {
                                 theme::ACCENT_DRIVE
                             } else {
                                 theme::ACCENT_PRIMARY
                             },
-                            ["▲", "▼", "↺", "↻"],
+                            ["▲", "▼", "◄", "►"],
                         );
                     });
 
@@ -682,9 +652,9 @@ impl RockyStudioApp {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "YAW {:+.2} · HGT {:+.0}mm",
-                                self.model.walk_cmd.yaw_rate,
-                                delta_mm
+                                "HGT {:+.0}mm · STR {:+.2}",
+                                delta_mm,
+                                self.model.walk_cmd.vy
                             ))
                             .monospace()
                             .size(10.5)
@@ -694,7 +664,7 @@ impl RockyStudioApp {
                 });
             self.viewport_hud_rects[2] = left_resp.response.rect.expand(3.0);
 
-            // ── Slot 3: Bottom-Right Thumbstick (Walk Fwd/Back Y + Strafe X) ─
+            // ── Slot 3: Bottom-Right Thumbstick (Walk Fwd/Back Y + Turn X) ───
             // Hidden cleanly whenever the right-side Landscape Tools Drawer is open.
             let avail_right_w = vp_rect.width() - pod_w - pad * 3.0;
             if !drawer_open && avail_right_w >= pod_w {
@@ -718,7 +688,7 @@ impl RockyStudioApp {
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("WALK · STRAFE")
+                                RichText::new("WALK · TURN")
                                     .strong()
                                     .size(11.0)
                                     .color(theme::INK_SECONDARY),
@@ -755,7 +725,7 @@ impl RockyStudioApp {
                                         delta
                                     };
                                     self.pad_vx = (-clamped.y / radius).clamp(-1.0, 1.0);
-                                    self.pad_vy = (-clamped.x / radius).clamp(-1.0, 1.0);
+                                    self.pad_yaw = (-clamped.x / radius).clamp(-1.0, 1.0);
                                     if !self.model.walk_cmd.walk_enabled {
                                         self.model.walk_cmd.walk_enabled = true;
                                     }
@@ -767,18 +737,20 @@ impl RockyStudioApp {
                                 }
                             } else {
                                 self.pad_vx = 0.0;
-                                self.pad_vy = 0.0;
+                                self.pad_yaw = 0.0;
                             }
 
+                            let drive_active = self.model.walk_cmd.vx.abs() > 0.05
+                                || self.model.walk_cmd.yaw_rate.abs() > 0.05;
                             paint_game_joystick(
                                 ui.painter(),
                                 center,
                                 radius,
-                                -self.model.walk_cmd.vy,
+                                -self.model.walk_cmd.yaw_rate,
                                 self.model.walk_cmd.vx,
-                                stick_resp.dragged() || self.model.walk_cmd.walk_enabled,
+                                stick_resp.dragged() || drive_active,
                                 theme::ACCENT_PRIMARY,
-                                ["▲", "▼", "◄", "►"],
+                                ["▲", "▼", "↺", "↻"],
                             );
                         });
 
@@ -786,8 +758,8 @@ impl RockyStudioApp {
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "FWD {:+.2} · STR {:+.2}",
-                                    self.model.walk_cmd.vx, self.model.walk_cmd.vy
+                                    "FWD {:+.2} · YAW {:+.2}",
+                                    self.model.walk_cmd.vx, self.model.walk_cmd.yaw_rate
                                 ))
                                 .monospace()
                                 .size(10.5)
@@ -798,21 +770,16 @@ impl RockyStudioApp {
                 self.viewport_hud_rects[3] = right_resp.response.rect.expand(3.0);
 
                 // ── Slot 6: Floating Combat Action Pad (Stacked Above Right Stick) ──
-                let view_cube_bottom = vp_rect.top()
-                    + if self.show_view_cube {
-                        if compact_vp { 122.0 } else { 142.0 }
-                    } else {
-                        pad
-                    };
+                let combat_top = vp_rect.top() + pad;
                 let combat_bottom = right_resp.response.rect.top() - 8.0;
-                let avail_combat_h = combat_bottom - view_cube_bottom;
+                let avail_combat_h = combat_bottom - combat_top;
                 if avail_combat_h >= 122.0 {
                     let combat_w = (pod_w.max(216.0))
                         .min((vp_rect.width() - pod_w - pad * 3.0).max(196.0))
                         .min(256.0);
                     let btn_h = if avail_combat_h >= 164.0 { 36.0 } else { 29.0 };
                     let combat_area = Rect::from_min_max(
-                        pos2(vp_rect.right() - combat_w - pad, view_cube_bottom),
+                        pos2(vp_rect.right() - combat_w - pad, combat_top),
                         pos2(vp_rect.right() - pad, combat_bottom),
                     );
                     let mut moves_ui = ui.new_child(
@@ -2043,7 +2010,6 @@ impl RockyStudioApp {
                 ui.checkbox(&mut self.viewport.show_grid, "Arena Floor");
                 ui.checkbox(&mut self.viewport.show_joint_markers, "Joint Markers");
                 ui.checkbox(&mut self.show_target_ghost, "Target Ghost");
-                ui.checkbox(&mut self.show_view_cube, "ViewCube");
                 if ui
                     .add(
                         egui::Button::new(

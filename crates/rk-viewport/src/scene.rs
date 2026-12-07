@@ -15,8 +15,13 @@ use three_d::{
 use crate::camera::OrbitState;
 
 pub(crate) const GRID_STEP_M: f32 = 0.02;
+pub(crate) const MAJOR_GRID_STEP_M: f32 = 0.20;
 const DOT_RADIUS_M: f32 = 0.0014;
+const MAJOR_DOT_RADIUS_M: f32 = 0.0022;
 const DOT_GRID_RADIUS_M: f32 = 1.24;
+const MAJOR_DOT_GRID_RADIUS_M: f32 = 1.14;
+const DOT_Y_M: f32 = 0.0011;
+const MAJOR_DOT_Y_M: f32 = 0.00128;
 
 /// Snapshot passed each frame into the `PaintCallback` to render the 3D scene.
 #[derive(Clone)]
@@ -40,6 +45,10 @@ pub struct ViewportFrameData {
     /// Used to scroll the tiled floor grid smoothly underneath the centered robot
     /// so walking and turning stay locked to world grid coordinates.
     pub world_offset: [f32; 3],
+    /// Live robot heading angle around world `+Y` (radians; positive = CCW / left turn).
+    /// Rotates the dotted floor grid and arena markings by `-world_yaw_rad` around `(0, 0, 0)`
+    /// beneath the robot-centered viewport so turning feels physically grounded.
+    pub world_yaw_rad: f32,
 }
 
 /// Computes the modulo-wrapped `(scroll_x, scroll_z)` translation applied to the
@@ -59,6 +68,30 @@ pub(crate) fn grid_scroll_xz(world_offset: [f32; 3], step: f32) -> (f32, f32) {
     (wrap(world_offset[0]), wrap(world_offset[2]))
 }
 
+/// Computes the world-to-viewport transform for the 2 cm dotted floor lattice:
+/// wraps world displacement modulo `step` in world XZ first, then rotates by
+/// `-world_yaw_rad` around the origin cross `(0, 0, 0)`.
+pub(crate) fn floor_grid_transform(world_offset: [f32; 3], world_yaw_rad: f32, step: f32) -> Mat4 {
+    let yaw = if world_yaw_rad.is_finite() {
+        world_yaw_rad
+    } else {
+        0.0
+    };
+    let (scroll_x, scroll_z) = grid_scroll_xz(world_offset, step);
+    Mat4::from_angle_y(radians(-yaw)) * Mat4::from_translation(vec3(scroll_x, 0.0, scroll_z))
+}
+
+/// Computes the world-to-viewport rotation for the origin crosshairs, stance rings,
+/// and North heading marker around the exact center of the cross `(0, 0, 0)`.
+pub(crate) fn arena_ring_transform(world_yaw_rad: f32) -> Mat4 {
+    let yaw = if world_yaw_rad.is_finite() {
+        world_yaw_rad
+    } else {
+        0.0
+    };
+    Mat4::from_angle_y(radians(-yaw))
+}
+
 struct SolidVisualItem {
     link_name: String,
     joint_index: Option<usize>,
@@ -73,8 +106,10 @@ pub(crate) struct SceneResources {
     td_ctx: Context,
     items: Vec<SolidVisualItem>,
     joint_markers: Vec<Gm<Mesh, ColorMaterial>>,
-    floor_grid: Vec<Gm<Mesh, ColorMaterial>>,
-    arena_rings: Vec<Gm<Mesh, ColorMaterial>>,
+    /// `(mesh, wrap_step_m)` layers for the 2 cm minor dots and 20 cm black locomotion dots.
+    floor_grid: Vec<(Gm<Mesh, ColorMaterial>, f32)>,
+    center_markers: Vec<Gm<Mesh, ColorMaterial>>,
+    outer_ring: Vec<Gm<Mesh, ColorMaterial>>,
     floor_plate: Gm<Mesh, PhysicalMaterial>,
     key_light: DirectionalLight,
     fill_light: DirectionalLight,
@@ -95,7 +130,7 @@ impl SceneResources {
 
         let items = build_visual_items(&td_ctx, rig, bundle);
         let joint_markers = build_joint_marker_pool(&td_ctx, MAX_JOINTS);
-        let (floor_grid, arena_rings) = build_floor_grid_and_rings(&td_ctx);
+        let (floor_grid, center_markers, outer_ring) = build_floor_grid_and_rings(&td_ctx);
 
         // Grounding Robo-One arena mat disc under the robot (cylinder axis +X -> rotate +90 deg Z to +Y)
         let mut disc_cpu = CpuMesh::cylinder(64);
@@ -131,7 +166,8 @@ impl SceneResources {
             items,
             joint_markers,
             floor_grid,
-            arena_rings,
+            center_markers,
+            outer_ring,
             floor_plate,
             key_light,
             fill_light,
@@ -167,13 +203,19 @@ impl SceneResources {
         );
         camera.set_viewport(viewport);
 
-        // Keep the Robo-One arena mat disc and boundary rings locked at the world
-        // origin while scrolling the tiled reference grid lines smoothly beneath
-        // the centered robot as it walks.
-        let (scroll_x, scroll_z) = grid_scroll_xz(frame.world_offset, GRID_STEP_M);
-        let grid_transform = Mat4::from_translation(vec3(scroll_x, 0.0, scroll_z));
-        for line in &mut self.floor_grid {
-            line.set_transformation(grid_transform);
+        // Rotate only the dotted floor lattice (2 cm minor + 20 cm black major dots) and
+        // the outer arena ring (+ heading ticks) around `(0, 0, 0)` when the robot turns;
+        // the center cross and inner stance circle stay strictly aligned to the robot.
+        for (layer, wrap_step) in &mut self.floor_grid {
+            layer.set_transformation(floor_grid_transform(
+                frame.world_offset,
+                frame.world_yaw_rad,
+                *wrap_step,
+            ));
+        }
+        let ring_transform = arena_ring_transform(frame.world_yaw_rad);
+        for ring in &mut self.outer_ring {
+            ring.set_transformation(ring_transform);
         }
 
         // Update solid measured transforms + current heat-tinting + selection highlight
@@ -258,14 +300,22 @@ impl SceneResources {
         let target = RenderTarget::screen(&self.td_ctx, screen_w, screen_h);
         target.clear_partially(scissor, clear);
 
-        let mut opaque_objs: Vec<&dyn Object> =
-            Vec::with_capacity(self.items.len() + self.floor_grid.len() + self.arena_rings.len() + 1);
+        let mut opaque_objs: Vec<&dyn Object> = Vec::with_capacity(
+            self.items.len()
+                + self.floor_grid.len()
+                + self.center_markers.len()
+                + self.outer_ring.len()
+                + 1,
+        );
         opaque_objs.push(&self.floor_plate);
         if frame.show_grid {
-            for line in &self.floor_grid {
-                opaque_objs.push(line);
+            for (layer, _) in &self.floor_grid {
+                opaque_objs.push(layer);
             }
-            for ring in &self.arena_rings {
+            for marker in &self.center_markers {
+                opaque_objs.push(marker);
+            }
+            for ring in &self.outer_ring {
                 opaque_objs.push(ring);
             }
         }
@@ -595,16 +645,15 @@ fn build_box_wireframe_mesh(hx: f32, hy: f32, hz: f32, thickness: f32) -> CpuMes
 }
 
 /// Builds a single batched `CpuMesh` containing small flat hexagonal dots on a
-/// uniform `step`-spaced XZ lattice clipped to a circular radius `max_radius`.
+/// uniform `step`-spaced XZ lattice clipped to a circular radius `max_radius` at height `y`.
 /// Winding is strictly CCW viewed from `+Y` so every dot faces upward in WebGL2.
-fn build_dotted_grid_mesh(max_radius: f32, step: f32, dot_radius: f32) -> CpuMesh {
+fn build_dotted_grid_mesh(max_radius: f32, step: f32, dot_radius: f32, y: f32) -> CpuMesh {
     const SIDES: usize = 6;
     let count = (max_radius / step).ceil() as i32;
     let r2 = max_radius * max_radius;
     let est_dots = ((std::f32::consts::PI * r2) / (step * step)).ceil() as usize + 64;
     let mut positions = Vec::with_capacity(est_dots * (SIDES + 1));
     let mut indices = Vec::with_capacity(est_dots * SIDES * 3);
-    let y = 0.0011_f32;
 
     let mut ring = [(0.0_f32, 0.0_f32); SIDES];
     for (k, slot) in ring.iter_mut().enumerate() {
@@ -643,14 +692,26 @@ fn build_dotted_grid_mesh(max_radius: f32, step: f32, dot_radius: f32) -> CpuMes
 
 fn build_floor_grid_and_rings(
     ctx: &Context,
-) -> (Vec<Gm<Mesh, ColorMaterial>>, Vec<Gm<Mesh, ColorMaterial>>) {
+) -> (
+    Vec<(Gm<Mesh, ColorMaterial>, f32)>,
+    Vec<Gm<Mesh, ColorMaterial>>,
+    Vec<Gm<Mesh, ColorMaterial>>,
+) {
     let mut grid_lines = Vec::new();
-    let mut arena_rings = Vec::new();
+    let mut center_markers = Vec::new();
+    let mut outer_ring = Vec::new();
 
     let dot_mat = ColorMaterial::new_opaque(
         ctx,
         &CpuMaterial {
             albedo: Srgba::new(152, 166, 188, 255),
+            ..Default::default()
+        },
+    );
+    let major_dot_mat = ColorMaterial::new_opaque(
+        ctx,
+        &CpuMaterial {
+            albedo: Srgba::new(18, 20, 24, 255),
             ..Default::default()
         },
     );
@@ -690,27 +751,43 @@ fn build_floor_grid_and_rings(
         },
     );
 
-    // Uniform fine 2 cm dotted floor lattice in 1 batched GPU mesh (scrolls seamlessly modulo GRID_STEP_M)
-    let dot_mesh = build_dotted_grid_mesh(DOT_GRID_RADIUS_M, GRID_STEP_M, DOT_RADIUS_M);
-    grid_lines.push(Gm::new(Mesh::new(ctx, &dot_mesh), dot_mat));
+    // Uniform fine 2 cm dotted floor lattice (wraps every 2 cm so outer edge never pops)
+    let dot_mesh = build_dotted_grid_mesh(DOT_GRID_RADIUS_M, GRID_STEP_M, DOT_RADIUS_M, DOT_Y_M);
+    grid_lines.push((Gm::new(Mesh::new(ctx, &dot_mesh), dot_mat), GRID_STEP_M));
 
-    // World-fixed origin axis crosshairs inside the stance circle
+    // Coincident 20 cm black locomotion reference dots (wraps every 20 cm in lockstep with 2 cm dots)
+    let major_dot_mesh = build_dotted_grid_mesh(
+        MAJOR_DOT_GRID_RADIUS_M,
+        MAJOR_GRID_STEP_M,
+        MAJOR_DOT_RADIUS_M,
+        MAJOR_DOT_Y_M,
+    );
+    grid_lines.push((
+        Gm::new(Mesh::new(ctx, &major_dot_mesh), major_dot_mat),
+        MAJOR_GRID_STEP_M,
+    ));
+
+    // Robot-aligned center crosshairs (fixed at origin, never rotates with heading)
     let mut ox = CpuMesh::cube();
     let _ = ox.transform(
         Mat4::from_translation(vec3(0.0, 0.0015, 0.0))
             * Mat4::from_nonuniform_scale(0.32, 0.0010, 0.0026),
     );
-    arena_rings.push(Gm::new(Mesh::new(ctx, &ox), x_axis_mat));
+    center_markers.push(Gm::new(Mesh::new(ctx, &ox), x_axis_mat));
 
     let mut oz = CpuMesh::cube();
     let _ = oz.transform(
         Mat4::from_translation(vec3(0.0, 0.0015, 0.0))
             * Mat4::from_nonuniform_scale(0.0026, 0.0010, 0.32),
     );
-    arena_rings.push(Gm::new(Mesh::new(ctx, &oz), z_axis_mat));
+    center_markers.push(Gm::new(Mesh::new(ctx, &oz), z_axis_mat));
 
-    // Robo-One competition outer boundary ring (r = 0.88) & inner stance circle (r = 0.34)
-    let mut push_ring = |radius: f32, half_width: f32, segments: usize, mat: &ColorMaterial| {
+    // Helper to build a segmented circular ring into a chosen layer
+    let push_ring = |target: &mut Vec<Gm<Mesh, ColorMaterial>>,
+                     radius: f32,
+                     half_width: f32,
+                     segments: usize,
+                     mat: &ColorMaterial| {
         let seg_len = std::f32::consts::TAU * radius / segments as f32;
         for s in 0..segments {
             let a0 = (s as f32 + 0.5) * std::f32::consts::TAU / segments as f32;
@@ -722,13 +799,15 @@ fn build_floor_grid_and_rings(
                     * Mat4::from_angle_y(radians(a0))
                     * Mat4::from_nonuniform_scale(seg_len * 0.54, 0.0012, half_width),
             );
-            arena_rings.push(Gm::new(Mesh::new(ctx, &seg), mat.clone()));
+            target.push(Gm::new(Mesh::new(ctx, &seg), mat.clone()));
         }
     };
-    push_ring(0.88, 0.012, 48, &ring_outer_mat);
-    push_ring(0.34, 0.0045, 36, &ring_inner_mat);
+    // Inner stance circle stays fixed with the robot-aligned center cross
+    push_ring(&mut center_markers, 0.34, 0.0045, 36, &ring_inner_mat);
+    // Outer Robo-One competition boundary ring rotates with the dotted floor grid
+    push_ring(&mut outer_ring, 0.88, 0.012, 48, &ring_outer_mat);
 
-    // 8 radial heading ticks around the competition ring; +Z (Front) is highlighted in arena orange
+    // 8 radial heading ticks around the outer competition ring; +Z (North) highlighted in orange
     for k in 0..8 {
         let angle = k as f32 * std::f32::consts::FRAC_PI_4;
         let is_cardinal = k % 2 == 0;
@@ -744,7 +823,7 @@ fn build_floor_grid_and_rings(
                 * Mat4::from_angle_y(radians(angle))
                 * Mat4::from_nonuniform_scale(half_w, 0.0015, half_len),
         );
-        arena_rings.push(Gm::new(
+        outer_ring.push(Gm::new(
             Mesh::new(ctx, &tick),
             if is_front {
                 north_mat.clone()
@@ -754,7 +833,7 @@ fn build_floor_grid_and_rings(
         ));
     }
 
-    (grid_lines, arena_rings)
+    (grid_lines, center_markers, outer_ring)
 }
 
 /// Base albedo (linear 0..1) applied to every solid mesh during a fall alarm.
@@ -837,8 +916,8 @@ mod tests {
     }
 
     #[test]
-    fn dotted_grid_mesh_uses_uniform_2cm_pitch_and_single_mesh() {
-        let mesh = build_dotted_grid_mesh(DOT_GRID_RADIUS_M, GRID_STEP_M, DOT_RADIUS_M);
+    fn dotted_grid_mesh_uses_uniform_2cm_pitch_and_aligned_20cm_black_dots() {
+        let mesh = build_dotted_grid_mesh(DOT_GRID_RADIUS_M, GRID_STEP_M, DOT_RADIUS_M, DOT_Y_M);
         let verts = match &mesh.positions {
             three_d::Positions::F32(v) => v,
             _ => panic!("expected F32 dot positions"),
@@ -857,5 +936,56 @@ mod tests {
         // Verify first triangle faces upward (+Y)
         let n = (verts[1] - verts[0]).cross(verts[2] - verts[0]);
         assert!(n.y > 0.0, "dot faces must be wound CCW facing +Y (got ny={})", n.y);
+
+        // Verify 20 cm black dots are built on the exact 10x sub-lattice and stay aligned during scroll
+        let major = build_dotted_grid_mesh(
+            MAJOR_DOT_GRID_RADIUS_M,
+            MAJOR_GRID_STEP_M,
+            MAJOR_DOT_RADIUS_M,
+            MAJOR_DOT_Y_M,
+        );
+        let major_verts = match &major.positions {
+            three_d::Positions::F32(v) => v,
+            _ => panic!("expected F32 major dot positions"),
+        };
+        let major_count = major_verts.len() / 7;
+        assert!(
+            major_count > 80 && major_count < 140,
+            "20 cm circular lattice across r=1.14 m should have ~100 dots (got {major_count})"
+        );
+        // For any displacement, major 20 cm scroll and minor 2 cm scroll must remain congruent mod 2 cm
+        for &offset in &[0.0_f32, 0.053, 0.099, 0.101, 0.237, -0.146] {
+            let (_, sz_minor) = grid_scroll_xz([0.0, 0.0, offset], GRID_STEP_M);
+            let (_, sz_major) = grid_scroll_xz([0.0, 0.0, offset], MAJOR_GRID_STEP_M);
+            let diff = (sz_major - sz_minor).rem_euclid(GRID_STEP_M);
+            let err = diff.min(GRID_STEP_M - diff);
+            assert!(
+                err < 1e-5,
+                "20 cm major dot scroll ({sz_major}) must stay aligned to 2 cm minor lattice ({sz_minor}) at offset={offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn turning_rotates_dotted_grid_and_cross_around_origin_and_preserves_forward_scroll() {
+        use three_d::vec4;
+
+        // Turning 90 deg left (+PI/2) rotates world North (+Z) to the robot's right (-X)
+        // while keeping the exact center of the cross (0, 0, 0) fixed.
+        let ring_m = arena_ring_transform(std::f32::consts::FRAC_PI_2);
+        let origin_p = ring_m * vec4(0.0, 0.0015, 0.0, 1.0);
+        assert!(origin_p.x.abs() < 1e-6 && origin_p.z.abs() < 1e-6);
+        let north_p = ring_m * vec4(0.0, 0.0, 0.88, 1.0);
+        assert!((north_p.x + 0.88).abs() < 1e-5 && north_p.z.abs() < 1e-5);
+
+        // Walking forward by +5 mm while facing 90 deg left advances world_offset.x = +0.005 m;
+        // floor_grid_transform must move the dot at (0, 0, 0) backward (-Z) by -0.005 m in viewport space.
+        let grid_m = floor_grid_transform([0.005, 0.0, 0.0], std::f32::consts::FRAC_PI_2, GRID_STEP_M);
+        let dot_p = grid_m * vec4(0.0, 0.0, 0.0, 1.0);
+        assert!(
+            dot_p.x.abs() < 1e-5 && (dot_p.z + 0.005).abs() < 1e-5,
+            "expected dot to glide -0.005 m in viewport Z when walking forward at +90 deg yaw, got {:?}",
+            dot_p
+        );
     }
 }

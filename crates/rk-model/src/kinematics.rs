@@ -132,6 +132,64 @@ pub struct LinkVisual {
     pub local_offset: Isometry3<f32>,
     pub shape: VisualShape,
     pub rgba: [f32; 4],
+    /// Exact scaled vertex AABB `(min, max)` in the visual's local frame (before `local_offset`).
+    /// Populated for STL/OBJ meshes from `AssetBundle` so assembly-baked STLs ground accurately.
+    pub local_aabb: Option<([f32; 3], [f32; 3])>,
+}
+
+impl LinkVisual {
+    /// Returns the visual geometry's world-space center, accounting for `local_aabb`
+    /// on assembly-baked STL/OBJ meshes where `local_offset` sits at the assembly origin.
+    pub fn world_center(&self, link_iso: &Isometry3<f32>) -> Point3<f32> {
+        let world = link_iso * self.local_offset;
+        if let Some((bmin, bmax)) = self.local_aabb {
+            world.transform_point(&Point3::new(
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ))
+        } else {
+            Point3::from(world.translation.vector)
+        }
+    }
+
+    /// Computes the exact minimum world-Y of this visual geometry under `world = link_iso * local_offset`.
+    pub fn world_min_y(&self, link_iso: &Isometry3<f32>) -> f32 {
+        let world = link_iso * self.local_offset;
+        if let Some((bmin, bmax)) = self.local_aabb {
+            let c = Point3::new(
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            );
+            let hx = 0.5 * (bmax[0] - bmin[0]);
+            let hy = 0.5 * (bmax[1] - bmin[1]);
+            let hz = 0.5 * (bmax[2] - bmin[2]);
+            let wc = world.transform_point(&c);
+            let r = world.rotation.to_rotation_matrix();
+            let half_y = r[(1, 0)].abs() * hx + r[(1, 1)].abs() * hy + r[(1, 2)].abs() * hz;
+            return wc.y - half_y;
+        }
+        match self.shape {
+            VisualShape::Box(s) => {
+                let r = world.rotation.to_rotation_matrix();
+                let half_y = 0.5
+                    * (r[(1, 0)].abs() * s[0]
+                        + r[(1, 1)].abs() * s[1]
+                        + r[(1, 2)].abs() * s[2]);
+                world.translation.y - half_y
+            }
+            VisualShape::Cylinder { radius, length } => {
+                world.translation.y - radius.max(length * 0.5)
+            }
+            VisualShape::Sphere { radius } => world.translation.y - radius,
+            VisualShape::Mesh { .. } => {
+                // Without mesh bytes, fall back to the actual link joint origin rather than
+                // assembly-baked `local_offset` so upper-body links never pin grounding at y = 0.
+                link_iso.translation.y
+            }
+        }
+    }
 }
 
 /// Forward kinematics evaluator backed by `urdf-rs` + `k::Chain<f32>`.
@@ -153,6 +211,33 @@ pub struct KinematicRig {
 impl KinematicRig {
     pub fn from_urdf_xml(xml: &str) -> Result<Self, String> {
         Self::from_urdf_xml_with_up(xml, None)
+    }
+
+    /// Parses the URDF from `bundle` and extracts exact STL/OBJ mesh bounds from the
+    /// bundled mesh files so dynamic foot grounding and camera framing match the true meshes.
+    pub fn from_bundle(bundle: &crate::AssetBundle) -> Result<Self, String> {
+        let mut rig = Self::from_urdf_xml(&bundle.urdf_xml)?;
+        rig.apply_bundle_mesh_bounds(bundle);
+        Ok(rig)
+    }
+
+    /// Populates exact scaled vertex AABBs for every `VisualShape::Mesh` present in `bundle`
+    /// and refreshes static grounding and bounding extents.
+    pub fn apply_bundle_mesh_bounds(&mut self, bundle: &crate::AssetBundle) {
+        let mut any_updated = false;
+        for vis in &mut self.visuals {
+            if let VisualShape::Mesh { filename, scale } = &vis.shape {
+                if let Some((path, bytes)) = bundle.resolve_mesh_bytes(filename) {
+                    if let Some(aabb) = compute_mesh_aabb(path, bytes, *scale) {
+                        vis.local_aabb = Some(aabb);
+                        any_updated = true;
+                    }
+                }
+            }
+        }
+        if any_updated {
+            self.recompute_grounding();
+        }
     }
 
     pub fn from_urdf_xml_with_up(xml: &str, up_override: Option<UpAxis>) -> Result<Self, String> {
@@ -389,6 +474,7 @@ impl KinematicRig {
                     local_offset: Isometry3::identity(),
                     shape: VisualShape::Box([0.05, 0.05, 0.05]),
                     rgba: [0.32, 0.37, 0.44, 1.0],
+                    local_aabb: None,
                 });
             } else {
                 for vis in &link.visual {
@@ -450,6 +536,7 @@ impl KinematicRig {
                         local_offset,
                         shape,
                         rgba,
+                        local_aabb: None,
                     });
                 }
             }
@@ -503,9 +590,24 @@ impl KinematicRig {
                 continue;
             };
             let world = iso * vis.local_offset;
+            if let Some((bmin, bmax)) = vis.local_aabb {
+                for &x in &[bmin[0], bmax[0]] {
+                    for &y in &[bmin[1], bmax[1]] {
+                        for &z in &[bmin[2], bmax[2]] {
+                            let p = world.transform_point(&Point3::new(x, y, z));
+                            min_v.x = min_v.x.min(p.x);
+                            min_v.y = min_v.y.min(p.y);
+                            min_v.z = min_v.z.min(p.z);
+                            max_v.x = max_v.x.max(p.x);
+                            max_v.y = max_v.y.max(p.y);
+                            max_v.z = max_v.z.max(p.z);
+                        }
+                    }
+                }
+                continue;
+            }
             if matches!(vis.shape, VisualShape::Mesh { .. }) {
-                // Assembly-baked STLs often place `vis.local_offset` back at the origin while
-                // the link origin `iso` tracks the actual kinematic chain span. Include both.
+                // Assembly-baked STLs without loaded mesh bytes: use the actual link joint origin.
                 let lp = iso.translation.vector;
                 for &pad in &[-0.04_f32, 0.04_f32] {
                     min_v.x = min_v.x.min(lp.x + pad);
@@ -515,6 +617,7 @@ impl KinematicRig {
                     max_v.y = max_v.y.max(lp.y + pad);
                     max_v.z = max_v.z.max(lp.z + pad);
                 }
+                continue;
             }
             let half = match vis.shape {
                 VisualShape::Box(s) => Vector3::new(s[0] * 0.5, s[1] * 0.5, s[2] * 0.5),
@@ -523,10 +626,7 @@ impl KinematicRig {
                     UpAxis::ZUp => Vector3::new(radius, radius, length * 0.5),
                 },
                 VisualShape::Sphere { radius } => Vector3::new(radius, radius, radius),
-                VisualShape::Mesh { scale, .. } => {
-                    let s = scale[0].abs().max(scale[1].abs()).max(scale[2].abs()).clamp(0.02, 2.0);
-                    Vector3::new(0.08 * s, 0.08 * s, 0.08 * s)
-                }
+                VisualShape::Mesh { .. } => unreachable!(),
             };
             for &sx in &[-1.0_f32, 1.0_f32] {
                 for &sy in &[-1.0_f32, 1.0_f32] {
@@ -635,21 +735,8 @@ impl KinematicRig {
         let mut min_y = f32::INFINITY;
         for vis in &self.visuals {
             if let Some(iso) = raw_map.get(&vis.link_name) {
-                let world = prelim_iso * iso * vis.local_offset;
-                let half_y = match vis.shape {
-                    VisualShape::Box(s) => {
-                        let r = world.rotation.to_rotation_matrix();
-                        0.5 * (r[(1, 0)].abs() * s[0]
-                            + r[(1, 1)].abs() * s[1]
-                            + r[(1, 2)].abs() * s[2])
-                    }
-                    VisualShape::Cylinder { radius, length } => radius.max(length * 0.5),
-                    VisualShape::Sphere { radius } => radius,
-                    VisualShape::Mesh { scale, .. } => {
-                        0.06 * scale[0].abs().max(scale[1].abs()).max(scale[2].abs())
-                    }
-                };
-                min_y = min_y.min(world.translation.y - half_y);
+                let link_world = prelim_iso * iso;
+                min_y = min_y.min(vis.world_min_y(&link_world));
             }
         }
         let ground_y = if min_y.is_finite() {
@@ -922,5 +1009,156 @@ mod tests {
         assert!(rig.find_joint_with_alias("l_elbow_pitch").is_some());
         assert!(rig.find_joint_with_alias("r_elbow_pitch").is_some());
     }
+
+    #[test]
+    fn bundled_humanoid_feet_stay_grounded_when_crouching_and_stretching() {
+        let bundle = AssetBundle::bundled_humanoid();
+        let rig = KinematicRig::from_bundle(&bundle).expect("bundled humanoid rig parses");
+
+        let foot_vis = rig
+            .visuals
+            .iter()
+            .find(|v| v.link_name == "Foot_Left_1")
+            .expect("Foot_Left_1 visual exists");
+        assert!(foot_vis.local_aabb.is_some(), "STL mesh AABB must be populated");
+
+        let l_hip = rig.find_joint_with_alias("l_hip_pitch").unwrap().index;
+        let r_hip = rig.find_joint_with_alias("r_hip_pitch").unwrap().index;
+        let l_knee = rig.find_joint_with_alias("l_knee_pitch").unwrap().index;
+        let r_knee = rig.find_joint_with_alias("r_knee_pitch").unwrap().index;
+        let l_ank = rig.find_joint_with_alias("l_ankle_pitch").unwrap().index;
+        let r_ank = rig.find_joint_with_alias("r_ankle_pitch").unwrap().index;
+
+        // Test straight stretch, nominal stance, and deep crouch: foot sole must stay on y = 0.
+        for &(hip, knee, ank, label) in &[
+            (-0.04_f32, 0.08_f32, -0.04_f32, "tall stretch"),
+            (-0.18_f32, 0.36_f32, -0.18_f32, "nominal stance"),
+            (-0.55_f32, 1.10_f32, -0.55_f32, "deep crouch"),
+        ] {
+            let mut pose = rig.default_pose();
+            pose[l_hip] = hip;
+            pose[r_hip] = hip;
+            pose[l_knee] = knee;
+            pose[r_knee] = knee;
+            pose[l_ank] = ank;
+            pose[r_ank] = ank;
+            let tf = rig.compute_link_transforms(&pose);
+            let foot_iso = tf.get("Foot_Left_1").expect("Foot_Left_1 transform");
+            let sole_y = foot_vis.world_min_y(foot_iso);
+            assert!(
+                sole_y.abs() < 0.002,
+                "{label}: foot sole must remain planted on y = 0 (got sole_y={sole_y:.5} m)"
+            );
+        }
+    }
+}
+
+/// Computes exact scaled local vertex AABB `(min, max)` from raw STL (binary or ASCII)
+/// or Wavefront OBJ mesh bytes with zero extra crate dependencies.
+fn compute_mesh_aabb(path: &str, bytes: &[u8], scale: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".obj") {
+        return parse_obj_aabb(bytes, scale);
+    }
+    parse_stl_aabb(bytes, scale).or_else(|| parse_obj_aabb(bytes, scale))
+}
+
+fn parse_stl_aabb(bytes: &[u8], scale: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut count = 0usize;
+
+    // Binary STL: 80-byte header + u32 triangle count + 50 bytes per triangle
+    if bytes.len() >= 84 {
+        let ntri = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        if ntri > 0 && bytes.len() == 84usize.saturating_add(ntri.saturating_mul(50)) {
+            for t in 0..ntri {
+                let base = 84 + t * 50;
+                for v in 0..3 {
+                    let o = base + 12 + v * 12;
+                    let x = f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+                        * scale[0];
+                    let y = f32::from_le_bytes([
+                        bytes[o + 4],
+                        bytes[o + 5],
+                        bytes[o + 6],
+                        bytes[o + 7],
+                    ]) * scale[1];
+                    let z = f32::from_le_bytes([
+                        bytes[o + 8],
+                        bytes[o + 9],
+                        bytes[o + 10],
+                        bytes[o + 11],
+                    ]) * scale[2];
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        min[0] = min[0].min(x);
+                        min[1] = min[1].min(y);
+                        min[2] = min[2].min(z);
+                        max[0] = max[0].max(x);
+                        max[1] = max[1].max(y);
+                        max[2] = max[2].max(z);
+                        count += 1;
+                    }
+                }
+            }
+            return (count > 0).then_some((min, max));
+        }
+    }
+
+    // ASCII STL fallback (`vertex x y z`)
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("vertex") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(x), Ok(y), Ok(z)) =
+                    (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
+                {
+                    let (sx, sy, sz) = (x * scale[0], y * scale[1], z * scale[2]);
+                    if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+                        min[0] = min[0].min(sx);
+                        min[1] = min[1].min(sy);
+                        min[2] = min[2].min(sz);
+                        max[0] = max[0].max(sx);
+                        max[1] = max[1].max(sy);
+                        max[2] = max[2].max(sz);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (count > 0).then_some((min, max))
+}
+
+fn parse_obj_aabb(bytes: &[u8], scale: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("v ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(x), Ok(y), Ok(z)) =
+                    (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
+                {
+                    let (sx, sy, sz) = (x * scale[0], y * scale[1], z * scale[2]);
+                    if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+                        min[0] = min[0].min(sx);
+                        min[1] = min[1].min(sy);
+                        min[2] = min[2].min(sz);
+                        max[0] = max[0].max(sx);
+                        max[1] = max[1].max(sy);
+                        max[2] = max[2].max(sz);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (count > 0).then_some((min, max))
 }
 

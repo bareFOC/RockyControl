@@ -4,7 +4,7 @@
 //! - Solid PBR meshes tracking live `measured_rad` + live IMU `(pitch, roll)` tilt & foot grounding
 //! - Translucent cyan wireframe ghost tracking `target_rad` in `Drive` mode
 //! - Orange -> Red heat-tinting when joint `current_ma` > 70% rated current (1400 mA)
-//! - Always-fit-to-view auto-framing camera + 26-region Fusion 360 / Onshape style ViewCube (camera ONLY)
+//! - Always-fit-to-view auto-framing camera with horizontal turntable world rotation
 //! - Direct 3D robot manipulation: drag joints (axis-plane FK + 3D protractor arc) or arms/hands (k Jacobian IK)
 //!
 //! Per-foot contact/GRF marks use simulator-only WORLD/GRF telemetry channels;
@@ -12,7 +12,6 @@
 
 mod camera;
 mod scene;
-mod view_cube;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,7 +29,6 @@ use three_d::{ScissorBox, Viewport};
 pub use camera::{CAMERA_FOV_DEG, CameraPreset, OrbitState};
 pub use scene::ViewportFrameData;
 use scene::SceneResources;
-use view_cube::{ViewCubeState, interact_view_cube, paint_view_cube};
 
 static NEXT_VIEWPORT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -120,16 +118,17 @@ impl FootContactState {
 }
 
 /// Locks the scrolling studio floor grid directly to the grounded foot sole(s)
-/// in viewport world coordinates so stationary feet have zero drift and walking
-/// stance feet stick 1:1 to grid tiles without sliding.
+/// in world XZ coordinates so stationary feet have zero drift, walking stance
+/// feet stick 1:1 to grid dots at any heading, and turning rotates cleanly around
+/// the center of the cross without phantom linear sliding.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlantedFootOdometry {
-    /// Accumulated horizontal robot travel `[x, z]` in viewport meters.
-    /// Passed as `[travel_xz[0], 0.0, travel_xz[1]]` into `grid_scroll_xz`,
-    /// which negates it so grid lines move in lockstep with the planted sole.
+    /// Accumulated horizontal robot travel `[x, z]` in world meters.
+    /// Passed as `[travel_xz[0], 0.0, travel_xz[1]]` into `floor_grid_transform`.
     travel_xz: [f32; 2],
     prev_left_xz: Option<[f32; 2]>,
     prev_right_xz: Option<[f32; 2]>,
+    prev_yaw_rad: Option<f32>,
     prev_telemetry_offset: [f32; 3],
 }
 
@@ -139,18 +138,21 @@ impl PlantedFootOdometry {
         self.travel_xz = [0.0; 2];
         self.prev_left_xz = None;
         self.prev_right_xz = None;
+        self.prev_yaw_rad = None;
         self.prev_telemetry_offset = [0.0; 3];
     }
 
-    /// Updates accumulated grid travel from the current frame's foot sole world positions.
+    /// Updates accumulated world-space grid travel from the current frame's foot sole
+    /// positions and live heading yaw (`world_yaw_rad`, CCW around `+Y`).
     ///
-    /// Returns the `[x, 0.0, z]` travel vector to pass to [`ViewportFrameData::world_offset`].
+    /// Returns the `[x, 0.0, z]` world travel vector to pass to [`ViewportFrameData::world_offset`].
     pub(crate) fn update(
         &mut self,
         left_pos: Option<[f32; 3]>,
         right_pos: Option<[f32; 3]>,
         feet: FootContactState,
         telemetry_offset: [f32; 3],
+        world_yaw_rad: f32,
         fall_event_active: bool,
     ) -> [f32; 3] {
         // Detect scenario reset (telemetry offset snapped back to origin after travel).
@@ -160,6 +162,22 @@ impl PlantedFootOdometry {
             self.reset();
         }
         self.prev_telemetry_offset = telemetry_offset;
+
+        let yaw = if world_yaw_rad.is_finite() {
+            world_yaw_rad
+        } else {
+            0.0
+        };
+        let dyaw = match self.prev_yaw_rad {
+            Some(prev) => {
+                let raw = (yaw - prev + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                if raw.abs() < 0.5 { raw } else { 0.0 }
+            }
+            None => 0.0,
+        };
+        self.prev_yaw_rad = Some(yaw);
 
         // Fallback to raw telemetry offset for non-biped test rigs without foot links.
         if left_pos.is_none() && right_pos.is_none() {
@@ -216,8 +234,9 @@ impl PlantedFootOdometry {
 
             if left_w > 0.0 {
                 if let (Some(curr), Some(prev)) = (curr_left_xz, self.prev_left_xz) {
-                    let dx = curr[0] - prev[0];
-                    let dz = curr[1] - prev[1];
+                    // Subtract the rigid-rotation arc already accounted for by rotating the floor by -dyaw.
+                    let dx = (curr[0] - prev[0]) - (-dyaw * prev[1]);
+                    let dz = (curr[1] - prev[1]) - (dyaw * prev[0]);
                     if dx.is_finite() && dz.is_finite() && dx.hypot(dz) < MAX_STEP_DELTA_M {
                         sum_dx += dx * left_w;
                         sum_dz += dz * left_w;
@@ -228,8 +247,8 @@ impl PlantedFootOdometry {
 
             if right_w > 0.0 {
                 if let (Some(curr), Some(prev)) = (curr_right_xz, self.prev_right_xz) {
-                    let dx = curr[0] - prev[0];
-                    let dz = curr[1] - prev[1];
+                    let dx = (curr[0] - prev[0]) - (-dyaw * prev[1]);
+                    let dz = (curr[1] - prev[1]) - (dyaw * prev[0]);
                     if dx.is_finite() && dz.is_finite() && dx.hypot(dz) < MAX_STEP_DELTA_M {
                         sum_dx += dx * right_w;
                         sum_dz += dz * right_w;
@@ -242,10 +261,13 @@ impl PlantedFootOdometry {
                 let foot_dx = sum_dx / sum_w;
                 let foot_dz = sum_dz / sum_w;
                 if foot_dx.hypot(foot_dz) >= NOISE_DEADBAND_M {
-                    // When the planted foot sweeps backward (-Z) relative to the centered pelvis,
-                    // robot travel advances (+Z) so grid_scroll_xz shifts grid lines by (-travel = +foot_dz).
-                    self.travel_xz[0] -= foot_dx;
-                    self.travel_xz[1] -= foot_dz;
+                    // Convert body-frame travel (-foot_dx, -foot_dz) into world XZ via R_y(+yaw)
+                    // so the world-aligned dotted lattice glides 1:1 under the planted sole at any heading.
+                    let tx_body = -foot_dx;
+                    let tz_body = -foot_dz;
+                    let (sin_y, cos_y) = yaw.sin_cos();
+                    self.travel_xz[0] += cos_y * tx_body + sin_y * tz_body;
+                    self.travel_xz[1] += -sin_y * tx_body + cos_y * tz_body;
                 }
             }
         }
@@ -276,7 +298,7 @@ fn find_foot_world_positions(
         let Some(iso) = measured_transforms.get(&vis.link_name) else {
             continue;
         };
-        let t = (iso * vis.local_offset).translation.vector;
+        let t = vis.world_center(iso);
         let pt = [t.x, t.y, t.z];
         if is_left && left_pos.is_none() {
             left_pos = Some(pt);
@@ -316,7 +338,6 @@ pub struct ViewportOptions {
     pub show_ghost: bool,
     pub estop_active: bool,
     pub hud_blocked: bool,
-    pub show_view_cube: bool,
     pub show_protractor: bool,
     pub interactive_drag: bool,
     /// When true, orient robot per live real-world IMU pitch/roll; when false, always keep upright (top-up).
@@ -328,6 +349,9 @@ pub struct ViewportOptions {
     /// Ground-plane world displacement `[x, y, z]` from plant telemetry.
     /// Drives the modulo-wrapped scrolling floor grid while the robot stays centered.
     pub world_offset: [f32; 3],
+    /// Live robot heading angle around world `+Y` (radians; positive = CCW / left turn).
+    /// Rotates the dotted grid and arena origin markings beneath the centered robot.
+    pub world_yaw_rad: f32,
 }
 
 impl ViewportOptions {
@@ -345,6 +369,15 @@ impl ViewportOptions {
     pub fn effective_world_offset(self) -> [f32; 3] {
         self.world_offset.map(|v| if v.is_finite() { v } else { 0.0 })
     }
+
+    /// Live heading yaw applied to rotate the floor grid and arena cross when turning.
+    pub fn effective_world_yaw(self) -> f32 {
+        if self.imu_available && self.world_yaw_rad.is_finite() {
+            self.world_yaw_rad
+        } else {
+            0.0
+        }
+    }
 }
 
 impl Default for ViewportOptions {
@@ -353,7 +386,6 @@ impl Default for ViewportOptions {
             show_ghost: false,
             estop_active: false,
             hud_blocked: false,
-            show_view_cube: true,
             show_protractor: true,
             interactive_drag: true,
             imu_available: false,
@@ -361,8 +393,18 @@ impl Default for ViewportOptions {
             imu_roll_rad: 0.0,
             fall_event_active: false,
             world_offset: [0.0; 3],
+            world_yaw_rad: 0.0,
         }
     }
+}
+
+/// Pins the horizontal turntable orbit pivot strictly to the center of the world
+/// origin cross `(0.0, y, 0.0)` while preserving vertical framing and expanding
+/// the framing radius to cover any horizontal URDF offset.
+fn rig_pivot_center_and_radius(rig: &KinematicRig) -> ([f32; 3], f32) {
+    let c = rig.bounds_center();
+    let horiz_ecc = c[0].hypot(c[2]);
+    ([0.0, c[1], 0.0], rig.bounds_radius() + horiz_ecc)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -423,7 +465,6 @@ pub struct HumanoidViewport {
     last_error: Option<String>,
     pick_bounds: Vec<PickBound>,
     joint_pick_spheres: Vec<(usize, Point3<f32>, f32)>,
-    view_cube: ViewCubeState,
     active_drag: Option<ActiveViewportDrag>,
     /// Latest per-foot contact/GRF signal used to mark the rendered feet.
     feet: FootContactState,
@@ -461,7 +502,6 @@ impl HumanoidViewport {
             last_error: None,
             pick_bounds: Vec::new(),
             joint_pick_spheres: Vec::new(),
-            view_cube: ViewCubeState::default(),
             active_drag: None,
             feet: FootContactState::default(),
             foot_odometry: PlantedFootOdometry::default(),
@@ -511,25 +551,23 @@ impl HumanoidViewport {
         self.foot_odometry.reset();
     }
 
-    /// Resets view angle to isometric and frames the active URDF.
+    /// Resets view angle to isometric and frames the active URDF around the origin cross `(0, y, 0)`.
     pub fn fit_to_rig(&mut self, rig: &KinematicRig) {
-        self.orbit.apply_preset_for_bounds(
-            CameraPreset::Iso,
-            rig.bounds_center(),
-            rig.bounds_radius(),
-        );
+        let (center, radius) = rig_pivot_center_and_radius(rig);
+        self.orbit
+            .apply_preset_for_bounds(CameraPreset::Iso, center, radius);
     }
 
     pub fn apply_preset_for_rig(&mut self, preset: CameraPreset, rig: &KinematicRig) {
-        self.orbit
-            .apply_preset_for_bounds(preset, rig.bounds_center(), rig.bounds_radius());
+        let (center, radius) = rig_pivot_center_and_radius(rig);
+        self.orbit.apply_preset_for_bounds(preset, center, radius);
     }
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
 
-    /// Shows the full-bleed 3D viewport + ViewCube (camera only) + direct 3D joint/arm dragging.
+    /// Shows the full-bleed 3D viewport with horizontal world rotation and direct 3D joint/arm dragging.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -548,44 +586,28 @@ impl HumanoidViewport {
         let size = egui::vec2(desired_size.x.max(120.0), desired_size.y.max(120.0));
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
 
-        // Advance any smooth 220 ms ViewCube / Quick-View horizontal transition
+        // Advance any smooth horizontal rotation transition
         if self.orbit.advance(dt_sec) {
             ui.ctx().request_repaint();
         }
 
-        // 1. Interact with top-right 26-region ViewCube (dedicated camera orientation control)
-        let vc_frame = if !opts.show_view_cube {
-            None
-        } else {
-            interact_view_cube(
-                ui,
-                rect,
-                &mut self.orbit,
-                &mut self.view_cube,
-                self.touch_mode,
-                !opts.hud_blocked,
-            )
-        };
-        let cube_consumed = vc_frame.as_ref().is_some_and(|f| f.consumed);
-
         let world_offset = opts.effective_world_offset();
+        let world_yaw_rad = opts.effective_world_yaw();
 
         // Always fit the centered robot's bounding sphere cleanly inside the current
-        // viewport aspect ratio unless custom agent framing is explicitly active.
+        // viewport aspect ratio around the origin cross `(0, y, 0)` unless custom
+        // agent framing is explicitly active.
         if !self.orbit.custom_framing {
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
-            self.orbit.fit_to_bounds(
-                rig.bounds_center(),
-                rig.bounds_radius(),
-                aspect,
-                CAMERA_FOV_DEG,
-            );
+            let (pivot_center, pivot_radius) = rig_pivot_center_and_radius(rig);
+            self.orbit
+                .fit_to_bounds(pivot_center, pivot_radius, aspect, CAMERA_FOV_DEG);
         }
 
         let (eff_pitch_rad, eff_roll_rad) = opts.effective_imu_tilt();
-        // Keep the robot's torso aligned to Front (+Z) in world grid coordinates while
-        // live IMU pitch/roll tilting, dynamic grounding, walking, balancing, and falls
-        // remain fully active. Rotating the viewport orbits both grid and robot together.
+        // Keep the robot's torso aligned to Front (+Z) in viewport coordinates while
+        // the floor grid & arena crosshairs rotate by `-world_yaw_rad` around `(0, 0, 0)`
+        // and live IMU pitch/roll tilting, dynamic grounding, walking, and falls remain active.
         let eff_yaw_rad = 0.0_f32;
         let measured_transforms =
             rig.compute_link_transforms_with_tilt(measured_rad, eff_pitch_rad, eff_roll_rad, eff_yaw_rad);
@@ -596,7 +618,8 @@ impl HumanoidViewport {
         };
 
         // Lock the scrolling studio floor grid 1:1 to the grounded sole(s) so
-        // stationary feet have zero drift and walking stance feet stick to grid tiles.
+        // stationary feet have zero drift, walking stance feet stick to grid dots,
+        // and turning rotates the floor cleanly beneath the feet.
         let (left_foot_pos, right_foot_pos) =
             find_foot_world_positions(rig, &measured_transforms);
         let locked_world_offset = self.foot_odometry.update(
@@ -604,6 +627,7 @@ impl HumanoidViewport {
             right_foot_pos,
             self.feet,
             world_offset,
+            world_yaw_rad,
             opts.fall_event_active,
         );
 
@@ -668,9 +692,9 @@ impl HumanoidViewport {
             ..Default::default()
         };
 
-        // 2. Canvas interaction: dragging a robot part moves the robot (FK/IK);
-        //    dragging empty space (or secondary/middle drag) orbits the camera view.
-        if opts.hud_blocked || cube_consumed {
+        // 1. Canvas interaction: dragging a robot part moves the robot (FK/IK);
+        //    dragging empty space (or secondary/middle drag) rotates the world horizontally.
+        if opts.hud_blocked {
             if !ui.ctx().input(|i| i.pointer.any_down()) {
                 self.active_drag = None;
             }
@@ -882,7 +906,7 @@ impl HumanoidViewport {
         // Visual cursor feedback when orbiting empty space or hovering/dragging a robot part
         if self.active_drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if opts.interactive_drag && !opts.hud_blocked && !cube_consumed {
+        } else if opts.interactive_drag && !opts.hud_blocked {
             if let Some(hpos) = response.hover_pos() {
                 if self.pick_hit_at(hpos, rect).is_some() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -906,6 +930,7 @@ impl HumanoidViewport {
             orbit: self.orbit.clone(),
             marker_radius,
             world_offset: locked_world_offset,
+            world_yaw_rad,
         };
 
         let viewport_id = self.viewport_id;
@@ -1026,12 +1051,7 @@ impl HumanoidViewport {
             );
         }
 
-        // 3. Paint 26-region ViewCube cleanly ON TOP of WebGL2
-        if let Some(frame) = vc_frame {
-            paint_view_cube(&overlay_painter, &frame);
-        }
-
-        // 4. Mark each foot with its contact/GRF state on top of the 3D scene.
+        // 3. Mark each foot with its contact/GRF state on top of the 3D scene.
         //    Uses the already-computed per-foot transforms, so this is just
         //    two projected circles per frame (cheap, no extra GPU passes).
         self.paint_foot_contact_markers(
@@ -1075,11 +1095,8 @@ impl HumanoidViewport {
             let Some(iso) = world_transforms.get(&vis.link_name) else {
                 continue;
             };
-            let t = (iso * vis.local_offset).translation.vector;
-            let Some(pos) = self.project_world_to_screen(
-                Point3::new(t.x, t.y, t.z),
-                rect,
-            ) else {
+            let t = vis.world_center(iso);
+            let Some(pos) = self.project_world_to_screen(t, rect) else {
                 continue;
             };
 
@@ -1560,12 +1577,20 @@ mod tests {
         };
 
         // 1. Stationary double-support: zero drift across frames even if raw telemetry jitters.
-        let _ = odom.update(Some([-0.04, 0.0, 0.0]), Some([0.04, 0.0, 0.0]), both, [0.0; 3], false);
+        let _ = odom.update(
+            Some([-0.04, 0.0, 0.0]),
+            Some([0.04, 0.0, 0.0]),
+            both,
+            [0.0; 3],
+            0.0,
+            false,
+        );
         let stationary = odom.update(
             Some([-0.04, 0.0, 0.0]),
             Some([0.04, 0.0, 0.0]),
             both,
             [0.01, 0.0, 0.02],
+            0.0,
             false,
         );
         assert_eq!(stationary, [0.0, 0.0, 0.0], "stationary feet must produce zero grid drift");
@@ -1577,6 +1602,7 @@ mod tests {
             Some([0.04, 0.03, 0.040]),
             left_only,
             [0.0, 0.0, 0.03],
+            0.0,
             false,
         );
         assert!(
@@ -1592,12 +1618,72 @@ mod tests {
             Some([0.04, 0.0, 0.010]),
             right_only,
             [0.0, 0.0, 0.06],
+            0.0,
             false,
         );
         assert!(
             (step2[2] - 0.055).abs() < 1e-5,
             "expected seamless 0.055 m Z travel across support swap, got {:?}",
             step2
+        );
+    }
+
+    #[test]
+    fn world_orbit_pivot_stays_locked_at_cross_center_across_all_angles() {
+        let mut vp = HumanoidViewport::new();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        // Simulate fitting an asymmetric rig: pivot must remain pinned to XZ = (0.0, 0.0).
+        vp.orbit.fit_to_bounds([0.0, 0.35, 0.0], 0.45, 1.5, CAMERA_FOV_DEG);
+        let cross_center = Point3::new(0.0, 0.0015, 0.0);
+
+        vp.orbit.apply_preset(CameraPreset::Front);
+        let p0 = vp
+            .project_world_to_screen(cross_center, rect)
+            .expect("project cross center at Front");
+
+        for &deg in &[35.0_f32, 90.0, 145.0, 180.0, 240.0, 315.0] {
+            vp.orbit
+                .set_custom_orbit(None, None, Some(deg), None);
+            let p = vp
+                .project_world_to_screen(cross_center, rect)
+                .expect("project cross center at rotated yaw");
+            assert!(
+                (p.x - p0.x).abs() < 1e-2 && (p.y - p0.y).abs() < 1e-2,
+                "cross center must stay pinned on screen across 360-deg world rotation: deg={deg}, p0={p0:?}, p={p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn planted_foot_odometry_rotates_travel_into_world_frame_when_turned() {
+        let mut odom = PlantedFootOdometry::default();
+        let left_only = FootContactState {
+            contact_mask: 0b10,
+            grf_left_n: 18.0,
+            grf_right_n: 0.0,
+        };
+        let yaw = std::f32::consts::FRAC_PI_2; // Facing 90 deg left (world +X)
+        let _ = odom.update(
+            Some([0.03, 0.0, 0.0]),
+            Some([-0.03, 0.02, 0.0]),
+            left_only,
+            [0.0; 3],
+            yaw,
+            false,
+        );
+        // Planted left foot sweeps backward (-0.015 m in body Z) -> robot advances +0.015 m in world +X.
+        let travel = odom.update(
+            Some([0.03, 0.0, -0.015]),
+            Some([-0.03, 0.02, 0.02]),
+            left_only,
+            [0.015, 0.0, 0.0],
+            yaw,
+            false,
+        );
+        assert!(
+            (travel[0] - 0.015).abs() < 1e-5 && travel[2].abs() < 1e-5,
+            "expected +0.015 m world X travel when walking forward at +90 deg heading, got {:?}",
+            travel
         );
     }
 }

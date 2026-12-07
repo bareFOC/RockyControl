@@ -27,11 +27,22 @@ trap release_lock EXIT INT TERM
 sh scripts/ensure-rust.sh
 
 echo "[rocky-studio] Building Rust egui WASM bundle..."
+if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+  avail_kb="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+  cpus="$(nproc 2>/dev/null || echo 2)"
+  if [ "$cpus" -ge 4 ] && [ "$avail_kb" -ge 1800000 ]; then
+    CARGO_BUILD_JOBS=3
+  else
+    CARGO_BUILD_JOBS=2
+  fi
+fi
+export CARGO_BUILD_JOBS
+
 rm -rf dist.staging
 if [ -n "${PUBLIC_URL:-}" ]; then
-  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" trunk build --release --dist dist.staging --public-url "$PUBLIC_URL"
+  trunk build --release --dist dist.staging --public-url "$PUBLIC_URL"
 else
-  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" trunk build --release --dist dist.staging
+  trunk build --release --dist dist.staging
 fi
 
 if [ ! -f dist.staging/index.html ]; then
