@@ -35,6 +35,11 @@ if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; the
 fi
 
 if command -v rustup >/dev/null 2>&1; then
+  if ! rustup show active-toolchain >/dev/null 2>&1 || ! rustc --version >/dev/null 2>&1; then
+    echo "[rocky-studio] No default Rust toolchain configured; installing stable..."
+    rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --no-self-update
+    rustup default stable
+  fi
   if ! rustup target list --installed | grep -q '^wasm32-unknown-unknown$'; then
     echo "[rocky-studio] Adding wasm32-unknown-unknown target..."
     rustup target add wasm32-unknown-unknown
