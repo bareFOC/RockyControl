@@ -124,11 +124,22 @@ impl RockyStudioApp {
 
                     let fallen = telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF);
                     let phase = telem.balance.uvc_phase;
+                    let is_supine_rest = telem.active_mode == ControlMode::Teach
+                        && !fallen
+                        && telem.imu.available
+                        && telem.imu.pitch_rad <= -1.25
+                        && telem.imu.roll_rad.abs() < 0.75;
                     let is_jogging = phase == uvc_phase::WALKING
                         && self.model.walk_cmd.locomotion_mode == rk_proto::LocomotionMode::Walk
                         && self.model.walk_cmd.vx.abs() > 0.65_f32;
                     let (phase_txt, phase_col) = if fallen {
                         ("FALL", theme::accent_danger())
+                    } else if uvc_phase::is_standup_active(phase) {
+                        (uvc_phase::label(phase), theme::accent_drive())
+                    } else if uvc_phase::is_park_active(phase) {
+                        ("PARK", theme::accent_drive())
+                    } else if is_supine_rest {
+                        ("SUPINE", theme::accent_primary())
                     } else if phase == uvc_phase::FALL_TUCK {
                         ("TUCK", theme::accent_danger())
                     } else if uvc_phase::is_crawl_active(phase) {

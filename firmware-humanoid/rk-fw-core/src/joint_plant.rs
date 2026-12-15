@@ -77,6 +77,9 @@ pub struct JointPlant<const N: usize> {
     current_ma: [u16; N],
     temp_c: [f32; N],
     gravity_nm: [f32; N],
+    /// External resistive load torque (N·m) opposing positive shaft rotation.
+    /// Subtracted from the clamped motor torque before integrating shaft acceleration.
+    external_load_nm: [f32; N],
     inertia_kg_m2: [f32; N],
     /// Position stiffness as `bandwidth² · inertia` (s⁻², scaled by inertia).
     position_bandwidth_rad_s: f32,
@@ -97,6 +100,7 @@ impl<const N: usize> JointPlant<N> {
             current_ma: [0u16; N],
             temp_c: [AMBIENT_TEMP_C; N],
             gravity_nm: [0.0_f32; N],
+            external_load_nm: [0.0_f32; N],
             inertia_kg_m2: [FALLBACK_INERTIA_KG_M2; N],
             position_bandwidth_rad_s: DEFAULT_POSITION_BANDWIDTH_RAD_S,
             position_damping: DEFAULT_POSITION_DAMPING,
@@ -136,7 +140,14 @@ impl<const N: usize> JointPlant<N> {
             return (0.0_f32, 0.0_f32, 0u16, 0.0_f32);
         }
         let dt = dt_sec.clamp(0.001_f32, 0.05_f32);
-        let inertia = self.inertia_kg_m2[joint];
+        let ext_load = self.external_load_nm[joint];
+        // When a joint carries ground-reaction / body weight load, the shaft sees
+        // reflected gearbox + body-side inertia rather than only the distal open-chain link.
+        let inertia = if ext_load.abs() > 1.0e-6_f32 {
+            self.inertia_kg_m2[joint].max(0.006_f32)
+        } else {
+            self.inertia_kg_m2[joint]
+        };
         let limit = torque_limit_nm.max(0.0_f32);
         let angle = self.angle_rad[joint];
         let velocity = self.velocity_rad_s[joint];
@@ -165,7 +176,10 @@ impl<const N: usize> JointPlant<N> {
 
         let (next_angle, next_velocity) = if !stalled && limit > 0.0_f32 {
             // Semi-implicit Euler: velocity first, then angle.
-            let v = (velocity + torque / inertia * dt).clamp(-MAX_VELOCITY_RAD_S, MAX_VELOCITY_RAD_S);
+            // External stance/contact loads oppose motor torque after saturation,
+            // so loads above the actuator's torque ceiling cause physical sag.
+            let net_torque = torque - self.external_load_nm[joint];
+            let v = (velocity + net_torque / inertia * dt).clamp(-MAX_VELOCITY_RAD_S, MAX_VELOCITY_RAD_S);
             ((angle + v * dt).clamp(-MAX_ANGLE_RAD, MAX_ANGLE_RAD), v)
         } else {
             torque = 0.0_f32;
@@ -222,6 +236,21 @@ impl<const N: usize> JointPlant<N> {
         if joint < N && gravity_nm.is_finite() {
             self.gravity_nm[joint] = gravity_nm;
         }
+    }
+
+    /// Supplies an external resistive load torque (N·m) acting on one joint
+    /// (for example stance body-weight ground reaction projected via `J^T · F`).
+    ///
+    /// Positive values oppose positive motor torque (`τ_net = τ_motor - τ_load`).
+    pub fn set_external_load_torque(&mut self, joint: usize, load_nm: f32) {
+        if joint < N && load_nm.is_finite() {
+            self.external_load_nm[joint] = load_nm;
+        }
+    }
+
+    /// Active external resistive load torque (N·m) for one joint.
+    pub const fn external_load_torque_nm(&self, joint: usize) -> f32 {
+        self.external_load_nm[joint]
     }
 
     /// Maps an actuator-lag fault factor onto loop bandwidth and friction.
@@ -353,5 +382,44 @@ mod tests {
             let sb = step_position(&mut b, target, 1.8_f32);
             assert_eq!(sa, sb, "step {step} diverged");
         }
+    }
+
+    #[test]
+    fn external_load_raises_holding_current_and_causes_sag_past_limit() {
+        let mut plant = JointPlant::<4>::new(4, DEFAULT_NM_PER_AMP);
+        // Sub-limit stance load: motor increases holding torque & current to balance it.
+        plant.set_external_load_torque(0, 0.15_f32);
+        let mut settled = (0.0_f32, 0.0_f32, 0u16, 0.0_f32);
+        for _ in 0..160 {
+            settled = step_position(&mut plant, 0.0_f32, 0.25_f32);
+        }
+        assert!(
+            (settled.3 - 0.15_f32).abs() < 0.02_f32,
+            "motor must match 0.15 N·m stance load, got {:.3}",
+            settled.3
+        );
+        assert!(
+            settled.2 > IDLE_CURRENT_MA + 100,
+            "stance load must elevate holding current, got {} mA",
+            settled.2
+        );
+
+        // Overload above motor limit: motor saturates and joint physically sags.
+        let angle_before = settled.0;
+        plant.set_external_load_torque(0, 0.45_f32);
+        let mut overloaded = settled;
+        for _ in 0..40 {
+            overloaded = step_position(&mut plant, 0.0_f32, 0.25_f32);
+        }
+        assert!(
+            (overloaded.3 - 0.25_f32).abs() < 1.0e-5_f32,
+            "motor must saturate at 0.25 N·m limit, got {:.3}",
+            overloaded.3
+        );
+        assert!(
+            overloaded.0 < angle_before - 0.05_f32,
+            "overload beyond torque limit must sag joint: before={angle_before:.3}, after={:.3}",
+            overloaded.0
+        );
     }
 }

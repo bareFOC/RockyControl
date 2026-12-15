@@ -14,7 +14,7 @@ mod camera;
 mod scene;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -146,6 +146,27 @@ impl FootContactState {
             self.grf_right_n
         }
     }
+}
+
+/// Live 3D Center of Gravity, DCM (Capture Point), and multi-contact convex
+/// support polygon overlay state in body-leveled viewport coordinates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CogOverlayState {
+    pub show: bool,
+    /// `[x_offset_from_pelvis, com_height_m, z_offset_from_pelvis]` in viewport axes.
+    pub com_pelvis_body_m: [f32; 3],
+    /// DCM offset relative to CoM on the floor `[x, z]` (m).
+    pub dcm_body_rel_xz_m: [f32; 2],
+    /// CoP offset relative to CoM on the floor `[x, z]` (m).
+    pub cop_body_rel_xz_m: [f32; 2],
+    /// CCW 2D convex support polygon vertices relative to CoM `[x, z]` (m).
+    pub support_hull_body_rel_xz: [[f32; 2]; 12],
+    /// Number of active vertices in `support_hull_body_rel_xz` (`0..=12`).
+    pub support_hull_len: usize,
+    /// Signed stability margin from CoM floor projection to support hull edge (m).
+    pub margin_m: f32,
+    /// Active grounded body contacts bitmask.
+    pub grounded_contacts_mask: u16,
 }
 
 /// Locks the scrolling studio floor grid directly to the grounded foot sole(s)
@@ -438,9 +459,181 @@ impl Default for ViewportOptions {
     }
 }
 
-/// Pins the horizontal turntable orbit pivot strictly to the center of the world
-/// origin cross `(0.0, y, 0.0)` while preserving vertical framing and expanding
-/// the framing radius to cover any horizontal URDF offset.
+/// Default sliding time window (seconds) for smoothing the robot Center of Gravity
+/// that drives both the arena floor cross and the turntable camera rotational axis.
+pub const DEFAULT_COG_MA_WINDOW_SEC: f32 = 0.35;
+
+/// Frame-rate-independent time-windowed moving average filter over 3D CoG `[x, y, z]`.
+///
+/// Maintains a FIFO buffer of `(dt_sec, pos)` samples spanning the trailing `window_sec`
+/// with exact partial trimming of the oldest sample so step convergence is invariant to
+/// refresh rate (30 Hz, 60 Hz, 120 Hz, or fixed-step headless tests) and free of drift.
+#[derive(Clone, Debug)]
+pub struct CogMovingAverageFilter {
+    window_sec: f32,
+    samples: VecDeque<(f32, [f32; 3])>,
+    total_dt: f32,
+    current: [f32; 3],
+    seeded: bool,
+}
+
+impl Default for CogMovingAverageFilter {
+    fn default() -> Self {
+        Self::new(DEFAULT_COG_MA_WINDOW_SEC)
+    }
+}
+
+impl CogMovingAverageFilter {
+    pub fn new(window_sec: f32) -> Self {
+        let w = if window_sec.is_finite() && window_sec > 1e-3 {
+            window_sec.clamp(0.02, 5.0)
+        } else {
+            DEFAULT_COG_MA_WINDOW_SEC
+        };
+        Self {
+            window_sec: w,
+            samples: VecDeque::with_capacity(64),
+            total_dt: 0.0,
+            current: [0.0, 0.35, 0.0],
+            seeded: false,
+        }
+    }
+
+    pub fn window_sec(&self) -> f32 {
+        self.window_sec
+    }
+
+    pub fn current(&self) -> [f32; 3] {
+        self.current
+    }
+
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    /// Clears sample history so the next valid CoG observation reseeds immediately
+    /// without sweeping in from the previous session or pose.
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.total_dt = 0.0;
+        self.seeded = false;
+    }
+
+    /// Pushes a new raw 3D CoG sample with frame duration `dt_sec` and returns the
+    /// exact `dt`-weighted moving average over the trailing `window_sec` window.
+    pub fn update(&mut self, sample: [f32; 3], dt_sec: f32) -> [f32; 3] {
+        if !sample[0].is_finite() || !sample[1].is_finite() || !sample[2].is_finite() {
+            return self.current;
+        }
+        if !self.seeded {
+            self.samples.clear();
+            self.samples.push_back((self.window_sec, sample));
+            self.total_dt = self.window_sec;
+            self.current = sample;
+            self.seeded = true;
+            return self.current;
+        }
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, self.window_sec)
+        } else {
+            0.0
+        };
+        if dt <= 1e-6 {
+            return self.current;
+        }
+
+        self.samples.push_back((dt, sample));
+        self.total_dt += dt;
+
+        // Trim oldest samples (partially trimming the head when needed) so the
+        // accumulated duration stays locked to `self.window_sec`.
+        while self.total_dt > self.window_sec {
+            let excess = self.total_dt - self.window_sec;
+            let Some(front) = self.samples.front_mut() else {
+                self.total_dt = 0.0;
+                break;
+            };
+            if front.0 <= excess + 1e-6 {
+                self.total_dt -= front.0;
+                self.samples.pop_front();
+            } else {
+                front.0 -= excess;
+                self.total_dt -= excess;
+                break;
+            }
+        }
+
+        let mut sum_dt = 0.0_f32;
+        let mut sx = 0.0_f32;
+        let mut sy = 0.0_f32;
+        let mut sz = 0.0_f32;
+        for &(w, p) in &self.samples {
+            sum_dt += w;
+            sx += w * p[0];
+            sy += w * p[1];
+            sz += w * p[2];
+        }
+        self.total_dt = sum_dt;
+        if sum_dt > 1e-6 {
+            self.current = [sx / sum_dt, sy / sum_dt, sz / sum_dt];
+        }
+        self.current
+    }
+}
+
+/// Extracts the robot's live 3D Center of Gravity in viewport world space:
+/// uses the exact 36-link physics CoG snapshot when present (pixel-locked with the CoG
+/// plumb-line overlay), falling back to the live geometric centroid of rendered links
+/// on hardware or Home preview views.
+fn live_robot_cog_world(
+    cog_overlay: Option<CogOverlayState>,
+    rig: &KinematicRig,
+    measured_transforms: &HashMap<String, Isometry3<f32>>,
+) -> [f32; 3] {
+    if let Some(cog) = cog_overlay {
+        if cog.com_pelvis_body_m[0].is_finite()
+            && cog.com_pelvis_body_m[1].is_finite()
+            && cog.com_pelvis_body_m[2].is_finite()
+        {
+            let pelvis_xz = measured_transforms
+                .get("base_link")
+                .map(|iso| [iso.translation.vector.x, iso.translation.vector.z])
+                .unwrap_or([0.0, 0.0]);
+            return [
+                pelvis_xz[0] + cog.com_pelvis_body_m[0],
+                cog.com_pelvis_body_m[1].clamp(0.05, 0.85),
+                pelvis_xz[1] + cog.com_pelvis_body_m[2],
+            ];
+        }
+    }
+
+    let mut count = 0.0_f32;
+    let mut sum = [0.0_f32; 3];
+    for vis in &rig.visuals {
+        if let Some(iso) = measured_transforms.get(&vis.link_name) {
+            let world = iso * vis.local_offset;
+            let t = world.translation.vector;
+            if t.x.is_finite() && t.y.is_finite() && t.z.is_finite() {
+                sum[0] += t.x;
+                sum[1] += t.y;
+                sum[2] += t.z;
+                count += 1.0;
+            }
+        }
+    }
+    if count > 0.0 {
+        [
+            sum[0] / count,
+            (sum[1] / count).clamp(0.05, 1.5),
+            sum[2] / count,
+        ]
+    } else {
+        let c = rig.bounds_center();
+        [0.0, c[1].clamp(0.05, 1.5), 0.0]
+    }
+}
+
+/// Computes the fallback origin pivot and bounding framing radius for the active URDF.
 fn rig_pivot_center_and_radius(rig: &KinematicRig) -> ([f32; 3], f32) {
     let c = rig.bounds_center();
     let horiz_ecc = c[0].hypot(c[2]);
@@ -508,6 +701,11 @@ pub struct HumanoidViewport {
     active_drag: Option<ActiveViewportDrag>,
     /// Latest per-foot contact/GRF signal used to mark the rendered feet.
     feet: FootContactState,
+    /// Latest live CoG / DCM / convex support polygon overlay data (Sim mode).
+    cog_overlay: Option<CogOverlayState>,
+    /// 0.35 s time-windowed moving average filter tracking Rocky's 3D CoG for both
+    /// the floor center cross (`XZ`) and turntable camera rotational axis (`XYZ`).
+    cog_filter: CogMovingAverageFilter,
     /// Kinematic planted-foot odometry locking floor grid scroll to grounded soles.
     foot_odometry: PlantedFootOdometry,
     pending_screenshot: Option<Arc<Mutex<Option<Result<ViewportScreenshot, String>>>>>,
@@ -544,6 +742,8 @@ impl HumanoidViewport {
             joint_pick_spheres: Vec::new(),
             active_drag: None,
             feet: FootContactState::default(),
+            cog_overlay: None,
+            cog_filter: CogMovingAverageFilter::default(),
             foot_odometry: PlantedFootOdometry::default(),
             pending_screenshot: None,
         }
@@ -597,21 +797,45 @@ impl HumanoidViewport {
         };
     }
 
+    /// Updates the live 3D CoG plumb-line and convex support-polygon overlay data.
+    pub fn set_cog_overlay_state(&mut self, state: Option<CogOverlayState>) {
+        self.cog_overlay = state;
+    }
+
+    /// Resets the CoG moving average filter so the next rendered frame reseeds
+    /// immediately to Rocky's new posture (used on connect, reset, and Stand Upright).
+    pub fn reset_cog_filter(&mut self) {
+        self.cog_filter.reset();
+    }
+
+    /// Returns the latest moving-average filtered 3D CoG `[x, y, z]` driving the
+    /// floor cross (`x, z`) and camera rotational axis (`x, y, z`).
+    pub fn smoothed_cog(&self) -> [f32; 3] {
+        self.cog_filter.current()
+    }
+
     pub fn notify_rig_changed(&mut self) {
         self.rig_generation = self.rig_generation.wrapping_add(1);
         self.active_drag = None;
         self.foot_odometry.reset();
+        self.cog_filter.reset();
     }
 
-    /// Resets view angle to isometric and frames the active URDF around the origin cross `(0, y, 0)`.
+    /// Resets view angle to isometric and frames the active URDF around the CoG/origin pivot.
     pub fn fit_to_rig(&mut self, rig: &KinematicRig) {
+        self.cog_filter.reset();
         let (center, radius) = rig_pivot_center_and_radius(rig);
         self.orbit
             .apply_preset_for_bounds(CameraPreset::Iso, center, radius);
     }
 
     pub fn apply_preset_for_rig(&mut self, preset: CameraPreset, rig: &KinematicRig) {
-        let (center, radius) = rig_pivot_center_and_radius(rig);
+        let (fallback_center, radius) = rig_pivot_center_and_radius(rig);
+        let center = if self.cog_filter.is_seeded() {
+            self.cog_filter.current()
+        } else {
+            fallback_center
+        };
         self.orbit.apply_preset_for_bounds(preset, center, radius);
     }
 
@@ -646,19 +870,9 @@ impl HumanoidViewport {
         let world_offset = opts.effective_world_offset();
         let world_yaw_rad = opts.effective_world_yaw();
 
-        // Always fit the centered robot's bounding sphere cleanly inside the current
-        // viewport aspect ratio around the origin cross `(0, y, 0)` unless custom
-        // agent framing is explicitly active.
-        if !self.orbit.custom_framing {
-            let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
-            let (pivot_center, pivot_radius) = rig_pivot_center_and_radius(rig);
-            self.orbit
-                .fit_to_bounds(pivot_center, pivot_radius, aspect, CAMERA_FOV_DEG);
-        }
-
         let (eff_pitch_rad, eff_roll_rad) = opts.effective_imu_tilt();
         // Keep the robot's torso aligned to Front (+Z) in viewport coordinates while
-        // the floor grid & arena crosshairs rotate by `-world_yaw_rad` around `(0, 0, 0)`
+        // the floor grid & arena ring rotate by `-world_yaw_rad` around `(0, 0, 0)`
         // and live IMU pitch/roll tilting, dynamic grounding, walking, and falls remain active.
         let eff_yaw_rad = 0.0_f32;
         let measured_transforms =
@@ -668,6 +882,22 @@ impl HumanoidViewport {
         } else {
             HashMap::new()
         };
+
+        // Track Rocky's live 3D Center of Gravity through a 0.35 s time-windowed moving average
+        // and move BOTH the floor center cross (`XZ`) and camera rotational axis (`XYZ`) together.
+        let raw_cog = live_robot_cog_world(self.cog_overlay, rig, &measured_transforms);
+        let filtered_cog = self.cog_filter.update(raw_cog, dt_sec);
+        let cross_center_xz = [filtered_cog[0], filtered_cog[2]];
+
+        // Always fit the robot's bounding sphere cleanly inside the current viewport
+        // aspect ratio around the filtered CoG rotational axis `[cx, cy, cz]` unless
+        // custom agent framing is explicitly active.
+        if !self.orbit.custom_framing {
+            let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
+            let (_, pivot_radius) = rig_pivot_center_and_radius(rig);
+            self.orbit
+                .fit_to_bounds(filtered_cog, pivot_radius, aspect, CAMERA_FOV_DEG);
+        }
 
         // Use true-physics simulator world offset directly when available so genuine
         // Coulomb sliding (e.g. on Ice/Desk or during sharp turns) is visible against
@@ -987,6 +1217,7 @@ impl HumanoidViewport {
             marker_radius,
             world_offset: locked_world_offset,
             world_yaw_rad,
+            cross_center_xz,
             dark_mode: opts.dark_mode,
         };
 
@@ -1109,7 +1340,15 @@ impl HumanoidViewport {
             );
         }
 
-        // 3. Mark each foot with its contact/GRF state on top of the 3D scene.
+        // 3. Draw toggleable 3D CoG plumb-line, DCM capture point & convex support hull
+        self.paint_cog_support_overlay(
+            &overlay_painter,
+            rect,
+            &measured_transforms,
+            opts.dark_mode,
+        );
+
+        // 4. Mark each foot with its contact/GRF state on top of the 3D scene.
         //    Uses the already-computed per-foot transforms, so this is just
         //    two projected circles per frame (cheap, no extra GPU passes).
         self.paint_foot_contact_markers(
@@ -1122,6 +1361,172 @@ impl HumanoidViewport {
         );
 
         interaction
+    }
+
+    /// Draws the live 3D Center of Gravity orb, vertical plumb-line to the arena floor,
+    /// color-coded convex support polygon, and DCM capture-point floor marker.
+    fn paint_cog_support_overlay(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        world_transforms: &HashMap<String, Isometry3<f32>>,
+        dark_mode: bool,
+    ) {
+        let Some(cog) = self.cog_overlay else {
+            return;
+        };
+        if !cog.show {
+            return;
+        }
+        if !cog.com_pelvis_body_m[0].is_finite()
+            || !cog.com_pelvis_body_m[1].is_finite()
+            || !cog.com_pelvis_body_m[2].is_finite()
+        {
+            return;
+        }
+
+        // Anchor directly to rendered `base_link` XZ so the hull & plumb-line stay pixel-locked
+        // to the live 3D robot pose during walking, crouching, crawling, and 90° falls.
+        let pelvis_xz = world_transforms
+            .get("base_link")
+            .map(|iso| [iso.translation.vector.x, iso.translation.vector.z])
+            .unwrap_or([0.0, 0.0]);
+        let com_x = pelvis_xz[0] + cog.com_pelvis_body_m[0];
+        let com_y = cog.com_pelvis_body_m[1].clamp(0.03, 0.75);
+        let com_z = pelvis_xz[1] + cog.com_pelvis_body_m[2];
+
+        // Margin color coding: Emerald (>= 10 mm inside), Amber (0..10 mm near edge), Crimson (< 0 outside).
+        let (status_rgb, hull_fill, hull_stroke) = if cog.margin_m < 0.0 {
+            (
+                Color32::from_rgb(239, 68, 68),
+                Color32::from_rgba_unmultiplied(239, 68, 68, 38),
+                Color32::from_rgba_unmultiplied(220, 38, 38, 225),
+            )
+        } else if cog.margin_m < 0.010 {
+            (
+                Color32::from_rgb(245, 158, 11),
+                Color32::from_rgba_unmultiplied(245, 158, 11, 38),
+                Color32::from_rgba_unmultiplied(217, 119, 6, 220),
+            )
+        } else {
+            (
+                Color32::from_rgb(16, 185, 129),
+                Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                Color32::from_rgba_unmultiplied(5, 150, 105, 215),
+            )
+        };
+
+        // 1. Convex support polygon at ground plane y = +0.002 m (feet, hands, knees, or fallen torso)
+        let n = cog.support_hull_len.min(12);
+        if n >= 2 {
+            let mut poly_px: Vec<Pos2> = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                let v = cog.support_hull_body_rel_xz[i];
+                if !v[0].is_finite() || !v[1].is_finite() {
+                    continue;
+                }
+                let p3 = Point3::new(com_x + v[0], 0.002, com_z + v[1]);
+                if let Some(sp) = self.project_world_to_screen(p3, rect) {
+                    poly_px.push(sp);
+                }
+            }
+            if poly_px.len() >= 3 {
+                painter.add(egui::Shape::convex_polygon(
+                    poly_px.clone(),
+                    hull_fill,
+                    Stroke::NONE,
+                ));
+                let mut closed = poly_px.clone();
+                closed.push(poly_px[0]);
+                painter.add(egui::Shape::line(closed, Stroke::new(2.0, hull_stroke)));
+            } else if poly_px.len() == 2 {
+                painter.line_segment([poly_px[0], poly_px[1]], Stroke::new(2.2, hull_stroke));
+            }
+            for &pt in &poly_px {
+                painter.circle_filled(pt, 2.6, hull_stroke);
+            }
+        }
+
+        // 2. Vertical CoG plumb-line from elevated 3D CoM orb straight to floor projection
+        let com_3d_px = self.project_world_to_screen(Point3::new(com_x, com_y, com_z), rect);
+        let com_floor_px = self.project_world_to_screen(Point3::new(com_x, 0.003, com_z), rect);
+
+        if let (Some(top_px), Some(bot_px)) = (com_3d_px, com_floor_px) {
+            let line_col = Color32::from_rgba_unmultiplied(
+                status_rgb.r(),
+                status_rgb.g(),
+                status_rgb.b(),
+                185,
+            );
+            painter.line_segment([top_px, bot_px], Stroke::new(1.8, line_col));
+        }
+
+        // 3. DCM (Capture Point) floor tick + leader line from CoG floor projection
+        if cog.dcm_body_rel_xz_m[0].is_finite() && cog.dcm_body_rel_xz_m[1].is_finite() {
+            let dcm_dist = cog.dcm_body_rel_xz_m[0].hypot(cog.dcm_body_rel_xz_m[1]);
+            let dcm_p3 = Point3::new(
+                com_x + cog.dcm_body_rel_xz_m[0],
+                0.0035,
+                com_z + cog.dcm_body_rel_xz_m[1],
+            );
+            if let Some(dcm_px) = self.project_world_to_screen(dcm_p3, rect) {
+                let dcm_col = Color32::from_rgb(14, 165, 233);
+                if let Some(bot_px) = com_floor_px {
+                    if dcm_dist > 0.004 {
+                        painter.line_segment(
+                            [bot_px, dcm_px],
+                            Stroke::new(1.6, Color32::from_rgba_unmultiplied(14, 165, 233, 210)),
+                        );
+                    }
+                }
+                let r = 4.2;
+                let diamond = vec![
+                    pos2(dcm_px.x, dcm_px.y - r),
+                    pos2(dcm_px.x + r, dcm_px.y),
+                    pos2(dcm_px.x, dcm_px.y + r),
+                    pos2(dcm_px.x - r, dcm_px.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    diamond,
+                    dcm_col,
+                    Stroke::new(1.2, Color32::WHITE),
+                ));
+            }
+        }
+
+        // 4. Floor CoG projection dot + tabular stability margin readout
+        if let Some(bot_px) = com_floor_px {
+            let rim = if dark_mode {
+                Color32::from_rgb(15, 23, 42)
+            } else {
+                Color32::WHITE
+            };
+            painter.circle_filled(bot_px, 5.2, status_rgb);
+            painter.circle_stroke(bot_px, 5.2, Stroke::new(1.6, rim));
+            if rect.width() > 360.0 {
+                let margin_mm = cog.margin_m * 1000.0;
+                let label = format!("CoG {:+.0}mm", margin_mm);
+                let text_bg = if dark_mode {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 200)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                };
+                let anchor = pos2(bot_px.x + 8.0, bot_px.y - 11.0);
+                let galley = painter.layout_no_wrap(label, FontId::monospace(10.0), status_rgb);
+                let bg_rect = Rect::from_min_size(
+                    pos2(anchor.x - 3.0, anchor.y - 1.5),
+                    galley.size() + vec2(6.0, 3.0),
+                );
+                painter.rect_filled(bg_rect, CornerRadius::same(4), text_bg);
+                painter.galley(anchor, galley, status_rgb);
+            }
+        }
+
+        // 5. Elevated 3D CoM orb
+        if let Some(top_px) = com_3d_px {
+            painter.circle_filled(top_px, 5.5, status_rgb);
+            painter.circle_stroke(top_px, 5.5, Stroke::new(1.8, Color32::WHITE));
+        }
     }
 
     /// Draws ground-plane CoG load rings, Coulomb friction utilization coloring,
@@ -1897,6 +2302,99 @@ mod tests {
             "expected +0.015 m world X travel when walking forward at +90 deg heading, got {:?}",
             travel
         );
+    }
+
+    #[test]
+    fn cog_moving_average_is_framerate_invariant_smooth_and_reseeds_on_reset() {
+        // 1. Instant seed on first sample (zero startup sweep from origin)
+        let mut f60 = CogMovingAverageFilter::new(DEFAULT_COG_MA_WINDOW_SEC);
+        let init = f60.update([0.02, 0.34, -0.01], 1.0 / 60.0);
+        assert_eq!(init, [0.02, 0.34, -0.01]);
+
+        // 2. Step change (e.g. supine fall moving CoG back -0.18 m and down to 0.08 m):
+        // compare 30 Hz vs 60 Hz vs 120 Hz at the exact midpoint (0.175 s) and full window (0.35 s).
+        let target = [0.02, 0.08, -0.19];
+        let mut f30 = CogMovingAverageFilter::new(DEFAULT_COG_MA_WINDOW_SEC);
+        let mut f120 = CogMovingAverageFilter::new(DEFAULT_COG_MA_WINDOW_SEC);
+        f30.update(init, 1.0 / 30.0);
+        f120.update(init, 1.0 / 120.0);
+
+        // Advance exactly 0.175 s (half of 0.35 s window) at three different refresh rates
+        for _ in 0..7 {
+            f30.update(target, 0.025);
+        }
+        for _ in 0..14 {
+            f60.update(target, 0.0125);
+        }
+        for _ in 0..28 {
+            f120.update(target, 0.00625);
+        }
+        let expected_mid = [0.02, 0.21, -0.10];
+        for (label, got) in [
+            ("30Hz", f30.current()),
+            ("60Hz", f60.current()),
+            ("120Hz", f120.current()),
+        ] {
+            for axis in 0..3 {
+                assert!(
+                    (got[axis] - expected_mid[axis]).abs() < 1e-4,
+                    "{label} midpoint axis {axis} mismatch: got={got:?}, expected={expected_mid:?}"
+                );
+            }
+        }
+
+        // Advance another 0.175 s -> full 0.35 s elapsed -> exact convergence to fallen CoG
+        for _ in 0..14 {
+            f60.update(target, 0.0125);
+        }
+        let converged = f60.current();
+        for axis in 0..3 {
+            assert!(
+                (converged[axis] - target[axis]).abs() < 1e-4,
+                "filter must converge cleanly after 0.35 s: got={converged:?}, target={target:?}"
+            );
+        }
+
+        // 3. Non-finite sample is ignored without corrupting state
+        let safe = f60.update([f32::NAN, 0.2, 0.0], 0.016);
+        assert_eq!(safe, converged);
+
+        // 4. Reset reseeds immediately to new upright CoG on next frame
+        f60.reset();
+        let reseeded = f60.update([0.0, 0.35, 0.0], 0.016);
+        assert_eq!(reseeded, [0.0, 0.35, 0.0]);
+    }
+
+    #[test]
+    fn off_axis_fallen_cog_keeps_cross_center_locked_across_360_degree_orbit() {
+        let mut vp = HumanoidViewport::new();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+
+        // Simulate Rocky fallen supine/off-axis: CoG shifted to X=+0.05 m, Y=0.09 m, Z=-0.18 m.
+        let fallen_cog = vp.cog_filter.update([0.05, 0.09, -0.18], 0.016);
+        vp.orbit
+            .fit_to_bounds(fallen_cog, 0.45, 1.5, CAMERA_FOV_DEG);
+        assert!((vp.orbit.target[0] - 0.05).abs() < 1e-6);
+        assert!((vp.orbit.target[1] - 0.09).abs() < 1e-6);
+        assert!((vp.orbit.target[2] + 0.18).abs() < 1e-6);
+
+        // The floor cross sits directly below the filtered CoG at (cx, 0.0015, cz).
+        let cross_center = Point3::new(fallen_cog[0], 0.0015, fallen_cog[2]);
+        vp.orbit.apply_preset(CameraPreset::Front);
+        let p0 = vp
+            .project_world_to_screen(cross_center, rect)
+            .expect("project moved cross center at Front");
+
+        for &deg in &[35.0_f32, 90.0, 145.0, 180.0, 240.0, 315.0] {
+            vp.orbit.set_custom_orbit(None, None, Some(deg), None);
+            let p = vp
+                .project_world_to_screen(cross_center, rect)
+                .expect("project moved cross center at rotated yaw");
+            assert!(
+                (p.x - p0.x).abs() < 1e-2 && (p.y - p0.y).abs() < 1e-2,
+                "CoG-tracked cross center must stay screen-locked across 360-deg orbit: deg={deg}, p0={p0:?}, p={p:?}"
+            );
+        }
     }
 }
 

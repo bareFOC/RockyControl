@@ -74,7 +74,7 @@ impl RockyStudioApp {
         ) {
             let measured_rad = self.model.latest_telemetry.measured_rad[sel];
             let applied_rad = self.model.latest_telemetry.applied_target_rad[sel];
-            let raw_rad = rk_control::calibrated_to_raw(measured_rad, &cal);
+            let raw_rad = rk_sim::calibrated_joint_to_raw(sel, &cal, measured_rad);
             let ma = self.model.latest_telemetry.current_ma[sel];
             let temp = self.model.latest_telemetry.temp_c[sel];
 

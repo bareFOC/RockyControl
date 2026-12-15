@@ -229,7 +229,7 @@ impl McpHost for HeadlessHost {
         if self.model.requested_mode == ControlMode::Drive {
             self.model.target_rad[joint_idx] = clamped;
         } else {
-            let raw = rk_control::calibrated_to_raw(clamped, &cal);
+            let raw = rk_sim::calibrated_joint_to_raw(joint_idx, &cal, clamped);
             self.transport.set_virtual_hand_angle(joint_idx, raw);
             self.model.target_rad[joint_idx] = clamped;
         }

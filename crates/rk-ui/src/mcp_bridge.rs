@@ -726,8 +726,15 @@ impl McpHost for RockyStudioApp {
         if let Some(f) = self.transport.sim_faults_mut() {
             f.drop_heartbeat = false;
         }
-        self.transport.reset_upright();
+        let upright_pose = self.model.rig.default_pose();
+        self.transport.reset_upright_with_pose(
+            self.model.rig.joints.len(),
+            &self.model.calibration,
+            upright_pose,
+        );
+        self.model.target_rad = upright_pose;
         self.model.reset_estop();
+        self.viewport.reset_cog_filter();
     }
 
     fn reset_experiment(&mut self) -> Result<String, String> {
@@ -749,6 +756,7 @@ impl McpHost for RockyStudioApp {
         self.sim_time_sec = 0.0;
         self.sim_control_accum_sec = 0.0;
         self.sim_catchup_cap_hit = false;
+        self.viewport.reset_cog_filter();
         Ok("Simulation experiment reset: kernel, plant, faults, wire, recorder, host sequencing, fall/recovery state and UI history are clean.".to_string())
     }
 

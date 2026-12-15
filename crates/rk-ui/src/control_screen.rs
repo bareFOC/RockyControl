@@ -24,7 +24,7 @@ use rk_proto::{
     BalanceGains, ControlMode, FallOrientation, FaultFlags, LocomotionMode, SurfacePreset,
     UvcGaitConfig, estimator_valid, uvc_phase,
 };
-use rk_viewport::{CameraPreset, DragMode, FootContactState, ViewportOptions};
+use rk_viewport::{CameraPreset, CogOverlayState, DragMode, FootContactState, ViewportOptions};
 
 use crate::{ControlTool, PushStrength, RecoveryState, RockyStudioApp, theme};
 
@@ -134,6 +134,17 @@ impl RockyStudioApp {
             show_slip_visualizer: self.show_slip_visualizer,
             body_weight_n: 13.67,
         });
+        let cog_overlay = self.transport.cog_support_snapshot().map(|snap| CogOverlayState {
+            show: self.show_cog_overlay,
+            com_pelvis_body_m: snap.com_pelvis_body_m,
+            dcm_body_rel_xz_m: snap.dcm_body_rel_xz_m,
+            cop_body_rel_xz_m: snap.cop_body_rel_xz_m,
+            support_hull_body_rel_xz: snap.support_hull_body_rel_xz,
+            support_hull_len: snap.support_hull_body_len,
+            margin_m: snap.margin_m,
+            grounded_contacts_mask: snap.grounded_contacts_mask,
+        });
+        self.viewport.set_cog_overlay_state(cog_overlay);
 
         let interaction = self.viewport.show(
             ui,
@@ -287,11 +298,22 @@ impl RockyStudioApp {
                             .color(theme::ink_secondary()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_supine_rest = telem.active_mode == ControlMode::Teach
+                            && !fallen
+                            && telem.imu.available
+                            && telem.imu.pitch_rad <= -1.25
+                            && telem.imu.roll_rad.abs() < 0.75;
                         let is_jogging = phase == uvc_phase::WALKING
                             && self.model.walk_cmd.locomotion_mode == LocomotionMode::Walk
                             && self.model.walk_cmd.vx.abs() > 0.65_f32;
                         let (badge, col) = if fallen {
                             ("FALL", theme::accent_danger())
+                        } else if uvc_phase::is_standup_active(phase) {
+                            (phase_label, theme::accent_drive())
+                        } else if uvc_phase::is_park_active(phase) {
+                            ("PARK", theme::accent_drive())
+                        } else if is_supine_rest {
+                            ("SUPINE", theme::accent_primary())
                         } else if phase == uvc_phase::FALL_TUCK {
                             ("TUCK", theme::accent_danger())
                         } else if uvc_phase::is_crawl_active(phase) {
@@ -317,6 +339,8 @@ impl RockyStudioApp {
                         let mask = telem.estimator.contact_mask & 0b11;
                         let sup_lbl = if mask == 0b11 {
                             "L+R ·"
+                        } else if mask == 0 && telem.imu.pitch_rad <= -1.25 {
+                            "BACK ·"
                         } else if telem.balance.support_foot == 1 {
                             "L ·"
                         } else {
@@ -394,7 +418,7 @@ impl RockyStudioApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let bal_on = self.model.walk_cmd.balance_enabled;
-                    let bal_w = (ui.available_width() - 68.0).max(86.0);
+                    let bal_w = (ui.available_width() - 104.0).max(86.0);
                     let bal_btn = egui::Button::new(
                         RichText::new(if bal_on { "Balance ON" } else { "Balance OFF" })
                             .strong()
@@ -430,16 +454,20 @@ impl RockyStudioApp {
                     }
 
                     let reset_btn = egui::Button::new(
-                        RichText::new("Reset")
+                        RichText::new("Stand Upright")
                             .strong()
-                            .size(12.0)
+                            .size(11.5)
                             .color(theme::ink_primary()),
                     )
                     .fill(theme::bg_subtle())
                     .stroke(Stroke::new(1.0, theme::border_hairline()))
-                    .min_size(Vec2::new(62.0, 34.0))
+                    .min_size(Vec2::new(98.0, 34.0))
                     .corner_radius(CornerRadius::same(7));
-                    if ui.add(reset_btn).clicked() {
+                    if ui
+                        .add(reset_btn)
+                        .on_hover_text("Quick-test shortcut: snap Rocky upright at 0° pitch/roll")
+                        .clicked()
+                    {
                         self.manual_reset_upright_and_clear();
                         self.model.status_message =
                             "Reset Rocky upright at 0° pitch/roll.".to_string();
@@ -449,8 +477,18 @@ impl RockyStudioApp {
                 if self.model.requested_mode == ControlMode::Teach && !self.model.is_estop_active()
                 {
                     ui.add_space(6.0);
+                    let cta_label = if uvc_phase::is_park_active(phase) {
+                        "PARKING · RESUME DRIVE"
+                    } else if telem.imu.available
+                        && telem.imu.pitch_rad <= -1.25
+                        && telem.imu.roll_rad.abs() < 0.75
+                    {
+                        "ENGAGE DRIVE · STAND UP"
+                    } else {
+                        "ENGAGE DRIVE"
+                    };
                     let drive_cta = egui::Button::new(
-                        RichText::new("ENGAGE DRIVE")
+                        RichText::new(cta_label)
                             .strong()
                             .size(12.5)
                             .color(Color32::WHITE),
@@ -1088,15 +1126,18 @@ impl RockyStudioApp {
 
                             ui.add_space(5.0);
 
-                            // Row 2: Surface Friction Presets (Mat | Desk | Ice) + Slip Toggle
+                            // Row 2: Surface Friction Presets (Mat | Desk | Ice) + CoG + Slip Toggles
                             let cur_mu = self
                                 .transport
                                 .sim_faults_mut()
                                 .map(|f| f.foot_friction_mu)
                                 .unwrap_or(SurfacePreset::Mat.friction_mu());
                             let gap = 4.0;
-                            let slip_w = 52.0;
-                            let surf_w = ((inner_w - slip_w - gap * 3.0) / 3.0).floor().max(44.0);
+                            let cog_w = 42.0;
+                            let slip_w = 42.0;
+                            let surf_w = ((inner_w - cog_w - slip_w - gap * 4.0) / 3.0)
+                                .floor()
+                                .max(42.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for preset in [
@@ -1110,7 +1151,7 @@ impl RockyStudioApp {
                                     let btn = egui::Button::new(
                                         RichText::new(lbl)
                                             .strong()
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(if active {
                                                 Color32::WHITE
                                             } else {
@@ -1144,11 +1185,45 @@ impl RockyStudioApp {
                                     }
                                 }
 
+                                let cog_on = self.show_cog_overlay;
+                                let cog_btn = egui::Button::new(
+                                    RichText::new("CoG")
+                                        .strong()
+                                        .size(10.0)
+                                        .color(if cog_on {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::ink_secondary()
+                                        }),
+                                )
+                                .fill(if cog_on {
+                                    theme::accent_primary()
+                                } else {
+                                    theme::bg_subtle()
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if cog_on {
+                                        theme::accent_primary()
+                                    } else {
+                                        theme::border_hairline()
+                                    },
+                                ))
+                                .min_size(Vec2::new(cog_w, 26.0))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(cog_btn)
+                                    .on_hover_text("Toggle 3D CoG plumb-line, DCM capture point & support polygon")
+                                    .clicked()
+                                {
+                                    self.show_cog_overlay = !self.show_cog_overlay;
+                                }
+
                                 let slip_on = self.show_slip_visualizer;
                                 let slip_btn = egui::Button::new(
                                     RichText::new("Slip")
                                         .strong()
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(if slip_on {
                                             Color32::WHITE
                                         } else {
@@ -1172,7 +1247,7 @@ impl RockyStudioApp {
                                 .corner_radius(CornerRadius::same(6));
                                 if ui
                                     .add(slip_btn)
-                                    .on_hover_text("Toggle 3D CoG rings, slip arrows & spin arcs")
+                                    .on_hover_text("Toggle 3D foot contact rings, slip arrows & spin arcs")
                                     .clicked()
                                 {
                                     self.show_slip_visualizer = !self.show_slip_visualizer;
@@ -2265,6 +2340,7 @@ impl RockyStudioApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                 ui.checkbox(&mut self.viewport.show_grid, "Arena Floor");
+                ui.checkbox(&mut self.show_cog_overlay, "CoG / Support Hull");
                 ui.checkbox(&mut self.show_slip_visualizer, "Slip Vectors");
                 ui.checkbox(&mut self.viewport.show_joint_markers, "Joint Markers");
                 ui.checkbox(&mut self.show_target_ghost, "Target Ghost");

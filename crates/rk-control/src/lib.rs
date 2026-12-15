@@ -214,6 +214,37 @@ pub fn calibrated_to_raw(cal_rad: f32, cal: &JointCalibration) -> f32 {
     calibrated_to_raw_with_ratio(cal_rad, cal, 1.0_f32)
 }
 
+/// Canonical flat-on-back supine resting posture (anatomical/calibrated radians)
+/// matching Pose 0 of the MCU-native 4-stage `StandUpSit -> StandUpTuck -> StandUpSquat -> StandUpRise`
+/// startup sequence. Legs are relaxed and extended flat; arms rest naturally at the sides.
+pub fn supine_rest_pose_for_profile(profile: &RobotProfile) -> [f32; MAX_JOINTS] {
+    let mut pose = [0.0_f32; MAX_JOINTS];
+    let ji = &profile.joint_indices;
+    let mut set = |opt: Option<u8>, val: f32| {
+        if let Some(idx) = opt {
+            let i = idx as usize;
+            if i < MAX_JOINTS {
+                pose[i] = val;
+            }
+        }
+    };
+    set(ji.l_hip_roll, 0.04_f32);
+    set(ji.r_hip_roll, -0.04_f32);
+    set(ji.l_hip_pitch, -0.04_f32);
+    set(ji.r_hip_pitch, -0.04_f32);
+    set(ji.l_knee_pitch, 0.08_f32);
+    set(ji.r_knee_pitch, 0.08_f32);
+    set(ji.l_ankle_pitch, 0.08_f32);
+    set(ji.r_ankle_pitch, 0.08_f32);
+    set(ji.l_ankle_roll, -0.04_f32);
+    set(ji.r_ankle_roll, 0.04_f32);
+    set(ji.l_shoulder_roll, 0.06_f32);
+    set(ji.r_shoulder_roll, -0.06_f32);
+    set(ji.l_elbow_pitch, -0.05_f32);
+    set(ji.r_elbow_pitch, -0.05_f32);
+    pose
+}
+
 #[derive(Clone, Debug)]
 pub struct DirectServoKernel {
     profile: &'static RobotProfile,
@@ -243,6 +274,9 @@ pub struct DirectServoKernel {
     /// pelvis (which would command a foot placement under the falling body).
     last_support_mask: u8,
     uvc_blend: f32,
+    /// True when the host requested `Teach` while standing upright and the kernel is
+    /// executing a graceful `ParkSquat` descent before releasing motor torque.
+    park_squat_pending: bool,
     /// Orientation captured at the most recent `TILT_FALL_CUTOFF` latch
     /// (`fall_orientation::*` wire code). Persists while the fault is latched.
     fall_orientation: u8,
@@ -311,6 +345,7 @@ impl DirectServoKernel {
             estimator: KinematicEstimator::new(),
             last_support_mask: 0b11,
             uvc_blend: 0.0,
+            park_squat_pending: false,
             fall_orientation: fall_orientation::UNKNOWN,
             rx_crc_errors: 0,
             rx_version_mismatches: 0,
@@ -607,7 +642,7 @@ impl DirectServoKernel {
                         && g.compliance_scale.is_finite()
                     {
                         let foot_half = g.foot_half_length_m.clamp(0.015, 0.12);
-                        let fall_cutoff = g.fall_cutoff_rad.clamp(0.30, 1.35);
+                        let fall_cutoff = g.fall_cutoff_rad.clamp(0.30, 2.10);
                         self.balance_gains = BalanceGains {
                             uvc_gain_pitch: g.uvc_gain_pitch.clamp(0.0, 1.5),
                             uvc_gain_roll: g.uvc_gain_roll.clamp(0.0, 1.5),
@@ -668,6 +703,7 @@ impl DirectServoKernel {
                     self.uvc.reset();
                     self.estimator.reset();
                     self.uvc_blend = 0.0;
+                    self.park_squat_pending = false;
                     self.slip.reset();
                     self.impact.reset();
                     self.fall_orientation = fall_orientation::UNKNOWN;
@@ -695,16 +731,48 @@ impl DirectServoKernel {
 
             if cmd.mode == ControlMode::EStop {
                 self.active_mode = ControlMode::EStop;
+                self.park_squat_pending = false;
                 self.latched_faults.insert(FaultFlags::ESTOP_ACTIVE);
             } else if !cleared_faults_this_tick && self.active_mode != ControlMode::EStop {
+                let ji_mode = &self.profile.joint_indices;
+                let has_humanoid_legs = self.joint_count >= 17
+                    && ji_mode.l_hip_pitch.is_some()
+                    && ji_mode.l_knee_pitch.is_some()
+                    && ji_mode.r_hip_pitch.is_some()
+                    && ji_mode.r_knee_pitch.is_some();
                 if cmd.mode == ControlMode::Drive && self.active_mode == ControlMode::Teach {
                     // Enforce MCU-side bumpless sync on Teach -> Drive
                     self.applied_target_rad = measured_rad;
                     self.uvc.reset();
                     self.uvc_blend = 0.0;
+                    self.park_squat_pending = false;
                     self.impact.reset();
+                    self.active_mode = ControlMode::Drive;
+                } else if cmd.mode == ControlMode::Drive && self.park_squat_pending {
+                    // Operator re-engaged Drive mid-park: resume upright balance smoothly.
+                    self.park_squat_pending = false;
+                    self.uvc.cancel_park_squat();
+                    self.active_mode = ControlMode::Drive;
+                } else if cmd.mode == ControlMode::Teach && self.active_mode == ControlMode::Drive {
+                    if self.park_squat_pending {
+                        // Continue lowering into low squat until `park_complete` fires.
+                        self.active_mode = ControlMode::Drive;
+                    } else if has_humanoid_legs
+                        && self.uvc_blend > 0.25_f32
+                        && self.uvc.phase().is_standing_for_park()
+                    {
+                        // Standing upright -> automatically squat down before cutting torque.
+                        self.park_squat_pending = true;
+                        self.uvc.request_park_squat();
+                        self.active_mode = ControlMode::Drive;
+                    } else {
+                        self.park_squat_pending = false;
+                        self.active_mode = ControlMode::Teach;
+                    }
+                } else {
+                    self.park_squat_pending = false;
+                    self.active_mode = cmd.mode;
                 }
-                self.active_mode = cmd.mode;
             }
         }
 
@@ -838,9 +906,17 @@ impl DirectServoKernel {
         let walk = self.last_walk_cmd;
         let crawl_active =
             walk.locomotion_mode == LocomotionMode::Crawl || self.uvc.is_crawl_active();
+        let supine_startup = self.active_mode == ControlMode::Drive
+            && !self.uvc.is_initialized()
+            && uvc::is_supine_rest_attitude(&pelvis_imu);
+        let posture_transition_active = crawl_active
+            || self.uvc.is_standup_active()
+            || self.uvc.is_park_active()
+            || self.park_squat_pending
+            || supine_startup;
         let pelvis_tilt = pelvis_imu.pitch_rad.abs().max(pelvis_imu.roll_rad.abs());
         let ukemi_active = self.active_mode == ControlMode::Drive
-            && !crawl_active
+            && !posture_transition_active
             && pelvis_tilt >= self.balance_gains.ukemi_tilt_rad
             && pelvis_tilt < self.balance_gains.fall_cutoff_rad;
         estimator_telem.ukemi_active = ukemi_active;
@@ -860,9 +936,9 @@ impl DirectServoKernel {
         if self.active_mode == ControlMode::Drive && humanoid_legs_available {
             let uvc_engaged = walk.balance_enabled
                 || walk.walk_enabled
-                || crawl_active
+                || posture_transition_active
                 || walk.height_offset.abs() > 0.02_f32;
-            let tilt_exceeded = !crawl_active
+            let tilt_exceeded = !posture_transition_active
                 && pelvis_tilt >= self.balance_gains.fall_cutoff_rad;
 
             if uvc_engaged || tilt_exceeded || self.uvc.phase() == UvcPhase::FallTuck {
@@ -878,6 +954,7 @@ impl DirectServoKernel {
                 if uvc_out.fall_cutoff_ready {
                     // Protective tuck complete -> drop torque & latch TILT_FALL_CUTOFF
                     self.active_mode = ControlMode::EStop;
+                    self.park_squat_pending = false;
                     self.latched_faults.insert(FaultFlags::TILT_FALL_CUTOFF);
                     self.fall_orientation = if uvc_out.fall_orientation != fall_orientation::UNKNOWN
                     {
@@ -885,16 +962,31 @@ impl DirectServoKernel {
                     } else {
                         classify_fall(&pelvis_imu).to_wire()
                     };
+                } else if self.park_squat_pending && uvc_out.park_complete {
+                    // Safe low squat settled -> release motor torque cleanly into Teach mode.
+                    self.park_squat_pending = false;
+                    self.active_mode = ControlMode::Teach;
+                    self.uvc.reset();
+                    self.uvc_blend = 0.0;
+                    self.applied_target_rad = measured_rad;
                 } else {
                     let target_blend = 1.0_f32;
-                    let ramp_rate =
-                        if uvc_out.in_fall_tuck || uvc_out.phase == UvcPhase::ActiveCatchStep {
-                            24.0_f32
-                        } else {
-                            8.0_f32
-                        };
-                    self.uvc_blend +=
-                        (target_blend - self.uvc_blend) * (dt * ramp_rate).clamp(0.0, 1.0);
+                    let is_direct_posture =
+                        uvc_out.phase.is_standup_phase() || uvc_out.phase.is_park_phase();
+                    if is_direct_posture {
+                        // Slew-rate limiter in step 6 smoothly interpolates from `measured_rad`
+                        // without mixing in stale host standing targets during supine stand-up/park.
+                        self.uvc_blend = 1.0_f32;
+                    } else {
+                        let ramp_rate =
+                            if uvc_out.in_fall_tuck || uvc_out.phase == UvcPhase::ActiveCatchStep {
+                                24.0_f32
+                            } else {
+                                8.0_f32
+                            };
+                        self.uvc_blend +=
+                            (target_blend - self.uvc_blend) * (dt * ramp_rate).clamp(0.0, 1.0);
+                    }
                     let b = self.uvc_blend;
                     let set_lerp = |dst: &mut [f32; MAX_JOINTS], opt: Option<u8>, t: f32| {
                         if let Some(idx) = opt {
@@ -942,9 +1034,17 @@ impl DirectServoKernel {
                     gait_phase_rad: uvc_out.gait_phase_rad,
                     pitch_corr_rad: uvc_out.pitch_corr_rad,
                     roll_corr_rad: uvc_out.roll_corr_rad,
-                    balance_active: walk.balance_enabled && !uvc_out.fall_cutoff_ready,
-                    walk_active: uvc_out.walk_active && !uvc_out.fall_cutoff_ready,
-                    uvc_phase: uvc_out.phase.to_wire(),
+                    balance_active: self.active_mode == ControlMode::Drive
+                        && walk.balance_enabled
+                        && !uvc_out.fall_cutoff_ready,
+                    walk_active: self.active_mode == ControlMode::Drive
+                        && uvc_out.walk_active
+                        && !uvc_out.fall_cutoff_ready,
+                    uvc_phase: if self.active_mode == ControlMode::Teach {
+                        uvc_phase::IDLE
+                    } else {
+                        uvc_out.phase.to_wire()
+                    },
                     support_foot: uvc_out.support_foot,
                     foot_dx_m: uvc_out.foot_dx_m,
                     foot_dy_m: uvc_out.foot_dy_m,
@@ -2091,5 +2191,138 @@ mod tests {
         };
         kernel.step(15, 0.005, Some(&cmd3), &fb);
         assert_eq!(kernel.impact_wire_config(), ic);
+    }
+
+    #[test]
+    fn supine_standup_and_park_squat_kernel_contract() {
+        let cal = [JointCalibration {
+            min_rad: -3.0,
+            max_rad: 3.0,
+            ..Default::default()
+        }; 21];
+        let mut kernel = DirectServoKernel::new(28, &cal);
+        let mut fb = RawServoFeedback::default();
+        let supine_pose = supine_rest_pose_for_profile(kernel.profile());
+        fb.raw_angle_rad = supine_pose;
+        fb.imu = ImuState {
+            available: true,
+            pitch_rad: -core::f32::consts::FRAC_PI_2,
+            roll_rad: 0.0,
+            gravity: [0.0, 0.0, -9.81],
+            ..Default::default()
+        };
+
+        let mut seq = 1u32;
+        let mut now_ms = 0u32;
+        let mut seen_sit = false;
+        let mut seen_tuck = false;
+        let mut seen_squat = false;
+        let mut seen_rise = false;
+        let mut seen_ready = false;
+
+        // 1. Engage Drive from supine -> must progress through all 4 stages into READY_WATCH
+        for _ in 0..800 {
+            now_ms += 5;
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 21) - 1,
+                speed_limit_pct: 100,
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            let out = kernel.step(now_ms, 0.005, Some(&cmd), &fb);
+            assert!(
+                !out.telemetry.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+                "Supine stand-up must never latch TILT_FALL_CUTOFF (phase={})",
+                out.telemetry.balance.uvc_phase
+            );
+            let phase = out.telemetry.balance.uvc_phase;
+            let p = out.telemetry.balance.gait_phase_rad.clamp(0.0, 1.0);
+            if phase == uvc_phase::STANDUP_SIT {
+                seen_sit = true;
+            } else if phase == uvc_phase::STANDUP_TUCK {
+                seen_tuck = true;
+            } else if phase == uvc_phase::STANDUP_SQUAT {
+                seen_squat = true;
+            } else if phase == uvc_phase::STANDUP_RISE {
+                seen_rise = true;
+            } else if phase == uvc_phase::READY_WATCH {
+                seen_ready = true;
+                break;
+            }
+            if uvc_phase::is_standup_active(phase) {
+                fb.imu.pitch_rad = -core::f32::consts::FRAC_PI_2 * (1.0 - p);
+            } else {
+                fb.imu.pitch_rad = 0.0;
+            }
+            fb.raw_angle_rad = out.servo_cmd.raw_target_rad;
+        }
+        assert!(seen_sit, "must pass through STANDUP_SIT");
+        assert!(seen_tuck, "must pass through STANDUP_TUCK");
+        assert!(seen_squat, "must pass through STANDUP_SQUAT");
+        assert!(seen_rise, "must pass through STANDUP_RISE");
+        assert!(seen_ready, "must settle into READY_WATCH");
+
+        // 2. Request Teach while standing -> must enter PARK_SQUAT before dropping to Teach
+        let mut seen_park = false;
+        let mut reached_teach = false;
+        for _ in 0..400 {
+            now_ms += 5;
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Teach,
+                torque_mask: 0,
+                speed_limit_pct: 100,
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            let out = kernel.step(now_ms, 0.005, Some(&cmd), &fb);
+            if out.telemetry.balance.uvc_phase == uvc_phase::PARK_SQUAT {
+                seen_park = true;
+                assert_eq!(out.telemetry.active_mode, ControlMode::Drive);
+            }
+            if out.telemetry.active_mode == ControlMode::Teach {
+                assert_eq!(out.telemetry.torque_state_mask, 0);
+                reached_teach = true;
+                break;
+            }
+            fb.raw_angle_rad = out.servo_cmd.raw_target_rad;
+        }
+        assert!(seen_park, "Drive -> Teach from standing must execute PARK_SQUAT");
+        assert!(reached_teach, "PARK_SQUAT must complete into Teach with zero torque");
+
+        // 3. E-Stop during stand-up must cut torque immediately on the exact same tick
+        let mut kernel2 = DirectServoKernel::new(28, &cal);
+        let mut fb2 = RawServoFeedback::default();
+        fb2.raw_angle_rad = supine_pose;
+        fb2.imu = ImuState {
+            available: true,
+            pitch_rad: -core::f32::consts::FRAC_PI_2,
+            roll_rad: 0.0,
+            gravity: [0.0, 0.0, -9.81],
+            ..Default::default()
+        };
+        let drive_cmd = HostToMcu {
+            seq: 1,
+            mode: ControlMode::Drive,
+            torque_mask: (1u64 << 21) - 1,
+            speed_limit_pct: 100,
+            ..Default::default()
+        };
+        let out_start = kernel2.step(5, 0.005, Some(&drive_cmd), &fb2);
+        assert_eq!(out_start.telemetry.balance.uvc_phase, uvc_phase::STANDUP_SIT);
+        let estop_cmd = HostToMcu {
+            seq: 2,
+            mode: ControlMode::EStop,
+            torque_mask: 0,
+            ..Default::default()
+        };
+        let out_estop = kernel2.step(10, 0.005, Some(&estop_cmd), &fb2);
+        assert_eq!(out_estop.telemetry.active_mode, ControlMode::EStop);
+        assert_eq!(out_estop.telemetry.torque_state_mask, 0);
+        assert_eq!(out_estop.servo_cmd.torque_mask, 0);
     }
 }

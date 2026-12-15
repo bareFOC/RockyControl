@@ -374,7 +374,7 @@ impl RockyStudioApp {
             let clamped = angles_rad[idx].clamp(cal.min_rad, cal.max_rad);
             self.model.target_rad[idx] = clamped;
             if self.model.requested_mode == ControlMode::Teach {
-                let raw = rk_control::calibrated_to_raw(clamped, &cal);
+                let raw = rk_sim::calibrated_joint_to_raw(idx, &cal, clamped);
                 self.transport.set_virtual_hand_angle(idx, raw);
             }
         }

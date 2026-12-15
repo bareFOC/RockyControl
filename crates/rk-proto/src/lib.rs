@@ -630,9 +630,30 @@ pub mod uvc_phase {
     pub const CRAWL_KNEEL: u8 = 12;
     /// Stage 3 of Stand <-> Crawl safe transition: extending legs/elbows into prone low crawl.
     pub const CRAWL_EXTEND: u8 = 13;
+    /// Stage 1 of Supine -> Stand startup: sitting torso upright from flat on back.
+    pub const STANDUP_SIT: u8 = 14;
+    /// Stage 2 of Supine -> Stand startup: tucking feet flat underneath hips.
+    pub const STANDUP_TUCK: u8 = 15;
+    /// Stage 3 of Supine -> Stand startup: shifting weight forward into balanced deep squat.
+    pub const STANDUP_SQUAT: u8 = 16;
+    /// Stage 4 of Supine -> Stand startup: rising smoothly from deep squat to standing guard.
+    pub const STANDUP_RISE: u8 = 17;
+    /// Graceful Drive -> Teach power-down: lowering into a safe low squat before releasing torque.
+    pub const PARK_SQUAT: u8 = 18;
 
     pub const fn is_crawl_active(phase: u8) -> bool {
         matches!(phase, CRAWLING | CRAWL_SQUAT | CRAWL_KNEEL | CRAWL_EXTEND)
+    }
+
+    pub const fn is_standup_active(phase: u8) -> bool {
+        matches!(
+            phase,
+            STANDUP_SIT | STANDUP_TUCK | STANDUP_SQUAT | STANDUP_RISE
+        )
+    }
+
+    pub const fn is_park_active(phase: u8) -> bool {
+        phase == PARK_SQUAT
     }
 
     pub const fn label(phase: u8) -> &'static str {
@@ -651,6 +672,11 @@ pub mod uvc_phase {
             CRAWL_SQUAT => "SQUAT",
             CRAWL_KNEEL => "KNEEL",
             CRAWL_EXTEND => "PRONE",
+            STANDUP_SIT => "SIT UP",
+            STANDUP_TUCK => "TUCK",
+            STANDUP_SQUAT => "SQUAT",
+            STANDUP_RISE => "STAND",
+            PARK_SQUAT => "PARK",
             _ => "UNKNOWN",
         }
     }

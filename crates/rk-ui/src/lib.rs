@@ -66,9 +66,9 @@ const MAX_CONTROL_ACCUM_SEC: f32 = 0.05;
 const RECOVERY_STABLE_DWELL_SEC: f32 = 0.45;
 /// Maximum pitch/roll angular rate (rad/s) considered settled on the floor or upright.
 const RECOVERY_SETTLED_RATE_RAD_S: f32 = 0.35;
-/// Temporary tilt cutoff (rad, ~77 deg) while pushing off the ground during get-up playback.
+/// Temporary tilt cutoff (rad, ~115 deg) while pushing off the ground during 90-degree get-up playback.
 /// Still trips immediately on a violent re-shove or operator E-Stop.
-const RECOVERY_PLAYBACK_CUTOFF_RAD: f32 = 1.35;
+const RECOVERY_PLAYBACK_CUTOFF_RAD: f32 = 2.00;
 
 /// Ordered, multi-frame fall-recovery sequence owned by [`RockyStudioApp`].
 ///
@@ -326,6 +326,8 @@ pub struct RockyStudioApp {
     pub(crate) viewport_hud_rects: [egui::Rect; 8],
     /// Live 3D foot contact ring, slip vector, and spin-slip arc visualizer toggle.
     pub show_slip_visualizer: bool,
+    /// Live 3D CoG plumb-line, DCM capture point, and convex support-polygon overlay toggle.
+    pub show_cog_overlay: bool,
     pub(crate) saver: Box<dyn PlatformSaver>,
     pub(crate) selected_transport_ui: TransportKind,
     pub mcp: McpUiState,
@@ -359,11 +361,18 @@ pub struct RockyStudioApp {
 impl RockyStudioApp {
     pub fn new(saver: Box<dyn PlatformSaver>) -> Self {
         let model = StudioModel::new_default();
-        let transport: Box<dyn RobotTransport> = Box::new(SimTransport::new(
-            model.rig.joints.len(),
-            &model.calibration,
-            model.rig.default_pose(),
-        ));
+        let transport: Box<dyn RobotTransport> = if model.rig.joints.len() >= 17 {
+            Box::new(SimTransport::new_supine(
+                model.rig.joints.len(),
+                &model.calibration,
+            ))
+        } else {
+            Box::new(SimTransport::new(
+                model.rig.joints.len(),
+                &model.calibration,
+                model.rig.default_pose(),
+            ))
+        };
 
         let platform = craft_keymap::Platform::Linux;
         let keymap = build_rocky_keymap(platform);
@@ -422,6 +431,7 @@ impl RockyStudioApp {
             applied_form_factor: None,
             viewport_hud_rects: [egui::Rect::NOTHING; 8],
             show_slip_visualizer: true,
+            show_cog_overlay: true,
             saver,
             selected_transport_ui: TransportKind::SimKernel,
             mcp: McpUiState::default(),
@@ -461,11 +471,15 @@ impl RockyStudioApp {
 
         match self.selected_transport_ui {
             TransportKind::SimKernel => {
-                let mut sim = SimTransport::new(
-                    self.model.rig.joints.len().max(1),
-                    &self.model.calibration,
-                    self.model.rig.default_pose(),
-                );
+                let mut sim = if self.model.rig.joints.len() >= 17 {
+                    SimTransport::new_supine(self.model.rig.joints.len(), &self.model.calibration)
+                } else {
+                    SimTransport::new(
+                        self.model.rig.joints.len().max(1),
+                        &self.model.calibration,
+                        self.model.rig.default_pose(),
+                    )
+                };
                 if let Some((name, fmt, blob, joints)) = &self.staged_sim_model {
                     sim.stage_sim_mcu_model(name, *fmt, blob.clone(), *joints);
                 }
@@ -485,6 +499,7 @@ impl RockyStudioApp {
                     self.model.ingest_telemetry(telem);
                 }
                 self.control_rate_hz = self.transport.stats().packet_rate_hz;
+                self.viewport.reset_cog_filter();
                 self.viewport
                     .apply_preset_for_rig(rk_viewport::CameraPreset::Back, &self.model.rig);
                 self.viewport
@@ -492,8 +507,11 @@ impl RockyStudioApp {
                     .apply_preset(rk_viewport::CameraPreset::Back);
                 self.active_screen = AppScreen::Control;
                 self.active_tool = None;
-                self.model.status_message =
-                    "Connected to Simulated Rocky MCU Twin in safe Teach mode.".to_string();
+                self.model.status_message = if self.model.rig.joints.len() >= 17 {
+                    "Connected in safe Teach mode lying flat on back. Engage Drive to sit up and stand.".to_string()
+                } else {
+                    "Connected to Simulated Rocky MCU Twin in safe Teach mode.".to_string()
+                };
             }
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             TransportKind::UsbNetworkingUdp => {
@@ -502,6 +520,7 @@ impl RockyStudioApp {
                         self.transport = Box::new(udp);
                         self.connected = true;
                         self.query_mcu_model_info();
+                        self.viewport.reset_cog_filter();
                         self.viewport.apply_preset_for_rig(
                             rk_viewport::CameraPreset::Back,
                             &self.model.rig,
@@ -543,6 +562,7 @@ impl RockyStudioApp {
         self.connected = false;
         self.active_screen = AppScreen::Dashboard;
         self.active_tool = None;
+        self.viewport.reset_cog_filter();
         self.viewport
             .apply_preset_for_rig(rk_viewport::CameraPreset::Front, &self.model.rig);
         self.viewport
@@ -606,7 +626,14 @@ impl RockyStudioApp {
         if let Some(f) = self.transport.sim_faults_mut() {
             f.drop_heartbeat = false;
         }
-        self.transport.reset_upright();
+        let upright_pose = self.model.rig.default_pose();
+        self.transport.reset_upright_with_pose(
+            self.model.rig.joints.len(),
+            &self.model.calibration,
+            upright_pose,
+        );
+        self.model.target_rad = upright_pose;
+        self.model.walk_cmd.walk_enabled = false;
         self.pad_vx = 0.0;
         self.pad_vy = 0.0;
         self.pad_yaw = 0.0;
@@ -616,6 +643,7 @@ impl RockyStudioApp {
             self.model.reset_estop();
         }
         self.clear_fall_recovery_state();
+        self.viewport.reset_cog_filter();
     }
 
     /// Applies a newly parsed `AssetBundle` (from upload, drop, paste, preset, or MCU pull),
@@ -626,11 +654,15 @@ impl RockyStudioApp {
             return;
         }
         if self.selected_transport_ui == TransportKind::SimKernel {
-            let mut sim = SimTransport::new(
-                self.model.rig.joints.len().max(1),
-                &self.model.calibration,
-                self.model.rig.default_pose(),
-            );
+            let mut sim = if self.model.rig.joints.len() >= 17 {
+                SimTransport::new_supine(self.model.rig.joints.len(), &self.model.calibration)
+            } else {
+                SimTransport::new(
+                    self.model.rig.joints.len().max(1),
+                    &self.model.calibration,
+                    self.model.rig.default_pose(),
+                )
+            };
             if let Some((name, fmt, blob, joints)) = &self.staged_sim_model {
                 sim.stage_sim_mcu_model(name, *fmt, blob.clone(), *joints);
             }
@@ -654,7 +686,7 @@ impl RockyStudioApp {
             self.model.target_rad[joint_idx] = clamped;
         } else {
             // In Teach mode (Torque OFF), visually hand-pose the simulated physical robot
-            let raw = rk_control::calibrated_to_raw(clamped, &cal);
+            let raw = rk_sim::calibrated_joint_to_raw(joint_idx, &cal, clamped);
             self.transport.set_virtual_hand_angle(joint_idx, raw);
             self.model.target_rad[joint_idx] = clamped;
         }
@@ -690,7 +722,7 @@ impl RockyStudioApp {
                 if self.model.requested_mode == ControlMode::Drive {
                     self.model.target_rad[idx] = clamped;
                 } else {
-                    let raw = rk_control::calibrated_to_raw(clamped, &cal);
+                    let raw = rk_sim::calibrated_joint_to_raw(idx, &cal, clamped);
                     self.transport.set_virtual_hand_angle(idx, raw);
                     self.model.target_rad[idx] = clamped;
                 }
@@ -1196,8 +1228,12 @@ impl RockyStudioApp {
         let telem = &self.model.latest_telemetry;
         let crawling = self.model.walk_cmd.locomotion_mode == LocomotionMode::Crawl
             || uvc_phase::is_crawl_active(telem.balance.uvc_phase);
-        let fall_fault =
-            !crawling && telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF) && telem.imu.available;
+        let posture_transition = uvc_phase::is_standup_active(telem.balance.uvc_phase)
+            || uvc_phase::is_park_active(telem.balance.uvc_phase);
+        let fall_suppressed = crawling || posture_transition;
+        let fall_fault = !fall_suppressed
+            && telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
+            && telem.imu.available;
         let estop_active = self.model.is_estop_active();
         let imu_ok = telem.imu.available;
         let tilt = telem.imu.pitch_rad.abs().max(telem.imu.roll_rad.abs());
@@ -1215,7 +1251,7 @@ impl RockyStudioApp {
         let orientation = FallOrientation::from_wire(telem.balance.fall_orientation);
         // An action abort in `StudioModel::ingest_telemetry` latches this signal so
         // recovery can take over even when the MCU has not yet published a fall fault.
-        let aborted = !crawling && self.model.playback_aborted;
+        let aborted = !fall_suppressed && self.model.playback_aborted;
         if fall_fault && self.fall_orientation == FallOrientation::Unknown {
             self.fall_orientation = orientation;
         }

@@ -75,8 +75,12 @@ impl RockyStudioApp {
 
             ui.add_space(4.0);
             ui.checkbox(
+                &mut self.show_cog_overlay,
+                "Show 3D CoG Plumb-Line, DCM & Support Polygon",
+            );
+            ui.checkbox(
                 &mut self.show_slip_visualizer,
-                "Show 3D CoG Rings, Slip Arrows & Spin Arcs",
+                "Show 3D Foot Contact Rings, Slip Arrows & Spin Arcs",
             );
 
             let est = self.model.latest_telemetry.estimator;

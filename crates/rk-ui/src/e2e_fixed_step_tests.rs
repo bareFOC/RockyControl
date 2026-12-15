@@ -49,11 +49,12 @@ fn step(app: &mut RockyStudioApp) -> rk_proto::McuToHost {
     telem
 }
 
-/// Fresh transport + fresh model state for a reproducible experiment.
+/// Fresh transport + fresh model state for a reproducible upright-start experiment.
 fn fresh_app() -> RockyStudioApp {
     let mut app = RockyStudioApp::new(Box::new(NoopSaver));
     app.transport.reset_experiment();
     app.model = StudioModel::new_default();
+    app.manual_reset_upright_and_clear();
     app.connected = true;
     app
 }

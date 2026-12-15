@@ -53,6 +53,7 @@ fn step(app: &mut RockyStudioApp) -> rk_proto::McuToHost {
 }
 
 fn arm_drive_with_balance(app: &mut RockyStudioApp) {
+    app.manual_reset_upright_and_clear();
     app.connected = true;
     app.model.walk_cmd.balance_enabled = true;
     app.model.walk_cmd.walk_enabled = false;

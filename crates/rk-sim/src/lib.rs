@@ -85,8 +85,16 @@ const WALK_SPEED_SCALE: f32 = rk_proto::WALK_SPEED_SCALE_M_S;
 /// 4 s walk below the 1950 mA advisory even with the realistic 3% current
 /// noise profile. Control code, replay and the shared plant remain untouched.
 const SIM_ACTUATOR_NM_PER_AMP: f32 = 1.08;
-/// Effectiveness of the contact CoP moment on torso tilt (lumped inertia).
-const CONTACT_MOMENT_GAIN: f32 = 0.06;
+/// Full 90-degree flat-floor rigid-body fall bound (rad).
+const HALF_PI_FALL_LIMIT_RAD: f32 = core::f32::consts::FRAC_PI_2;
+/// Unilateral mat contact vertical damping per contact patch point (N·s/m).
+const FLOOR_CONTACT_DAMPING_N_S_M: f32 = 28.0;
+/// Rocky printed foot sole geometry in local foot frame (64 x 38 mm patch, metres).
+const SOLE_HALF_WIDTH_M: f32 = 0.019;
+const SOLE_HEEL_OFFSET_M: f32 = -0.032;
+const SOLE_TOE_OFFSET_M: f32 = 0.032;
+/// Upper-body lumped rotational inertia about the waist pitch/roll pivot (kg·m²).
+const UPPER_BODY_REACT_INERTIA_KG_M2: f32 = 0.0085;
 /// Default Coulomb static friction coefficient at the sole (`SurfacePreset::Mat`).
 const DEFAULT_FOOT_FRICTION_MU: f32 = SurfacePreset::Mat.friction_mu();
 /// Effective torsional contact radius `r_spin` for Rocky's 65 x 38 mm sole patch (m).
@@ -99,14 +107,7 @@ const CONTACT_TANGENTIAL_STIFFNESS_N_S_M: f32 = 36.0;
 const CONTACT_SPIN_STIFFNESS_NM_S_RAD: f32 = 0.24;
 /// Lumped vertical-axis yaw moment of inertia of the 1/4-scale humanoid (kg·m²).
 const YAW_INERTIA_KG_M2: f32 = 0.014;
-/// Target prone torso pitch angle during army crawl (rad, ~79 deg forward).
-/// Target prone low-crawl torso pitch (~82.5 deg forward, belly low on mat).
-const CRAWL_TARGET_PITCH_RAD: f32 = 1.44;
-/// Stage 1 (Deep Squat) end torso pitch (~16 deg forward while flat soles support CoM).
-const CRAWL_STAGE1_PITCH_RAD: f32 = 0.28;
-/// Stage 2 (4-Point Hands-Down Kneel) end torso pitch (~57 deg supported on hands + knees).
-const CRAWL_STAGE2_PITCH_RAD: f32 = 1.00;
-/// Synchronized 3-stage transition duration matching `rk-control::uvc::CRAWL_TRANSITION_DURATION_SEC`.
+/// Synchronized transition duration matching `rk-control::uvc::CRAWL_TRANSITION_DURATION_SEC`.
 const CRAWL_PLANT_TRANSITION_SEC: f32 = 2.0;
 /// Default seed of the deterministic sensor-noise PRNG.
 const DEFAULT_NOISE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -159,6 +160,505 @@ pub struct FootContact {
     /// Integrated as `slip_m_s * dt` with the plant step dt; survives individual
     /// contact transitions and is zeroed by `reset_upright` / experiment reset.
     pub slip_distance_m: f32,
+}
+
+/// Live single-source-of-truth CoG, DCM, CoP, and convex support polygon snapshot
+/// computed directly from the simulator's 36-link multi-point floor contact solver.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CogSupportSnapshot {
+    /// World-frame 3D Center of Mass `[x, y, z]` in metres (`y` up, floor at `y = 0`).
+    pub com_world_m: [f32; 3],
+    /// World-frame Divergent Component of Motion (Capture Point) `[x, z]` on floor (m).
+    pub dcm_world_xz_m: [f32; 2],
+    /// Active multi-point GRF-weighted Center of Pressure `[x, z]` on floor (m).
+    pub cop_world_xz_m: [f32; 2],
+    /// 2D convex support polygon vertices in world `[x, z]` CCW order (up to 12).
+    pub support_hull_xz: [[f32; 2]; 12],
+    /// Active number of vertices in `support_hull_xz` (`0..=12`).
+    pub support_hull_len: usize,
+    /// Body-leveled viewport-aligned 3D CoM offset from `base_link` (`[x, com_height_m, z]`).
+    pub com_pelvis_body_m: [f32; 3],
+    /// Body-leveled DCM offset relative to CoM on floor `[x, z]` (m).
+    pub dcm_body_rel_xz_m: [f32; 2],
+    /// Body-leveled CoP offset relative to CoM on floor `[x, z]` (m).
+    pub cop_body_rel_xz_m: [f32; 2],
+    /// 2D convex support polygon vertices in body-leveled CoM-relative `[x, z]` CCW order.
+    pub support_hull_body_rel_xz: [[f32; 2]; 12],
+    /// Active number of vertices in `support_hull_body_rel_xz` (`0..=12`).
+    pub support_hull_body_len: usize,
+    /// Signed distance from CoM XZ projection to the convex support polygon edge (m).
+    /// Positive inside the support hull, negative outside.
+    pub margin_m: f32,
+    /// Bitmask of grounded body contacts (`0..=3` R/L heel/toe, `4..=5` R/L knee,
+    /// `6..=7` R/L hand, `8..=9` R/L hip, `10` chest, `11` head).
+    pub grounded_contacts_mask: u16,
+}
+
+/// Rotates a body-frame vector `[lat, up, sag]` relative to CoM into world-leveled
+/// `[lat, up, sag]` coordinates using pelvis `(pitch, roll)` attitude.
+///
+/// Positive `pitch` tilts the torso forward (`+sag`, `-up`); positive `roll`
+/// tilts the torso toward `+lat`.
+#[inline]
+fn rotate_body_to_level(p: [f32; 3], pitch: f32, roll: f32) -> [f32; 3] {
+    let (sp, cp) = (pitch.sin(), pitch.cos());
+    let (sr, cr) = (roll.sin(), roll.cos());
+    let sag1 = p[2] * cp + p[1] * sp;
+    let up1 = -p[2] * sp + p[1] * cp;
+    let lat2 = p[0] * cr + up1 * sr;
+    let up2 = -p[0] * sr + up1 * cr;
+    [lat2, up2, sag1]
+}
+
+/// Allocation-free Andrew's monotone chain 2D convex hull over up to 24 input points.
+/// Returns the number of CCW hull vertices written to `out` (capped at 12).
+fn convex_hull_2d(pts: &[[f32; 2]], out: &mut [[f32; 2]; 12]) -> usize {
+    let n = pts.len().min(24);
+    if n == 0 {
+        return 0;
+    }
+    let mut sorted = [[0.0_f32; 2]; 24];
+    sorted[..n].copy_from_slice(&pts[..n]);
+    // Simple deterministic insertion sort by (x, z)
+    for i in 1..n {
+        let key = sorted[i];
+        let mut j = i;
+        while j > 0
+            && (sorted[j - 1][0] > key[0]
+                || ((sorted[j - 1][0] - key[0]).abs() <= 1.0e-7_f32 && sorted[j - 1][1] > key[1]))
+        {
+            sorted[j] = sorted[j - 1];
+            j -= 1;
+        }
+        sorted[j] = key;
+    }
+    // Deduplicate near-coincident points (< 0.5 mm)
+    let mut uniq = [[0.0_f32; 2]; 24];
+    let mut m = 0usize;
+    for i in 0..n {
+        let p = sorted[i];
+        if m == 0
+            || (p[0] - uniq[m - 1][0]).abs() > 5.0e-4_f32
+            || (p[1] - uniq[m - 1][1]).abs() > 5.0e-4_f32
+        {
+            uniq[m] = p;
+            m += 1;
+        }
+    }
+    if m <= 2 {
+        for i in 0..m {
+            out[i] = uniq[i];
+        }
+        return m;
+    }
+
+    let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| -> f32 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+
+    let mut hull = [[0.0_f32; 2]; 48];
+    let mut k = 0usize;
+    // Lower hull
+    for i in 0..m {
+        while k >= 2 && cross(hull[k - 2], hull[k - 1], uniq[i]) <= 0.0_f32 {
+            k -= 1;
+        }
+        hull[k] = uniq[i];
+        k += 1;
+    }
+    // Upper hull
+    let t = k + 1;
+    for i in (0..m.saturating_sub(1)).rev() {
+        while k >= t && cross(hull[k - 2], hull[k - 1], uniq[i]) <= 0.0_f32 {
+            k -= 1;
+        }
+        hull[k] = uniq[i];
+        k += 1;
+    }
+    let count = k.saturating_sub(1).min(12);
+    out[..count].copy_from_slice(&hull[..count]);
+    count
+}
+
+/// Exact signed distance from `pt` to a CCW convex polygon (`> 0` inside, `< 0` outside).
+fn signed_margin_to_polygon(pt: [f32; 2], hull: &[[f32; 2]]) -> f32 {
+    let n = hull.len();
+    if n == 0 {
+        return -0.25_f32;
+    }
+    if n == 1 {
+        let dx = pt[0] - hull[0][0];
+        let dz = pt[1] - hull[0][1];
+        return -(dx * dx + dz * dz).sqrt();
+    }
+    if n == 2 {
+        let ab = [hull[1][0] - hull[0][0], hull[1][1] - hull[0][1]];
+        let ab2 = ab[0] * ab[0] + ab[1] * ab[1];
+        let t = if ab2 > 1.0e-9_f32 {
+            (((pt[0] - hull[0][0]) * ab[0] + (pt[1] - hull[0][1]) * ab[1]) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = hull[0][0] + ab[0] * t;
+        let cz = hull[0][1] + ab[1] * t;
+        let dx = pt[0] - cx;
+        let dz = pt[1] - cz;
+        return -(dx * dx + dz * dz).sqrt();
+    }
+    let mut inside = true;
+    let mut min_edge_dist = f32::INFINITY;
+    for i in 0..n {
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        let ex = b[0] - a[0];
+        let ez = b[1] - a[1];
+        let elen = (ex * ex + ez * ez).sqrt();
+        if elen < 1.0e-7_f32 {
+            continue;
+        }
+        // Inward normal for CCW polygon is (-ez, ex) / elen.
+        let signed = (-(pt[0] - a[0]) * ez + (pt[1] - a[1]) * ex) / elen;
+        if signed < 0.0_f32 {
+            inside = false;
+        }
+        // Distance to segment AB for exact Euclidean exterior distance.
+        let t = (((pt[0] - a[0]) * ex + (pt[1] - a[1]) * ez) / (elen * elen)).clamp(0.0, 1.0);
+        let px = a[0] + ex * t;
+        let pz = a[1] + ez * t;
+        let d = ((pt[0] - px) * (pt[0] - px) + (pt[1] - pz) * (pt[1] - pz)).sqrt();
+        if d < min_edge_dist {
+            min_edge_dist = d;
+        }
+    }
+    if !min_edge_dist.is_finite() {
+        return 0.0_f32;
+    }
+    if inside { min_edge_dist } else { -min_edge_dist }
+}
+
+/// Returns `(nearest_point, inside)` for `pt` against a CCW convex polygon `hull`.
+/// If `pt` is inside `hull`, returns `(pt, true)`. Otherwise returns the exact
+/// closest point on the polygon boundary so rigid-body CoP clamps to the support edge.
+fn nearest_point_in_convex_polygon(pt: [f32; 2], hull: &[[f32; 2]]) -> ([f32; 2], bool) {
+    let n = hull.len();
+    if n == 0 {
+        return (pt, false);
+    }
+    if n == 1 {
+        return (hull[0], false);
+    }
+    if n == 2 {
+        let ab = [hull[1][0] - hull[0][0], hull[1][1] - hull[0][1]];
+        let ab2 = ab[0] * ab[0] + ab[1] * ab[1];
+        let t = if ab2 > 1.0e-9_f32 {
+            (((pt[0] - hull[0][0]) * ab[0] + (pt[1] - hull[0][1]) * ab[1]) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        return ([hull[0][0] + ab[0] * t, hull[0][1] + ab[1] * t], false);
+    }
+    let mut inside = true;
+    let mut best_d2 = f32::INFINITY;
+    let mut best_pt = hull[0];
+    for i in 0..n {
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        let ex = b[0] - a[0];
+        let ez = b[1] - a[1];
+        let elen2 = ex * ex + ez * ez;
+        if elen2 < 1.0e-12_f32 {
+            continue;
+        }
+        if -(pt[0] - a[0]) * ez + (pt[1] - a[1]) * ex < 0.0_f32 {
+            inside = false;
+        }
+        let t = (((pt[0] - a[0]) * ex + (pt[1] - a[1]) * ez) / elen2).clamp(0.0, 1.0);
+        let px = a[0] + ex * t;
+        let pz = a[1] + ez * t;
+        let d2 = (pt[0] - px) * (pt[0] - px) + (pt[1] - pz) * (pt[1] - pz);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = [px, pz];
+        }
+    }
+    if inside {
+        (pt, true)
+    } else {
+        (best_pt, false)
+    }
+}
+
+/// Output of one multi-point rigid-body contact evaluation over Rocky's 36-link FK pose.
+#[derive(Clone, Copy, Debug, Default)]
+struct MultiContactSolution {
+    com_height_m: f32,
+    /// Multi-point floor reaction pitch torque about CoM (N·m, positive = forward pitch).
+    tau_pitch_nm: f32,
+    /// Multi-point floor reaction roll torque about CoM (N·m, positive = +lat roll).
+    tau_roll_nm: f32,
+    /// Grounded contact points in world `[x, z]` for convex support hull construction.
+    hull_snapshot: CogSupportSnapshot,
+}
+
+/// Solves multi-point unilateral floor contact across both 4-corner sole patches,
+/// knees, hands, hips, chest, and head in world-leveled coordinates around CoM.
+#[allow(clippy::too_many_arguments)]
+fn solve_multipoint_body_contacts(
+    profile: &RobotProfile,
+    fk: &rk_control::com_fk::ComFkState,
+    mass_kg: f32,
+    pitch_rad: f32,
+    roll_rad: f32,
+    pitch_rate_rad_s: f32,
+    roll_rate_rad_s: f32,
+    yaw_rad: f32,
+    world_com_xz: [f32; 2],
+    world_com_vel_xz: [f32; 2],
+    flight_lift_m: f32,
+) -> MultiContactSolution {
+    let up_idx = if profile.z_up { 2 } else { 1 };
+    let lat_idx = if profile.z_up { 1 } else { 0 };
+    let sag_idx = if profile.z_up { 0 } else { 2 };
+
+    let to_rel_lus = |p: [f32; 3]| -> [f32; 3] {
+        [
+            p[lat_idx] - fk.com[lat_idx],
+            p[up_idx] - fk.com[up_idx],
+            p[sag_idx] - fk.com[sag_idx],
+        ]
+    };
+
+    // Build up to 20 contact candidates: (rel_com_lus, rel_vel_lus, contact_radius_m, mask_bit)
+    let mut cand = [([0.0_f32; 3], [0.0_f32; 3], 0.0_f32, 0u16); 20];
+    let mut cand_len = 0usize;
+
+    let to_rel_vel_lus = |v: [f32; 3]| -> [f32; 3] {
+        [
+            v[lat_idx] - fk.com_vel[lat_idx],
+            v[up_idx] - fk.com_vel[up_idx],
+            v[sag_idx] - fk.com_vel[sag_idx],
+        ]
+    };
+
+    let mut push_cand = |p_link: [f32; 3], v_link: [f32; 3], radius: f32, bit: u16| {
+        if cand_len < 20 {
+            cand[cand_len] = (to_rel_lus(p_link), to_rel_vel_lus(v_link), radius, bit);
+            cand_len += 1;
+        }
+    };
+
+    // 4-corner sole patch helper rotated by each foot's exact 3x3 FK orientation.
+    let foot_corners: [([f32; 3], u16); 4] = [
+        ([SOLE_HEEL_OFFSET_M, -SOLE_HALF_WIDTH_M, -SOLE_BELOW_ANKLE_M], 0),
+        ([SOLE_HEEL_OFFSET_M, SOLE_HALF_WIDTH_M, -SOLE_BELOW_ANKLE_M], 0),
+        ([SOLE_TOE_OFFSET_M, -SOLE_HALF_WIDTH_M, -SOLE_BELOW_ANKLE_M], 1),
+        ([SOLE_TOE_OFFSET_M, SOLE_HALF_WIDTH_M, -SOLE_BELOW_ANKLE_M], 1),
+    ];
+    for (foot_idx, (foot_pos, foot_vel, foot_rot)) in [
+        (fk.right_foot, fk.right_foot_vel, fk.right_foot_rot),
+        (fk.left_foot, fk.left_foot_vel, fk.left_foot_rot),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bit_base = if foot_idx == 0 { 0u16 } else { 2u16 };
+        for (local_zup, sub_bit) in foot_corners {
+            // Convert local foot offset into the profile's native link axes
+            let local_native = if profile.z_up {
+                local_zup
+            } else {
+                // Y-up template: +Z forward, +X lateral, +Y up
+                [local_zup[1], local_zup[2], local_zup[0]]
+            };
+            // `foot_rot` is column-major (`foot_rot[col][row]`), matching `com_fk::mat_vec`.
+            let wx = foot_pos[0]
+                + foot_rot[0][0] * local_native[0]
+                + foot_rot[1][0] * local_native[1]
+                + foot_rot[2][0] * local_native[2];
+            let wy = foot_pos[1]
+                + foot_rot[0][1] * local_native[0]
+                + foot_rot[1][1] * local_native[1]
+                + foot_rot[2][1] * local_native[2];
+            let wz = foot_pos[2]
+                + foot_rot[0][2] * local_native[0]
+                + foot_rot[1][2] * local_native[1]
+                + foot_rot[2][2] * local_native[2];
+            push_cand([wx, wy, wz], *foot_vel, 0.0_f32, bit_base + sub_bit);
+        }
+    }
+
+    // Knees, hands, elbows, hips, chest, and head (real body collision spheres for crawl & 90° falls)
+    if let Some(p) = fk.right_knee {
+        push_cand(p, fk.right_knee_vel.unwrap_or([0.0; 3]), 0.015_f32, 4);
+    }
+    if let Some(p) = fk.left_knee {
+        push_cand(p, fk.left_knee_vel.unwrap_or([0.0; 3]), 0.015_f32, 5);
+    }
+    if let Some(p) = fk.right_hand {
+        push_cand(p, fk.right_hand_vel.unwrap_or([0.0; 3]), 0.016_f32, 6);
+    }
+    if let Some(p) = fk.left_hand {
+        push_cand(p, fk.left_hand_vel.unwrap_or([0.0; 3]), 0.016_f32, 7);
+    }
+    if let Some(p) = fk.right_hip {
+        push_cand(p, fk.right_hip_vel.unwrap_or([0.0; 3]), 0.024_f32, 8);
+    }
+    if let Some(p) = fk.left_hip {
+        push_cand(p, fk.left_hip_vel.unwrap_or([0.0; 3]), 0.024_f32, 9);
+    }
+    if let Some(p) = fk.chest {
+        push_cand(p, fk.chest_vel.unwrap_or([0.0; 3]), 0.030_f32, 10);
+    }
+    if let Some(p) = fk.head {
+        push_cand(p, fk.head_vel.unwrap_or([0.0; 3]), 0.028_f32, 11);
+    }
+    if let Some(p) = fk.right_elbow {
+        push_cand(p, fk.right_elbow_vel.unwrap_or([0.0; 3]), 0.015_f32, 12);
+    }
+    if let Some(p) = fk.left_elbow {
+        push_cand(p, fk.left_elbow_vel.unwrap_or([0.0; 3]), 0.015_f32, 13);
+    }
+
+    let mut q_pts = [[0.0_f32; 3]; 20];
+    let mut q_vels = [[0.0_f32; 3]; 20];
+    let mut h_eff = [0.0_f32; 20];
+    let mut min_h = f32::INFINITY;
+    for i in 0..cand_len {
+        let q = rotate_body_to_level(cand[i].0, pitch_rad, roll_rad);
+        let qv = rotate_body_to_level(cand[i].1, pitch_rad, roll_rad);
+        q_pts[i] = q;
+        q_vels[i] = qv;
+        let h = q[1] - cand[i].2;
+        h_eff[i] = h;
+        if h < min_h {
+            min_h = h;
+        }
+    }
+    if !min_h.is_finite() {
+        min_h = -0.22_f32;
+    }
+
+    let body_weight = mass_kg * RUNNING_G_M_S2;
+    let com_y = -min_h + flight_lift_m;
+    let grounded = flight_lift_m <= 1.0e-5_f32;
+
+    // Collect every contact point within floor contact tolerance into body-leveled
+    // and world-frame support hulls, plus unilateral impact/push-off reactions on closing contacts.
+    let mut grounded_mask = 0u16;
+    let mut hull_body_in = [[0.0_f32; 2]; 24];
+    let mut hull_world_in = [[0.0_f32; 2]; 24];
+    let mut hull_in_len = 0usize;
+    let mut damp_pitch_nm = 0.0_f32;
+    let mut damp_roll_nm = 0.0_f32;
+
+    let sy = yaw_rad.sin();
+    let cy = yaw_rad.cos();
+
+    if grounded {
+        for i in 0..cand_len {
+            let y_i = com_y + h_eff[i];
+            if y_i <= CONTACT_TOLERANCE_M {
+                let q = q_pts[i];
+                grounded_mask |= 1u16 << cand[i].3;
+                if hull_in_len < 24 {
+                    hull_body_in[hull_in_len] = [q[0], q[2]];
+                    hull_world_in[hull_in_len] = [
+                        world_com_xz[0] + q[0] * cy + q[2] * sy,
+                        world_com_xz[1] - q[0] * sy + q[2] * cy,
+                    ];
+                    hull_in_len += 1;
+                }
+                // Unilateral floor reaction: resists body-tilt closing on all contacts, plus active
+                // downward arm push (`q_vels[i][1] < 0`) on hands & elbows so palm push-ups lift the torso.
+                let active_arm_contact = matches!(cand[i].3, 6 | 7 | 12 | 13);
+                let v_y = (if active_arm_contact { q_vels[i][1] } else { 0.0_f32 })
+                    - pitch_rate_rad_s * q[2]
+                    - roll_rate_rad_s * q[0];
+                if v_y < 0.0_f32 {
+                    let f_d = (-FLOOR_CONTACT_DAMPING_N_S_M * v_y).min(1.8_f32 * body_weight);
+                    damp_pitch_nm -= f_d * q[2];
+                    damp_roll_nm -= f_d * q[0];
+                }
+            }
+        }
+    }
+
+    let mut hull_body = [[0.0_f32; 2]; 12];
+    let hull_body_len = convex_hull_2d(&hull_body_in[..hull_in_len], &mut hull_body);
+    let mut hull_world = [[0.0_f32; 2]; 12];
+    let hull_world_len = convex_hull_2d(&hull_world_in[..hull_in_len], &mut hull_world);
+
+    // Exact rigid-body convex-hull Center of Pressure law:
+    // - When CoM ([0, 0] in body-leveled frame) is INSIDE the grounded support polygon,
+    //   the floor statically supports body weight directly under CoM (cop_rigid = [0, 0],
+    //   zero spurious overturning bias).
+    // - The instant CoM crosses outside the support hull (shove, lean, hand-reach, fall),
+    //   CoP clamps to the nearest hull boundary point `cop_nearest`, generating the exact
+    //   1/4-scale rigid-body gravity torque `tau = -m*g * cop_nearest`!
+    let (cop_rel_lat_sag, inside_hull) = if grounded && hull_body_len > 0 {
+        nearest_point_in_convex_polygon([0.0_f32, 0.0_f32], &hull_body[..hull_body_len])
+    } else {
+        ([0.0_f32, 0.0_f32], false)
+    };
+
+    let f_tot = if grounded && hull_body_len > 0 {
+        body_weight
+    } else {
+        0.0_f32
+    };
+    let mut tau_pitch = -f_tot * cop_rel_lat_sag[1] + damp_pitch_nm;
+    let mut tau_roll = -f_tot * cop_rel_lat_sag[0] + damp_roll_nm;
+
+    // Gentle passive flat-sole restoring stiffness ONLY when standing cleanly inside a flat
+    // multi-point hull (models slight sole rubber compliance without steel-bolt over-stiffness).
+    if inside_hull && grounded {
+        let flat_sole_only = (grounded_mask & 0x3FF0) == 0;
+        if flat_sole_only {
+            let k_sole = 0.35_f32;
+            tau_pitch -= k_sole * pitch_rad;
+            tau_roll -= k_sole * roll_rad;
+        }
+    }
+
+    let com_h_world = com_y.clamp(0.045_f32, 0.72_f32);
+    let omega = (RUNNING_G_M_S2 / com_h_world).sqrt();
+    let dcm_world_xz = [
+        world_com_xz[0] + world_com_vel_xz[0] / omega,
+        world_com_xz[1] + world_com_vel_xz[1] / omega,
+    ];
+    let v_body_lat = world_com_vel_xz[0] * cy - world_com_vel_xz[1] * sy;
+    let v_body_sag = world_com_vel_xz[0] * sy + world_com_vel_xz[1] * cy;
+    let dcm_body_rel_xz = [v_body_lat / omega, v_body_sag / omega];
+    let com_from_pelvis_body = rotate_body_to_level(
+        [fk.com[lat_idx], fk.com[up_idx], fk.com[sag_idx]],
+        pitch_rad,
+        roll_rad,
+    );
+    let cop_world_xz = [
+        world_com_xz[0] + cop_rel_lat_sag[0] * cy + cop_rel_lat_sag[1] * sy,
+        world_com_xz[1] - cop_rel_lat_sag[0] * sy + cop_rel_lat_sag[1] * cy,
+    ];
+    let margin_m = signed_margin_to_polygon([0.0_f32, 0.0_f32], &hull_body[..hull_body_len]);
+
+    MultiContactSolution {
+        com_height_m: com_h_world,
+        tau_pitch_nm: tau_pitch,
+        tau_roll_nm: tau_roll,
+        hull_snapshot: CogSupportSnapshot {
+            com_world_m: [world_com_xz[0], com_h_world, world_com_xz[1]],
+            dcm_world_xz_m: dcm_world_xz,
+            cop_world_xz_m: cop_world_xz,
+            support_hull_xz: hull_world,
+            support_hull_len: hull_world_len,
+            com_pelvis_body_m: [com_from_pelvis_body[0], com_h_world, com_from_pelvis_body[2]],
+            dcm_body_rel_xz_m: dcm_body_rel_xz,
+            cop_body_rel_xz_m: cop_rel_lat_sag,
+            support_hull_body_rel_xz: hull_body,
+            support_hull_body_len: hull_body_len,
+            margin_m,
+            grounded_contacts_mask: grounded_mask,
+        },
+    }
 }
 
 fn default_bool_array() -> [bool; MAX_JOINTS] {
@@ -617,6 +1117,11 @@ pub struct SimulatedServoPlant {
     /// CoP offset `[x, z]` relative to CoM from the latest contact step (m).
     /// Drives the torso tilt through ground-reaction moments instead of a scripted sway.
     contact_cop_offset_m: [f32; 2],
+    /// Live multi-point CoG / DCM / CoP / convex support polygon snapshot.
+    cog_support: CogSupportSnapshot,
+    /// Previous tick waist joint angular velocities for upper-body inertial reaction torque.
+    prev_waist_pitch_vel: f32,
+    prev_waist_roll_vel: f32,
     // --- Deterministic sensor imperfection ----------------------------------
     /// Runtime PRNG state, seeded from `faults.seed` (reseeds when the seed changes).
     noise_rng: NoiseRng,
@@ -685,6 +1190,44 @@ fn raw_to_anatomical(profile: &RobotProfile, raw: &[f32; MAX_JOINTS]) -> [f32; M
         }
     }
     out
+}
+
+/// Converts a calibrated (anatomical) joint angle into raw motor-shaft radians
+/// using the active humanoid profile's `motor_to_joint_ratio` and calibration.
+pub fn calibrated_joint_to_raw(
+    joint_idx: usize,
+    cal: &JointCalibration,
+    calibrated_rad: f32,
+) -> f32 {
+    let ratio = generated::humanoid::PROFILE
+        .motor_to_joint_ratio
+        .get(joint_idx)
+        .copied()
+        .unwrap_or(1.0_f32);
+    rk_control::calibrated_to_raw_with_ratio(calibrated_rad, cal, ratio)
+}
+
+/// Converts an entire calibrated (anatomical) pose (e.g. `HumanoidRig::default_pose()`)
+/// into raw motor-shaft angles so `SimulatedServoPlant` and `DirectServoKernel` agree
+/// on anatomical joint angles for joints with non-unity `motor_to_joint_ratio` (knees, elbows).
+pub fn calibrated_pose_to_raw(
+    joint_count: usize,
+    cal: &[JointCalibration],
+    calibrated_pose: [f32; MAX_JOINTS],
+) -> [f32; MAX_JOINTS] {
+    let mut raw = [0.0_f32; MAX_JOINTS];
+    let n = joint_count.min(MAX_JOINTS);
+    for j in 0..n {
+        let c = cal.get(j).copied().unwrap_or_default();
+        raw[j] = calibrated_joint_to_raw(j, &c, calibrated_pose[j]);
+    }
+    raw
+}
+
+/// Returns the canonical flat-on-back supine resting posture converted into raw motor-shaft radians.
+pub fn supine_raw_pose(joint_count: usize, cal: &[JointCalibration]) -> [f32; MAX_JOINTS] {
+    let supine_cal = rk_control::supine_rest_pose_for_profile(&generated::humanoid::PROFILE);
+    calibrated_pose_to_raw(joint_count, cal, supine_cal)
 }
 
 /// Initial world CoM position from the shared mass-weighted FK and leg geometry.
@@ -946,6 +1489,9 @@ impl SimulatedServoPlant {
             contact_ticks: [0; 2],
             last_support_foot: 0,
             contact_cop_offset_m: [0.0; 2],
+            cog_support: CogSupportSnapshot::default(),
+            prev_waist_pitch_vel: 0.0,
+            prev_waist_roll_vel: 0.0,
             noise_rng: NoiseRng::new(DEFAULT_NOISE_SEED),
             noise_seed_applied: DEFAULT_NOISE_SEED,
             imu_angle_bias_rad: [0.0; 3],
@@ -1203,6 +1749,66 @@ impl SimulatedServoPlant {
         self.contact_ticks = [0; 2];
         self.last_support_foot = 0;
         self.contact_cop_offset_m = [0.0; 2];
+        self.cog_support = CogSupportSnapshot::default();
+        self.prev_waist_pitch_vel = 0.0;
+        self.prev_waist_roll_vel = 0.0;
+    }
+
+    /// Places Rocky lying flat on its back (`-90 deg` pitch) resting flush on the floor mat
+    /// with zero velocities and grounded multi-point contact snapshot (safe startup rest).
+    pub fn set_supine_rest(&mut self) {
+        self.reset_upright();
+        self.torso_pitch_rad = -HALF_PI_FALL_LIMIT_RAD;
+        let anat = raw_to_anatomical(self.profile, &self.raw_angle_rad);
+        let fk = compute_state(self.profile, &anat, &[0.0_f32; MAX_JOINTS]);
+        let mass = self.running_cfg.mass_kg.clamp(0.2_f32, 10.0_f32);
+        let mc = solve_multipoint_body_contacts(
+            self.profile,
+            &fk,
+            mass,
+            self.torso_pitch_rad,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [self.world_com_pos_m[0], self.world_com_pos_m[2]],
+            [0.0, 0.0],
+            0.0,
+        );
+        self.world_com_pos_m[1] = mc.com_height_m;
+        self.cog_support = mc.hull_snapshot;
+    }
+
+    /// Snaps Rocky cleanly upright at 0 deg pitch/roll AND resets all servo joints & multibus
+    /// feedback registers to `raw_pose` (used by the Studio "Stand Upright" quick-test shortcut).
+    pub fn reset_upright_with_pose(&mut self, raw_pose: [f32; MAX_JOINTS]) {
+        self.raw_angle_rad = raw_pose;
+        self.virtual_hand_rad = raw_pose;
+        self.velocity_rad_s = [0.0; MAX_JOINTS];
+        self.current_ma = [0; MAX_JOINTS];
+        self.last_cmd.raw_target_rad = raw_pose;
+        for joint in 0..self.joint_count.min(MAX_SERVO_JOINTS) {
+            self.joints.set_angle(joint, raw_pose[joint]);
+            self.joints.set_velocity(joint, 0.0);
+            let fb = JointFeedback {
+                position_rad: raw_pose[joint],
+                velocity_rad_s: 0.0,
+                current_amps: 0.0,
+                temperature_c: self.temp_c_f[joint],
+            };
+            let burst = fb.to_burst();
+            {
+                let bank = &mut self.multibus.bus_mut().banks[joint];
+                bank[REG_GOAL_POSITION as usize..REG_GOAL_POSITION as usize + 4]
+                    .copy_from_slice(&raw_pose[joint].to_le_bytes());
+                bank[REG_GOAL_VELOCITY as usize..REG_GOAL_VELOCITY as usize + 4]
+                    .copy_from_slice(&0.0_f32.to_le_bytes());
+            }
+            if let Some(node) = joint_node_addr(joint) {
+                self.multibus.bus_mut().write_feedback_burst(node, &burst);
+            }
+        }
+        self.reset_upright();
     }
 
     /// Updates active get-up recovery progress (`Some(0.0..=1.0)`) so simulated ground
@@ -1288,6 +1894,11 @@ impl SimulatedServoPlant {
     /// Total normal ground reaction in Newtons from the latest world step.
     pub fn ground_reaction_total_n(&self) -> f32 {
         self.world_grf_n
+    }
+
+    /// Live single-source-of-truth CoG, DCM, CoP, and convex support polygon snapshot.
+    pub fn cog_support_snapshot(&self) -> CogSupportSnapshot {
+        self.cog_support
     }
 
     /// Robot weight `m·g` used to normalize ground reaction (N). Exposed so
@@ -1505,9 +2116,10 @@ impl SimulatedServoPlant {
     /// inverted pendulum about the GRF-weighted CoP with a commanded-velocity
     /// tracking term that represents the leg swing. All math is fixed-dt `f32`.
     fn step_world_dynamics(&mut self, dt: f32, legs_energized: bool) {
-        if !legs_energized || self.recovery_progress.is_some() {
-            // Torque off / get-up recovery: no locomotion plant. Bleed the
-            // previous velocity deterministically and drop all contacts.
+        let standup_active = rk_proto::uvc_phase::is_standup_active(self.last_balance.uvc_phase);
+        if !legs_energized || self.recovery_progress.is_some() || standup_active {
+            // Torque off / get-up / supine stand-up: no horizontal foot locomotion drive.
+            // Bleed residual velocity deterministically and drop walking sole contacts.
             let decay = (1.0_f32 - 8.0_f32 * dt).max(0.0_f32);
             self.world_com_vel_m_s[0] *= decay;
             self.world_com_vel_m_s[2] *= decay;
@@ -1539,91 +2151,288 @@ impl SimulatedServoPlant {
             self.crawl_blend_plant = (self.crawl_blend_plant - crawl_step).max(crawl_goal);
         }
 
-        // Ground contact support across Stage 2 (4-point hands+knees) & Stage 3 (prone low crawl):
-        // During Stage 1 (p < 0.35), flat soles carry full weight via the upright bipedal contact solver.
-        // Once hands/knees engage (p >= 0.35), smoothly lock lateral drift during kneel/extend and
-        // engage traction-limited low-crawl elbow-pull + frog-kick propulsion once prone (p > 0.78).
+        // True multi-point CoG & Coulomb contact solver across Stage 2 (hands+knees) & Stage 3 (prone crawl):
+        // ZERO joystick thruster! Motion arises strictly from grounded limbs (hands, elbows, knees, toes/feet)
+        // pressing into the mat and sweeping relative to the CoM against smooth-shell torso/hip glide drag.
         if (is_crawl_mode || self.crawl_blend_plant > 0.02_f32) && self.crawl_blend_plant >= 0.35_f32 {
-            let p = self.crawl_blend_plant.clamp(0.0_f32, 1.0_f32);
-            let raw_gate = ((p - 0.78_f32) / 0.22_f32).clamp(0.0_f32, 1.0_f32);
-            let crawl_eff = raw_gate * raw_gate * (3.0_f32 - 2.0_f32 * raw_gate);
-            let cmd_vx = if self.walk_cmd.walk_enabled && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
-                self.walk_cmd.vx.clamp(-1.0_f32, 1.0_f32) * 0.16_f32 * crawl_eff
-            } else {
-                0.0_f32
+            let anat_angle = raw_to_anatomical(self.profile, &self.raw_angle_rad);
+            let anat_vel = raw_to_anatomical(self.profile, &self.velocity_rad_s);
+            let fk = compute_state(self.profile, &anat_angle, &anat_vel);
+            let up_idx = if self.profile.z_up { 2 } else { 1 };
+            let lat_idx = if self.profile.z_up { 1 } else { 0 };
+            let sag_idx = if self.profile.z_up { 0 } else { 2 };
+
+            let to_rel_lus = |p: [f32; 3]| -> [f32; 3] {
+                [
+                    p[lat_idx] - fk.com[lat_idx],
+                    p[up_idx] - fk.com[up_idx],
+                    p[sag_idx] - fk.com[sag_idx],
+                ]
             };
-            let cmd_vy = if self.walk_cmd.walk_enabled && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
-                self.walk_cmd.vy.clamp(-1.0_f32, 1.0_f32) * 0.06_f32 * crawl_eff
-            } else {
-                0.0_f32
+            let to_rel_vel_lus = |v: [f32; 3]| -> [f32; 3] {
+                [
+                    v[lat_idx] - fk.com_vel[lat_idx],
+                    v[up_idx] - fk.com_vel[up_idx],
+                    v[sag_idx] - fk.com_vel[sag_idx],
+                ]
             };
-            let cmd_yaw = if self.walk_cmd.walk_enabled && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
-                self.walk_cmd.yaw_rate.clamp(-1.0_f32, 1.0_f32) * 0.55_f32 * crawl_eff
-            } else {
-                0.0_f32
+
+            // Candidate tuple: (rel_pos_lus, rel_vel_lus, radius_m, mu_scale, side_tag: 0=right, 1=left, 2=center)
+            let mut pts = [([0.0_f32; 3], [0.0_f32; 3], 0.0_f32, 0.0_f32, 2u8); 16];
+            let mut n_pts = 0usize;
+            let mut push_pt = |p: [f32; 3], v: [f32; 3], r: f32, mu_scale: f32, side: u8| {
+                if n_pts < 16 {
+                    pts[n_pts] = (to_rel_lus(p), to_rel_vel_lus(v), r, mu_scale, side);
+                    n_pts += 1;
+                }
             };
+
+            // Gripping limb contact pads (full surface mu_s)
+            if let Some(p) = fk.right_hand {
+                push_pt(p, fk.right_hand_vel.unwrap_or([0.0; 3]), 0.016_f32, 1.0_f32, 0);
+            }
+            if let Some(p) = fk.left_hand {
+                push_pt(p, fk.left_hand_vel.unwrap_or([0.0; 3]), 0.016_f32, 1.0_f32, 1);
+            }
+            if let Some(p) = fk.right_elbow {
+                push_pt(p, fk.right_elbow_vel.unwrap_or([0.0; 3]), 0.015_f32, 1.0_f32, 0);
+            }
+            if let Some(p) = fk.left_elbow {
+                push_pt(p, fk.left_elbow_vel.unwrap_or([0.0; 3]), 0.015_f32, 1.0_f32, 1);
+            }
+            if let Some(p) = fk.right_knee {
+                push_pt(p, fk.right_knee_vel.unwrap_or([0.0; 3]), 0.015_f32, 1.0_f32, 0);
+            }
+            if let Some(p) = fk.left_knee {
+                push_pt(p, fk.left_knee_vel.unwrap_or([0.0; 3]), 0.015_f32, 1.0_f32, 1);
+            }
+            push_pt(fk.right_foot, fk.right_foot_vel, 0.014_f32, 1.0_f32, 0);
+            push_pt(fk.left_foot, fk.left_foot_vel, 0.014_f32, 1.0_f32, 1);
+            if let Some(p) = fk.right_toe {
+                push_pt(p, fk.right_toe_vel.unwrap_or(fk.right_foot_vel), 0.012_f32, 1.0_f32, 0);
+            }
+            if let Some(p) = fk.left_toe {
+                push_pt(p, fk.left_toe_vel.unwrap_or(fk.left_foot_vel), 0.012_f32, 1.0_f32, 1);
+            }
+            // Smooth torso/hip/head shell glide points (lower kinetic belly glide friction 0.35 * mu_s)
+            if let Some(p) = fk.chest {
+                push_pt(p, fk.chest_vel.unwrap_or([0.0; 3]), 0.030_f32, 0.35_f32, 2);
+            }
+            if let Some(p) = fk.right_hip {
+                push_pt(p, fk.right_hip_vel.unwrap_or([0.0; 3]), 0.024_f32, 0.35_f32, 0);
+            }
+            if let Some(p) = fk.left_hip {
+                push_pt(p, fk.left_hip_vel.unwrap_or([0.0; 3]), 0.024_f32, 0.35_f32, 1);
+            }
+            if let Some(p) = fk.head {
+                push_pt(p, fk.head_vel.unwrap_or([0.0; 3]), 0.028_f32, 0.35_f32, 2);
+            }
+
+            let mut q_pts = [[0.0_f32; 3]; 16];
+            let mut q_vels = [[0.0_f32; 3]; 16];
+            let mut h_eff = [0.0_f32; 16];
+            let mut min_h = f32::INFINITY;
+            for i in 0..n_pts {
+                let q = rotate_body_to_level(pts[i].0, self.torso_pitch_rad, self.torso_roll_rad);
+                let qv = rotate_body_to_level(pts[i].1, self.torso_pitch_rad, self.torso_roll_rad);
+                q_pts[i] = q;
+                q_vels[i] = [
+                    qv[0] + self.roll_rate_rad_s * q[1],
+                    qv[1] - self.pitch_rate_rad_s * q[2] - self.roll_rate_rad_s * q[0],
+                    qv[2] + self.pitch_rate_rad_s * q[1],
+                ];
+                let h = q[1] - pts[i].2;
+                h_eff[i] = h;
+                if h < min_h {
+                    min_h = h;
+                }
+            }
+            if !min_h.is_finite() {
+                min_h = -0.06_f32;
+            }
+            let com_y = -min_h;
+
+            // Unilateral CoG-weighted normal load distribution: only contacts within 12 mm of
+            // the floor carry load; lifted swing limbs have N_i = 0 and produce zero ground drag.
+            const CRAWL_CONTACT_TOL_M: f32 = 0.012_f32;
+            let mut raw_n = [0.0_f32; 16];
+            let mut raw_sum = 0.0_f32;
+            for i in 0..n_pts {
+                let y_i = com_y + h_eff[i];
+                if y_i <= CRAWL_CONTACT_TOL_M {
+                    let pen = (CRAWL_CONTACT_TOL_M - y_i).max(0.0_f32);
+                    let press = (-q_vels[i][1]).max(0.0_f32);
+                    let q = q_pts[i];
+                    let cog_w = 1.0_f32 / (1.0_f32 + 10.0_f32 * (q[0] * q[0] + q[2] * q[2]));
+                    let w = (pen * 1400.0_f32 + press * 24.0_f32 + 0.15_f32) * (0.45_f32 + 0.55_f32 * cog_w);
+                    raw_n[i] = w;
+                    raw_sum += w;
+                }
+            }
 
             let v_body_x = self.world_com_vel_m_s[0] * cy - self.world_com_vel_m_s[2] * sy;
             let v_body_z = self.world_com_vel_m_s[0] * sy + self.world_com_vel_m_s[2] * cy;
 
-            // Traction-limited crawl propulsion + floor drag on torso/elbows/knees.
-            let max_crawl_force = mu_s * 0.62_f32 * body_weight;
-            let req_fx = (cmd_vy - v_body_x) * 18.0_f32;
-            let req_fz = (cmd_vx - v_body_z) * 20.0_f32;
-            let req_mag = (req_fx * req_fx + req_fz * req_fz).sqrt();
-            let util = if max_crawl_force > 1.0e-4_f32 {
-                (req_mag / max_crawl_force).min(2.0_f32)
-            } else {
-                0.0_f32
-            };
-            let (fx_b, fz_b) = if req_mag > max_crawl_force && req_mag > 1.0e-5_f32 {
-                let s = (KINETIC_FRICTION_RATIO * max_crawl_force) / req_mag;
-                (req_fx * s, req_fz * s)
-            } else {
-                (req_fx, req_fz)
-            };
-            let ax_b = (fx_b / mass).clamp(-WORLD_MAX_ACCEL, WORLD_MAX_ACCEL);
-            let az_b = (fz_b / mass).clamp(-WORLD_MAX_ACCEL, WORLD_MAX_ACCEL);
-            let next_vbx = (v_body_x + ax_b * dt).clamp(-0.35_f32, 0.35_f32);
-            let next_vbz = (v_body_z + az_b * dt).clamp(-0.35_f32, 0.35_f32);
+            let mut total_force_b = [0.0_f32; 2];
+            let mut total_torque_y = 0.0_f32;
+            let mut any_sliding = false;
+            let mut loaded_count = 0usize;
+            let mut v_rel_weighted = [0.0_f32; 2];
 
-            let max_crawl_tau = mu_s * 0.08_f32 * body_weight;
-            let req_tau = (cmd_yaw - self.yaw_rate_rad_s) * 0.16_f32;
-            let tau_y = req_tau.clamp(-max_crawl_tau, max_crawl_tau);
-            self.yaw_rate_rad_s =
-                (self.yaw_rate_rad_s + (tau_y / YAW_INERTIA_KG_M2) * dt).clamp(-1.8_f32, 1.8_f32);
+            // Side-aggregated telemetry (0 = right, 1 = left) from real grounded contacts
+            let mut side_grf = [0.0_f32; 2];
+            let mut side_pt_w = [[0.0_f32; 2]; 2];
+            let mut side_util = [0.0_f32; 2];
+            let mut side_slip_bx = [0.0_f32; 2];
+            let mut side_slip_bz = [0.0_f32; 2];
+            let mut contact_n = [0.0_f32; 16];
 
-            self.world_com_vel_m_s[0] = next_vbx * cy + next_vbz * sy;
-            self.world_com_vel_m_s[2] = -next_vbx * sy + next_vbz * cy;
+            if raw_sum > 1.0e-5_f32 {
+                for i in 0..n_pts {
+                    if raw_n[i] <= 0.0_f32 {
+                        continue;
+                    }
+                    let n_i = body_weight * (raw_n[i] / raw_sum);
+                    contact_n[i] = n_i;
+                    loaded_count += 1;
+                    let load_share = (n_i / body_weight).clamp(0.0_f32, 1.0_f32);
+                    let q = q_pts[i];
+                    let v_rel_x = q_vels[i][0];
+                    let v_rel_z = q_vels[i][2];
+                    v_rel_weighted[0] += load_share * v_rel_x;
+                    v_rel_weighted[1] += load_share * v_rel_z;
+
+                    // Pre-step contact point velocity relative to floor in body-leveled frame
+                    let v_c_x = v_body_x + self.yaw_rate_rad_s * q[2] + v_rel_x;
+                    let v_c_z = v_body_z - self.yaw_rate_rad_s * q[0] + v_rel_z;
+
+                    // Load-proportional tangential contact stiffness, bounded by ellipsoidal Coulomb cone
+                    let mu_i = (mu_s * pts[i].3).clamp(0.03_f32, 2.0_f32);
+                    let k_t = (CONTACT_TANGENTIAL_STIFFNESS_N_S_M * 1.65_f32 * load_share).clamp(3.0_f32, 48.0_f32);
+                    let req_force = [-k_t * v_c_x, -k_t * v_c_z];
+                    let req_torque = -(CONTACT_SPIN_STIFFNESS_NM_S_RAD * load_share) * self.yaw_rate_rad_s;
+
+                    let sol = solve_ellipsoidal_coulomb_contact(n_i, mu_i, req_force, req_torque);
+                    any_sliding |= sol.sliding;
+                    total_force_b[0] += sol.force_xz_n[0];
+                    total_force_b[1] += sol.force_xz_n[1];
+                    total_torque_y +=
+                        sol.torque_y_nm + (q[2] * sol.force_xz_n[0] - q[0] * sol.force_xz_n[1]);
+
+                    let s_idx = match pts[i].4 {
+                        0 => Some(0usize),
+                        1 => Some(1usize),
+                        _ => None,
+                    };
+                    if let Some(side) = s_idx {
+                        side_grf[side] += n_i;
+                        let wx = self.world_com_pos_m[0] + q[0] * cy + q[2] * sy;
+                        let wz = self.world_com_pos_m[2] - q[0] * sy + q[2] * cy;
+                        side_pt_w[side][0] += wx * n_i;
+                        side_pt_w[side][1] += wz * n_i;
+                        side_util[side] = side_util[side].max(sol.utilization);
+                    }
+                }
+            }
+
+            let ax_b = (total_force_b[0] / mass).clamp(-WORLD_MAX_ACCEL, WORLD_MAX_ACCEL);
+            let az_b = (total_force_b[1] / mass).clamp(-WORLD_MAX_ACCEL, WORLD_MAX_ACCEL);
+            let mut next_vbx = (v_body_x + ax_b * dt).clamp(-0.65_f32, 0.65_f32);
+            let mut next_vbz = (v_body_z + az_b * dt).clamp(-0.65_f32, 0.65_f32);
+
+            let alpha_y = (total_torque_y / YAW_INERTIA_KG_M2).clamp(-14.0_f32, 14.0_f32);
+            self.yaw_rate_rad_s = (self.yaw_rate_rad_s + alpha_y * dt).clamp(-2.4_f32, 2.4_f32);
+
+            // True Coulomb static-stiction capture when prone limbs are stationary
+            if loaded_count > 0 && !any_sliding && dt > 1.0e-5_f32 {
+                let v_res = (next_vbx * next_vbx + next_vbz * next_vbz).sqrt();
+                let v_rel_mag =
+                    (v_rel_weighted[0] * v_rel_weighted[0] + v_rel_weighted[1] * v_rel_weighted[1])
+                        .sqrt();
+                let stop_force_n = mass * v_res / dt;
+                if v_res < 0.015_f32
+                    && v_rel_mag < 0.006_f32
+                    && stop_force_n <= mu_s * body_weight * 0.65_f32
+                {
+                    next_vbx = 0.0_f32;
+                    next_vbz = 0.0_f32;
+                }
+                let stop_tau = YAW_INERTIA_KG_M2 * self.yaw_rate_rad_s.abs() / dt;
+                if self.yaw_rate_rad_s.abs() < 0.03_f32
+                    && v_rel_mag < 0.006_f32
+                    && stop_tau <= mu_s * SOLE_SPIN_RADIUS_M * body_weight * 0.65_f32
+                {
+                    self.yaw_rate_rad_s = 0.0_f32;
+                }
+            }
+
+            let world_vx = (next_vbx * cy + next_vbz * sy + self.pending_com_impulse_m_s[0])
+                .clamp(-0.65_f32, 0.65_f32);
+            let world_vz = (-next_vbx * sy + next_vbz * cy + self.pending_com_impulse_m_s[1])
+                .clamp(-0.65_f32, 0.65_f32);
+            self.pending_com_impulse_m_s = [0.0_f32; 2];
+            let next_vbx = world_vx * cy - world_vz * sy;
+            let next_vbz = world_vx * sy + world_vz * cy;
+
+            self.world_com_vel_m_s[0] = world_vx;
+            self.world_com_vel_m_s[2] = world_vz;
             self.world_com_pos_m[0] += self.world_com_vel_m_s[0] * dt;
             self.world_com_pos_m[2] += self.world_com_vel_m_s[2] * dt;
-            // Smooth COM lowering from kneel (~0.13 m) down to belly-low crawl (~0.062 m)
-            let kneel_to_prone = ((p - 0.35_f32) / 0.65_f32).clamp(0.0_f32, 1.0_f32);
-            let s_h = kneel_to_prone * kneel_to_prone * (3.0_f32 - 2.0_f32 * kneel_to_prone);
-            self.world_com_pos_m[1] = 0.130_f32 + (0.062_f32 - 0.130_f32) * s_h;
-            self.pending_com_impulse_m_s = [0.0_f32; 2];
             self.contact_cop_offset_m = [0.0_f32; 2];
-            self.world_grf_n = body_weight;
+            self.world_grf_n = if loaded_count > 0 { body_weight } else { 0.0_f32 };
 
-            let slip_bx = (next_vbx - cmd_vy) * 0.25_f32;
-            let slip_bz = (next_vbz - cmd_vx) * 0.25_f32;
-            let slip_speed = (slip_bx * slip_bx + slip_bz * slip_bz).sqrt().min(2.0_f32);
-            for foot in 0..2 {
-                let side = if foot == 0 { -0.055_f32 } else { 0.055_f32 };
-                let pt_x = self.world_com_pos_m[0] + side * cy - 0.12_f32 * sy;
-                let pt_z = self.world_com_pos_m[2] - side * sy - 0.12_f32 * cy;
-                self.foot_contacts[foot] = FootContact {
-                    contact: true,
-                    point_m: [pt_x, pt_z],
-                    grf_n: 0.5_f32 * body_weight,
-                    penetration_m: 0.002_f32,
-                    slip_m_s: slip_speed,
-                    slip_vel_xz_m_s: [slip_bx, slip_bz],
-                    spin_slip_rad_s: (self.yaw_rate_rad_s - cmd_yaw) * 0.2_f32,
-                    friction_utilization: util,
-                    slip_distance_m: self.foot_contacts[foot].slip_distance_m + slip_speed * dt,
+            // Post-step residual slip velocity per side from real grounded limb contacts
+            for i in 0..n_pts {
+                if contact_n[i] <= 0.0_f32 {
+                    continue;
+                }
+                let s_idx = match pts[i].4 {
+                    0 => Some(0usize),
+                    1 => Some(1usize),
+                    _ => None,
                 };
-                self.contact_ticks[foot] = self.contact_ticks[foot].saturating_add(1);
+                if let Some(side) = s_idx {
+                    let q = q_pts[i];
+                    let res_x = next_vbx + self.yaw_rate_rad_s * q[2] + q_vels[i][0];
+                    let res_z = next_vbz - self.yaw_rate_rad_s * q[0] + q_vels[i][2];
+                    let w = contact_n[i] / side_grf[side].max(1.0e-5_f32);
+                    side_slip_bx[side] += res_x * w;
+                    side_slip_bz[side] += res_z * w;
+                }
+            }
+            for foot in 0..2 {
+                let grounded_side = side_grf[foot] > 1.0e-4_f32;
+                let pt = if grounded_side {
+                    [
+                        side_pt_w[foot][0] / side_grf[foot],
+                        side_pt_w[foot][1] / side_grf[foot],
+                    ]
+                } else {
+                    [self.world_com_pos_m[0], self.world_com_pos_m[2]]
+                };
+                let speed = (side_slip_bx[foot] * side_slip_bx[foot]
+                    + side_slip_bz[foot] * side_slip_bz[foot])
+                    .sqrt()
+                    .min(2.0_f32);
+                self.foot_contacts[foot] = FootContact {
+                    contact: grounded_side,
+                    point_m: pt,
+                    grf_n: side_grf[foot],
+                    penetration_m: if grounded_side { 0.002_f32 } else { 0.0_f32 },
+                    slip_m_s: if grounded_side { speed } else { 0.0_f32 },
+                    slip_vel_xz_m_s: if grounded_side {
+                        [side_slip_bx[foot], side_slip_bz[foot]]
+                    } else {
+                        [0.0_f32; 2]
+                    },
+                    spin_slip_rad_s: if grounded_side { self.yaw_rate_rad_s } else { 0.0_f32 },
+                    friction_utilization: side_util[foot],
+                    slip_distance_m: self.foot_contacts[foot].slip_distance_m
+                        + if grounded_side { speed * dt } else { 0.0_f32 },
+                };
+                if grounded_side {
+                    self.contact_ticks[foot] = self.contact_ticks[foot].saturating_add(1);
+                }
             }
             return;
         }
@@ -1721,11 +2530,7 @@ impl SimulatedServoPlant {
 
             contacts[foot] = FootContact {
                 contact,
-                point_m: if self.foot_contacts[foot].contact {
-                    self.foot_contacts[foot].point_m
-                } else {
-                    world_pt
-                },
+                point_m: world_pt,
                 grf_n: 0.0_f32,
                 penetration_m: penetration,
                 slip_m_s: 0.0_f32,
@@ -1832,24 +2637,50 @@ impl SimulatedServoPlant {
                 .unwrap_or(0.0_f32),
         ];
 
+        // Gentle LIPM gravity coupling about the CoP (0.15 weight).
+        let omega2 = RUNNING_G_M_S2 / com_h_now;
+        let lipm_ax_b = -0.15_f32 * omega2 * self.contact_cop_offset_m[0];
+        let lipm_az_b = -0.15_f32 * omega2 * self.contact_cop_offset_m[1];
+
         let mut total_force_b = [0.0_f32; 2];
         let mut total_torque_y = 0.0_f32;
         let mut coulomb_sol = [CoulombContactSolution::default(); 2];
+        let mut loaded_feet = 0usize;
+        let mut any_sliding = false;
+        let mut v_rel_weighted = [0.0_f32; 2];
+        let mut yaw_rel_weighted = 0.0_f32;
 
         for foot in 0..2 {
             if !contacts[foot].contact || contacts[foot].grf_n <= 1.0e-5_f32 {
                 continue;
             }
+            loaded_feet += 1;
+            let load_share = if grf_sum > 1.0e-5_f32 {
+                (contacts[foot].grf_n / grf_sum).clamp(0.0_f32, 1.0_f32)
+            } else {
+                0.0_f32
+            };
             let r = sole_rel_body[foot];
             let v_rel = sole_vel_rel_body[foot];
+            v_rel_weighted[0] += load_share * v_rel[0];
+            v_rel_weighted[1] += load_share * v_rel[1];
+            yaw_rel_weighted += load_share * foot_yaw_rel_vel[foot];
+
             // Pre-step sole ground velocity in body frame: v_body + w x r + v_fk_rel
             let v_sole_x = v_body_x + self.yaw_rate_rad_s * r[1] + v_rel[0];
             let v_sole_z = v_body_z - self.yaw_rate_rad_s * r[0] + v_rel[1];
             let w_sole_y = self.yaw_rate_rad_s + foot_yaw_rel_vel[foot];
 
+            // Static friction supplies this sole's normal-load share of horizontal gravity/LIPM
+            // shear plus velocity-arresting traction, bounded by the ellipsoidal Coulomb cone.
+            // Within the static cone (`utilization <= 1`), static friction cancels sub-cone load
+            // cleanly with zero viscous creep; above the cone, the sole breaks loose onto kinetic
+            // friction so ice, hard shoves, and sharp turns still slide realistically.
+            let static_hold_fx = -load_share * mass * lipm_ax_b;
+            let static_hold_fz = -load_share * mass * lipm_az_b;
             let req_force = [
-                -CONTACT_TANGENTIAL_STIFFNESS_N_S_M * v_sole_x,
-                -CONTACT_TANGENTIAL_STIFFNESS_N_S_M * v_sole_z,
+                static_hold_fx - CONTACT_TANGENTIAL_STIFFNESS_N_S_M * v_sole_x,
+                static_hold_fz - CONTACT_TANGENTIAL_STIFFNESS_N_S_M * v_sole_z,
             ];
             let req_torque = -CONTACT_SPIN_STIFFNESS_NM_S_RAD * w_sole_y;
 
@@ -1859,6 +2690,7 @@ impl SimulatedServoPlant {
                 req_force,
                 req_torque,
             );
+            any_sliding |= sol.sliding;
             coulomb_sol[foot] = sol;
             total_force_b[0] += sol.force_xz_n[0];
             total_force_b[1] += sol.force_xz_n[1];
@@ -1866,18 +2698,40 @@ impl SimulatedServoPlant {
             total_torque_y += sol.torque_y_nm + (r[1] * sol.force_xz_n[0] - r[0] * sol.force_xz_n[1]);
         }
 
-        // Gentle LIPM gravity coupling about the CoP (0.15 weight) plus Coulomb contact forces.
-        let omega2 = RUNNING_G_M_S2 / com_h_now;
-        let lipm_ax_b = -0.15_f32 * omega2 * self.contact_cop_offset_m[0];
-        let lipm_az_b = -0.15_f32 * omega2 * self.contact_cop_offset_m[1];
-
         let ax_b = (total_force_b[0] / mass + lipm_ax_b).clamp(-WORLD_MAX_ACCEL, WORLD_MAX_ACCEL);
         let az_b = (total_force_b[1] / mass + lipm_az_b).clamp(-WORLD_MAX_ACCEL, WORLD_MAX_ACCEL);
-        let next_vbx = (v_body_x + ax_b * dt).clamp(-1.5_f32, 1.5_f32);
-        let next_vbz = (v_body_z + az_b * dt).clamp(-1.5_f32, 1.5_f32);
+        let mut next_vbx = (v_body_x + ax_b * dt).clamp(-1.5_f32, 1.5_f32);
+        let mut next_vbz = (v_body_z + az_b * dt).clamp(-1.5_f32, 1.5_f32);
 
         let alpha_y = (total_torque_y / YAW_INERTIA_KG_M2).clamp(-18.0_f32, 18.0_f32);
         self.yaw_rate_rad_s = (self.yaw_rate_rad_s + alpha_y * dt).clamp(-3.0_f32, 3.0_f32);
+
+        // True Coulomb static-stiction capture: when standing grounded with all loaded soles
+        // inside the static friction cone, snap tiny residual settling velocities to exact zero
+        // whenever the stopping impulse fits comfortably inside the available static cone.
+        if !walking && !catch_stepping && loaded_feet > 0 && !any_sliding && dt > 1.0e-5_f32 {
+            let v_res = (next_vbx * next_vbx + next_vbz * next_vbz).sqrt();
+            let v_rel_mag =
+                (v_rel_weighted[0] * v_rel_weighted[0] + v_rel_weighted[1] * v_rel_weighted[1])
+                    .sqrt();
+            let stop_force_n = mass * v_res / dt;
+            let max_static_force_n = mu_s * grf_sum;
+            if v_res < 0.025_f32
+                && v_rel_mag < 0.008_f32
+                && stop_force_n <= max_static_force_n * 0.85_f32
+            {
+                next_vbx = 0.0_f32;
+                next_vbz = 0.0_f32;
+            }
+            let stop_torque_nm = YAW_INERTIA_KG_M2 * self.yaw_rate_rad_s.abs() / dt;
+            let max_static_torque_nm = mu_s * SOLE_SPIN_RADIUS_M * grf_sum;
+            if self.yaw_rate_rad_s.abs() < 0.04_f32
+                && yaw_rel_weighted.abs() < 0.01_f32
+                && stop_torque_nm <= max_static_torque_nm * 0.85_f32
+            {
+                self.yaw_rate_rad_s = 0.0_f32;
+            }
+        }
 
         let world_vx = (next_vbx * cy + next_vbz * sy + self.pending_com_impulse_m_s[0])
             .clamp(-1.5_f32, 1.5_f32);
@@ -2049,6 +2903,103 @@ impl SimulatedServoPlant {
         gravity_torque_nm(self.profile, &self.raw_angle_rad, &mut gravity);
         for i in 0..self.joint_count.min(MAX_IMPACT_JOINTS) {
             self.joints.set_gravity_torque(i, gravity[i]);
+            self.joints.set_external_load_torque(i, 0.0_f32);
+        }
+
+        // Feed stance ground-reaction load torques (`J^T · F_grf`) into loaded leg
+        // and waist joints so holding currents and motor torque saturation reflect
+        // real body weight support (scaled by each actuator's mechanical advantage).
+        if !(self.running_mode && self.running_in_flight) {
+            let anat_pre = raw_to_anatomical(self.profile, &self.raw_angle_rad);
+            let anat_vel_pre = raw_to_anatomical(self.profile, &self.velocity_rad_s);
+            let fk_pre = compute_state(self.profile, &anat_pre, &anat_vel_pre);
+            let lat_i = if self.profile.z_up { 1 } else { 0 };
+            let sag_i = if self.profile.z_up { 0 } else { 2 };
+            let idx = &self.profile.joint_indices;
+            let body_weight = self.running_cfg.mass_kg.clamp(0.2_f32, 10.0_f32) * RUNNING_G_M_S2;
+
+            let mut set_load = |joint_opt: Option<u8>, joint_torque_nm: f32| {
+                if let Some(j) = joint_opt {
+                    let ji = j as usize;
+                    if ji < self.joint_count {
+                        let ratio = self.profile.motor_to_joint_ratio[ji].clamp(0.1_f32, 2.0_f32);
+                        let motor_load = (joint_torque_nm * ratio).clamp(-1.5_f32, 1.5_f32);
+                        self.joints.set_external_load_torque(ji, motor_load);
+                    }
+                }
+            };
+
+            for side in 0..2 {
+                let f_z = self.foot_contacts[side].grf_n.clamp(0.0_f32, 2.5_f32 * body_weight);
+                if f_z <= 0.05_f32 {
+                    continue;
+                }
+                let (foot_p, knee_p_opt, hip_p_opt, j_ap, j_ar, j_kp, j_hp, j_hr) = if side == 0 {
+                    (
+                        fk_pre.right_foot,
+                        fk_pre.right_knee,
+                        fk_pre.right_hip,
+                        idx.r_ankle_pitch,
+                        idx.r_ankle_roll,
+                        idx.r_knee_pitch,
+                        idx.r_hip_pitch,
+                        idx.r_hip_roll,
+                    )
+                } else {
+                    (
+                        fk_pre.left_foot,
+                        fk_pre.left_knee,
+                        fk_pre.left_hip,
+                        idx.l_ankle_pitch,
+                        idx.l_ankle_roll,
+                        idx.l_knee_pitch,
+                        idx.l_hip_pitch,
+                        idx.l_hip_roll,
+                    )
+                };
+                // Ankle CoP lever arms from active tilt & contact CoP offset
+                let r_ankle_sag = (self.contact_cop_offset_m[1] * 0.5_f32
+                    + self.torso_pitch_rad.sin() * 0.015_f32)
+                    .clamp(-0.025_f32, 0.035_f32);
+                let r_ankle_lat = (self.contact_cop_offset_m[0] * 0.4_f32
+                    + self.torso_roll_rad.sin() * 0.010_f32)
+                    .clamp(-0.018_f32, 0.018_f32);
+                set_load(j_ap, f_z * r_ankle_sag * 0.45_f32);
+                set_load(j_ar, f_z * r_ankle_lat * 0.45_f32);
+
+                // Knee flexion load from horizontal lever arm between knee and planted sole
+                if let Some(kp) = knee_p_opt {
+                    let r_knee_sag = (kp[sag_i] - foot_p[sag_i]).clamp(-0.08_f32, 0.08_f32);
+                    set_load(j_kp, f_z * r_knee_sag * 0.55_f32);
+                }
+                // Hip pitch & roll stance load from horizontal offset between hip and sole
+                if let Some(hp) = hip_p_opt {
+                    let r_hip_sag = (hp[sag_i] - foot_p[sag_i]).clamp(-0.08_f32, 0.08_f32);
+                    let r_hip_lat = (hp[lat_i] - foot_p[lat_i]).clamp(-0.04_f32, 0.04_f32);
+                    set_load(j_hp, f_z * r_hip_sag * 0.45_f32);
+                    set_load(j_hr, f_z * r_hip_lat * 0.35_f32);
+                }
+            }
+
+            // Upper-body gravitational bending moment on waist pitch & roll actuators
+            let wp_ang = idx
+                .waist_pitch
+                .map(|j| anat_pre[j as usize])
+                .unwrap_or(0.0_f32);
+            let wr_ang = idx
+                .waist_roll
+                .map(|j| anat_pre[j as usize])
+                .unwrap_or(0.0_f32);
+            let upper_weight_n = body_weight * 0.45_f32;
+            let upper_lever_m = 0.055_f32;
+            set_load(
+                idx.waist_pitch,
+                upper_weight_n * upper_lever_m * (self.torso_pitch_rad + wp_ang).sin() * 0.5_f32,
+            );
+            set_load(
+                idx.waist_roll,
+                upper_weight_n * upper_lever_m * (self.torso_roll_rad + wr_ang).sin() * 0.5_f32,
+            );
         }
 
         let mut total_current_ma: u32 = 180;
@@ -2139,10 +3090,65 @@ impl SimulatedServoPlant {
         // contact CoP can drive torso attitude through a physical moment.
         self.step_world_dynamics(dt, legs_energized);
 
+        // Compute true 36-link FK + pose-dependent rotational inertia + multi-point
+        // unilateral floor contacts across soles (8 corners), knees, hands, hips, chest, head.
+        let anat_angle_post = raw_to_anatomical(self.profile, &self.raw_angle_rad);
+        let anat_vel_post = raw_to_anatomical(self.profile, &self.velocity_rad_s);
+        let fk_post = compute_state(self.profile, &anat_angle_post, &anat_vel_post);
+        let mass = self.running_cfg.mass_kg.clamp(0.2_f32, 10.0_f32);
+        let flight_lift = if self.running_mode && self.running_in_flight {
+            (self.running_com_height_m - self.running_cfg.leg_rest_length_m).max(0.0_f32)
+        } else {
+            0.0_f32
+        };
+        let multi_contact = solve_multipoint_body_contacts(
+            self.profile,
+            &fk_post,
+            mass,
+            self.torso_pitch_rad,
+            self.torso_roll_rad,
+            self.pitch_rate_rad_s,
+            self.roll_rate_rad_s,
+            self.torso_yaw_rad,
+            [self.world_com_pos_m[0], self.world_com_pos_m[2]],
+            [self.world_com_vel_m_s[0], self.world_com_vel_m_s[2]],
+            flight_lift,
+        );
+        self.world_com_pos_m[1] = multi_contact.com_height_m;
+        self.cog_support = multi_contact.hull_snapshot;
+
+        // Pose-dependent 1/4-scale pitch & roll rotational inertia about ground contact pivot:
+        // `I_pivot = I_com + m * h_com^2` (real ~0.07-0.10 kg·m² standing, ~0.025 kg·m² prone).
+        let h_com = multi_contact.com_height_m.clamp(0.055_f32, 0.72_f32);
+        let i_pitch = (fk_post.inertia_com_xy[1] + mass * h_com * h_com).max(0.015_f32);
+        let i_roll = (fk_post.inertia_com_xy[0] + mass * h_com * h_com).max(0.015_f32);
+
+        // Upper-body (`waist_pitch`, `waist_roll`) inertial reaction torque on pelvis
+        let wp_vel = self
+            .profile
+            .joint_indices
+            .waist_pitch
+            .map(|j| anat_vel_post[j as usize])
+            .unwrap_or(0.0_f32);
+        let wr_vel = self
+            .profile
+            .joint_indices
+            .waist_roll
+            .map(|j| anat_vel_post[j as usize])
+            .unwrap_or(0.0_f32);
+        let wp_acc = ((wp_vel - self.prev_waist_pitch_vel) / dt).clamp(-25.0_f32, 25.0_f32);
+        let wr_acc = ((wr_vel - self.prev_waist_roll_vel) / dt).clamp(-25.0_f32, 25.0_f32);
+        self.prev_waist_pitch_vel = wp_vel;
+        self.prev_waist_roll_vel = wr_vel;
+        let tau_waist_react_pitch = -UPPER_BODY_REACT_INERTIA_KG_M2 * wp_acc;
+        let tau_waist_react_roll = -UPPER_BODY_REACT_INERTIA_KG_M2 * wr_acc;
+
         let is_crawl_active = legs_energized
             && (self.crawl_blend_plant > 0.005_f32
                 || self.walk_cmd.locomotion_mode == LocomotionMode::Crawl
                 || rk_proto::uvc_phase::is_crawl_active(self.last_balance.uvc_phase));
+        let is_standup_active =
+            legs_energized && rk_proto::uvc_phase::is_standup_active(self.last_balance.uvc_phase);
 
         if legs_energized && self.recovery_progress.is_some() {
             // Ground push-off contact dynamics during active get-up recovery:
@@ -2163,34 +3169,113 @@ impl SimulatedServoPlant {
 
             self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-8.0, 8.0);
             self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-8.0, 8.0);
-            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt).clamp(-1.35, 1.35);
-            self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt).clamp(-1.35, 1.35);
+            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt)
+                .clamp(-HALF_PI_FALL_LIMIT_RAD, HALF_PI_FALL_LIMIT_RAD);
+            self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt)
+                .clamp(-HALF_PI_FALL_LIMIT_RAD, HALF_PI_FALL_LIMIT_RAD);
             self.torso_yaw_rad += (goal_yaw - self.torso_yaw_rad) * (dt * 6.0_f32).clamp(0.0, 1.0);
-        } else if is_crawl_active {
-            // 3-Stage controlled ground-supported torso pitch schedule (zero free-fall):
-            // Stage 1 (0.00..0.35): Deep Squat over flat soles (0 deg -> 16 deg)
-            // Stage 2 (0.35..0.70): 4-Point Hands-Down Kneel (16 deg -> 57 deg)
-            // Stage 3 (0.70..1.00): Extend Prone Low Crawl (57 deg -> 82.5 deg)
-            let p = self.crawl_blend_plant.clamp(0.0_f32, 1.0_f32);
+        } else if is_standup_active {
+            // Contact-grounded 4-stage Supine -> Stand muscular dynamics:
+            // Stage 1 (Sit Up): rock from -90 deg flat on back up to seated upright (-9 deg).
+            // Stage 2 (Tuck Feet): shift forward over tucked heels (+8 deg).
+            // Stage 3 (Deep Squat): balance cleanly over flat soles (+3 deg).
+            // Stage 4 (Rise): level cleanly to 0 deg upright standing guard.
+            let p = self.last_balance.gait_phase_rad.clamp(0.0_f32, 1.0_f32);
             let smooth = |x: f32| {
                 let t = x.clamp(0.0_f32, 1.0_f32);
                 t * t * (3.0_f32 - 2.0_f32 * t)
             };
-            let goal_pitch = if p < 0.35_f32 {
-                CRAWL_STAGE1_PITCH_RAD * smooth((p - 0.12_f32) / 0.23_f32)
-            } else if p < 0.70_f32 {
-                let u = smooth((p - 0.35_f32) / 0.35_f32);
-                CRAWL_STAGE1_PITCH_RAD + (CRAWL_STAGE2_PITCH_RAD - CRAWL_STAGE1_PITCH_RAD) * u
+            let goal_pitch = if p < rk_control::uvc::STANDUP_SIT_END {
+                let u = smooth(p / rk_control::uvc::STANDUP_SIT_END);
+                -HALF_PI_FALL_LIMIT_RAD + (-0.16_f32 - -HALF_PI_FALL_LIMIT_RAD) * u
+            } else if p < rk_control::uvc::STANDUP_TUCK_END {
+                let u = smooth(
+                    (p - rk_control::uvc::STANDUP_SIT_END)
+                        / (rk_control::uvc::STANDUP_TUCK_END - rk_control::uvc::STANDUP_SIT_END),
+                );
+                -0.16_f32 + (0.14_f32 - -0.16_f32) * u
+            } else if p < rk_control::uvc::STANDUP_SQUAT_END {
+                let u = smooth(
+                    (p - rk_control::uvc::STANDUP_TUCK_END)
+                        / (rk_control::uvc::STANDUP_SQUAT_END - rk_control::uvc::STANDUP_TUCK_END),
+                );
+                0.14_f32 + (0.05_f32 - 0.14_f32) * u
             } else {
-                let u = smooth((p - 0.70_f32) / 0.30_f32);
-                CRAWL_STAGE2_PITCH_RAD + (CRAWL_TARGET_PITCH_RAD - CRAWL_STAGE2_PITCH_RAD) * u
+                let u = smooth(
+                    (p - rk_control::uvc::STANDUP_SQUAT_END)
+                        / (1.0_f32 - rk_control::uvc::STANDUP_SQUAT_END),
+                );
+                0.05_f32 * (1.0_f32 - u)
             };
-            let alpha_pitch = 26.0_f32 * (goal_pitch - self.torso_pitch_rad) - 9.0_f32 * self.pitch_rate_rad_s;
-            let alpha_roll = -26.0_f32 * self.torso_roll_rad - 9.0_f32 * self.roll_rate_rad_s;
-            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-3.0, 3.0);
-            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-3.0, 3.0);
-            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt).clamp(-1.48, 1.48);
-            self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt).clamp(-1.35, 1.35);
+
+            let tau_muscular_p =
+                3.8_f32 * (goal_pitch - self.torso_pitch_rad) - 0.68_f32 * self.pitch_rate_rad_s;
+            let tau_muscular_r =
+                -2.6_f32 * self.torso_roll_rad - 0.48_f32 * self.roll_rate_rad_s;
+            let tau_pitch =
+                multi_contact.tau_pitch_nm * 0.35_f32 + tau_waist_react_pitch + tau_muscular_p;
+            let tau_roll =
+                multi_contact.tau_roll_nm * 0.35_f32 + tau_waist_react_roll + tau_muscular_r;
+
+            let alpha_pitch = (tau_pitch / i_pitch).clamp(-22.0_f32, 22.0_f32);
+            let alpha_roll = (tau_roll / i_roll).clamp(-22.0_f32, 22.0_f32);
+            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-3.2_f32, 3.2_f32);
+            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-3.2_f32, 3.2_f32);
+            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt)
+                .clamp(-HALF_PI_FALL_LIMIT_RAD, HALF_PI_FALL_LIMIT_RAD);
+            self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt)
+                .clamp(-HALF_PI_FALL_LIMIT_RAD, HALF_PI_FALL_LIMIT_RAD);
+        } else if is_crawl_active {
+            // Pure CoG & multi-point floor contact Stand <-> Crawl dynamics:
+            // NO virtual world-frame pitch schedule! Torso pitch and roll evolve solely from
+            // unilateral floor contact reactions across soles, palms, elbows, knees, hips, and chest
+            // (`multi_contact.tau_pitch_nm / tau_roll_nm`), upper-body inertial coupling, and real
+            // physical ankle stance compliance ONLY while flat soles carry the body near upright.
+            let soles_only = (multi_contact.hull_snapshot.grounded_contacts_mask & 0x3FF0) == 0
+                && (multi_contact.hull_snapshot.grounded_contacts_mask & 0x000F) != 0;
+            let rising_from_crawl = self.walk_cmd.locomotion_mode != LocomotionMode::Crawl;
+            let (ank_lim, ank_kp, ank_max) = if rising_from_crawl {
+                (0.65_f32, 0.95_f32, 0.50_f32)
+            } else {
+                (0.40_f32, 0.42_f32, 0.35_f32)
+            };
+            let tau_ankle_p = if soles_only && self.torso_pitch_rad.abs() < ank_lim {
+                (-ank_kp * self.torso_pitch_rad - 0.12_f32 * self.pitch_rate_rad_s)
+                    .clamp(-ank_max, ank_max)
+            } else {
+                0.0_f32
+            };
+            let tau_ankle_r = if soles_only && self.torso_roll_rad.abs() < ank_lim {
+                (-ank_kp * self.torso_roll_rad - 0.12_f32 * self.roll_rate_rad_s)
+                    .clamp(-ank_max, ank_max)
+            } else {
+                0.0_f32
+            };
+            // Light contact hysteresis damping (zero virtual orientation spring);
+            // upward push-off rate isn't choked by molasses so real palm impulse can clear the squat CoM barrier.
+            let c_mat = if self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
+                0.24_f32
+            } else {
+                0.08_f32
+            };
+            let tau_pitch =
+                multi_contact.tau_pitch_nm + tau_waist_react_pitch + tau_ankle_p - c_mat * self.pitch_rate_rad_s;
+            let tau_roll =
+                multi_contact.tau_roll_nm + tau_waist_react_roll + tau_ankle_r - c_mat * self.roll_rate_rad_s;
+
+            let (min_ap, max_ap, min_pr) = if self.walk_cmd.locomotion_mode == LocomotionMode::Crawl {
+                (-18.0_f32, 18.0_f32, -2.4_f32)
+            } else {
+                (-32.0_f32, 22.0_f32, -4.5_f32)
+            };
+            let alpha_pitch = (tau_pitch / i_pitch).clamp(min_ap, max_ap);
+            let alpha_roll = (tau_roll / i_roll).clamp(-18.0_f32, 18.0_f32);
+            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(min_pr, 2.4_f32);
+            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-2.4_f32, 2.4_f32);
+            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt)
+                .clamp(-HALF_PI_FALL_LIMIT_RAD, HALF_PI_FALL_LIMIT_RAD);
+            self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt)
+                .clamp(-HALF_PI_FALL_LIMIT_RAD, HALF_PI_FALL_LIMIT_RAD);
         } else if legs_energized {
             // Servo lag on ankle gyro damping & UVC foot CoP placement
             let act_rate = 7.0_f32 + self.faults.servo_lag_factor * 45.0_f32;
@@ -2221,86 +3306,113 @@ impl SimulatedServoPlant {
             self.act_foot_dx += (target_dx - self.act_foot_dx) * act_alpha;
             self.act_foot_dy += (target_dy - self.act_foot_dy) * act_alpha;
 
-            // Gravity destabilizing torque (g/L ~ 9.2 rad/s^2) + finite foot-sole support polygon
-            let k_grav = 9.2_f32;
-            let passive_foot = |theta: f32| {
-                // Inside +-4.5 deg foot polygon: modest restoring torque; outside: tips over unless UVC steps
-                let clamped = theta.clamp(-0.08_f32, 0.08_f32);
-                clamped * 11.5_f32
-            };
+            // Active ankle torque authority (physically bounded by 2x energized ankle motors)
+            // plus UVC catch-step CoP placement under the falling CoM.
+            let body_weight = mass * RUNNING_G_M_S2;
+            let n_grounded_feet =
+                (if self.foot_contacts[0].contact { 1.0_f32 } else { 0.0_f32 })
+                + (if self.foot_contacts[1].contact { 1.0_f32 } else { 0.0_f32 });
+            let ankle_cap_nm = (0.44_f32 * n_grounded_feet.max(1.0_f32)).min(0.88_f32);
+            let tau_ankle_pitch = (self.act_pitch_corr * 3.50_f32).clamp(-ankle_cap_nm, ankle_cap_nm);
+            let tau_ankle_roll = (self.act_roll_corr * 2.60_f32).clamp(-ankle_cap_nm, ankle_cap_nm);
 
-            // Contact-driven torso moment: `tau = r x F` about the CoM from
-            // the ground-reaction CoP. Uses Rocky's true profile-scaled CoM height
-            // (~1.12 * hip_height_m) so crouching genuinely alters pendulum leverage.
-            let geom = self.profile.leg_geometry;
-            let max_hip_h = (geom.max_reach + geom.hip_ankle_offset).max(geom.nominal_height);
-            let h_hip = if self.last_balance.hip_height_m.is_finite()
-                && self.last_balance.hip_height_m > 0.05_f32
-            {
-                self.last_balance
-                    .hip_height_m
-                    .clamp(geom.min_height, max_hip_h)
+            // UVC catch-step CoP shift (`act_foot_dx`, `act_foot_dy`) shifts the ground-reaction
+            // lever arm underneath a leaning torso during active balancing / shove recovery.
+            let tau_uvc_cop_pitch = -body_weight * self.act_foot_dx;
+            let tau_uvc_cop_roll = -body_weight * self.act_foot_dy;
+
+            // Geared leg-joint passive viscous damping & back-EMF dissipation (with real floor
+            // contact damper in `multi_contact` supplying unilateral impact dissipation).
+            let c_struct = 0.140_f32;
+            let tau_pitch = multi_contact.tau_pitch_nm
+                + tau_waist_react_pitch
+                + tau_ankle_pitch
+                + tau_uvc_cop_pitch
+                - c_struct * self.pitch_rate_rad_s;
+            let tau_roll = multi_contact.tau_roll_nm
+                + tau_waist_react_roll
+                + tau_ankle_roll
+                + tau_uvc_cop_roll
+                - c_struct * self.roll_rate_rad_s;
+
+            let alpha_pitch = (tau_pitch / i_pitch).clamp(-45.0_f32, 45.0_f32);
+            let alpha_roll = (tau_roll / i_roll).clamp(-45.0_f32, 45.0_f32);
+
+            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-9.0, 9.0);
+            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-9.0, 9.0);
+            let next_pitch = self.torso_pitch_rad + self.pitch_rate_rad_s * dt;
+            if next_pitch <= -HALF_PI_FALL_LIMIT_RAD {
+                self.torso_pitch_rad = -HALF_PI_FALL_LIMIT_RAD;
+                if self.pitch_rate_rad_s < 0.0_f32 {
+                    self.pitch_rate_rad_s = 0.0_f32;
+                }
+            } else if next_pitch >= HALF_PI_FALL_LIMIT_RAD {
+                self.torso_pitch_rad = HALF_PI_FALL_LIMIT_RAD;
+                if self.pitch_rate_rad_s > 0.0_f32 {
+                    self.pitch_rate_rad_s = 0.0_f32;
+                }
             } else {
-                geom.nominal_height
-            };
-            let h_com = (h_hip * 1.12_f32).clamp(0.14_f32, 0.72_f32);
-            let mass = self.running_cfg.mass_kg.clamp(0.2_f32, 10.0_f32);
-            let inertia = mass * h_com * h_com;
-            let cop_pitch_moment = -CONTACT_MOMENT_GAIN * self.world_grf_n
-                * self.contact_cop_offset_m[1]
-                / inertia;
-            let cop_roll_moment = -CONTACT_MOMENT_GAIN * self.world_grf_n
-                * self.contact_cop_offset_m[0]
-                / inertia;
-
-            // UVC catch-step shifts Center of Pressure `(act_foot_dx, act_foot_dy)` under leaning torso
-            let k_cop_pitch = 4.2_f32;
-            let k_cop_roll = 11.5_f32;
-            let cop_restore_pitch = -(self.act_foot_dx / h_com) * k_cop_pitch;
-            let cop_restore_roll = -(self.act_foot_dy / h_com) * k_cop_roll;
-
-            // Direct ankle gyro rate damping + micro-stance compliance
-            let k_ankle_pitch = 22.0_f32;
-            let k_ankle_roll = 20.0_f32;
-            let damping = 2.4_f32;
-
-            let alpha_pitch = k_grav * self.torso_pitch_rad.sin()
-                - passive_foot(self.torso_pitch_rad)
-                + cop_restore_pitch
-                + k_ankle_pitch * self.act_pitch_corr
-                - damping * self.pitch_rate_rad_s
-                + cop_pitch_moment;
-            let alpha_roll = k_grav * self.torso_roll_rad.sin()
-                - passive_foot(self.torso_roll_rad)
-                + cop_restore_roll
-                + k_ankle_roll * self.act_roll_corr
-                - damping * self.roll_rate_rad_s
-                + cop_roll_moment;
-
-            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-8.0, 8.0);
-            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-8.0, 8.0);
-            self.torso_pitch_rad = (self.torso_pitch_rad + self.pitch_rate_rad_s * dt).clamp(-1.35, 1.35);
-            self.torso_roll_rad = (self.torso_roll_rad + self.roll_rate_rad_s * dt).clamp(-1.35, 1.35);
+                self.torso_pitch_rad = next_pitch;
+            }
+            let next_roll = self.torso_roll_rad + self.roll_rate_rad_s * dt;
+            if next_roll <= -HALF_PI_FALL_LIMIT_RAD {
+                self.torso_roll_rad = -HALF_PI_FALL_LIMIT_RAD;
+                if self.roll_rate_rad_s < 0.0_f32 {
+                    self.roll_rate_rad_s = 0.0_f32;
+                }
+            } else if next_roll >= HALF_PI_FALL_LIMIT_RAD {
+                self.torso_roll_rad = HALF_PI_FALL_LIMIT_RAD;
+                if self.roll_rate_rad_s > 0.0_f32 {
+                    self.roll_rate_rad_s = 0.0_f32;
+                }
+            } else {
+                self.torso_roll_rad = next_roll;
+            }
         } else {
-            // Torque OFF: if knocked down (> 0.60 rad) stay resting tilted until Reset; otherwise workbench cradle damps upright
+            // Torque OFF (Teach or EStop): pure unpowered rigid-body gravity + multi-point
+            // floor contact! No fake workbench cradle spring and no 71.6-deg clamp:
+            // - Undisturbed upright stance rests quietly on the flat 2-foot sole footprint.
+            // - Any shove or tilt past the sole edge falls all the way to ~90 deg (±π/2)
+            //   until Chest, Head, Hips, and Hands contact the mat and arrest the fall.
             self.act_pitch_corr = 0.0;
             self.act_roll_corr = 0.0;
             self.act_foot_dx = 0.0;
             self.act_foot_dy = 0.0;
-            if self.torso_pitch_rad.abs() > 0.60 || self.torso_roll_rad.abs() > 0.60 {
-                self.pitch_rate_rad_s *= (1.0_f32 - 8.0_f32 * dt).max(0.0);
-                self.roll_rate_rad_s *= (1.0_f32 - 8.0_f32 * dt).max(0.0);
-                self.torso_pitch_rad =
-                    (self.torso_pitch_rad + self.pitch_rate_rad_s * dt).clamp(-1.25, 1.25);
-                self.torso_roll_rad =
-                    (self.torso_roll_rad + self.roll_rate_rad_s * dt).clamp(-1.25, 1.25);
+
+            let c_air_mat = 0.08_f32;
+            let alpha_pitch = ((multi_contact.tau_pitch_nm - c_air_mat * self.pitch_rate_rad_s) / i_pitch)
+                .clamp(-45.0_f32, 45.0_f32);
+            let alpha_roll = ((multi_contact.tau_roll_nm - c_air_mat * self.roll_rate_rad_s) / i_roll)
+                .clamp(-45.0_f32, 45.0_f32);
+            self.pitch_rate_rad_s = (self.pitch_rate_rad_s + alpha_pitch * dt).clamp(-9.0, 9.0);
+            self.roll_rate_rad_s = (self.roll_rate_rad_s + alpha_roll * dt).clamp(-9.0, 9.0);
+            let next_pitch = self.torso_pitch_rad + self.pitch_rate_rad_s * dt;
+            if next_pitch <= -HALF_PI_FALL_LIMIT_RAD {
+                self.torso_pitch_rad = -HALF_PI_FALL_LIMIT_RAD;
+                if self.pitch_rate_rad_s < 0.0_f32 {
+                    self.pitch_rate_rad_s = 0.0_f32;
+                }
+            } else if next_pitch >= HALF_PI_FALL_LIMIT_RAD {
+                self.torso_pitch_rad = HALF_PI_FALL_LIMIT_RAD;
+                if self.pitch_rate_rad_s > 0.0_f32 {
+                    self.pitch_rate_rad_s = 0.0_f32;
+                }
             } else {
-                let alpha_p = -14.0_f32 * self.torso_pitch_rad - 6.0_f32 * self.pitch_rate_rad_s;
-                let alpha_r = -14.0_f32 * self.torso_roll_rad - 6.0_f32 * self.roll_rate_rad_s;
-                self.pitch_rate_rad_s += alpha_p * dt;
-                self.roll_rate_rad_s += alpha_r * dt;
-                self.torso_pitch_rad += self.pitch_rate_rad_s * dt;
-                self.torso_roll_rad += self.roll_rate_rad_s * dt;
+                self.torso_pitch_rad = next_pitch;
+            }
+            let next_roll = self.torso_roll_rad + self.roll_rate_rad_s * dt;
+            if next_roll <= -HALF_PI_FALL_LIMIT_RAD {
+                self.torso_roll_rad = -HALF_PI_FALL_LIMIT_RAD;
+                if self.roll_rate_rad_s < 0.0_f32 {
+                    self.roll_rate_rad_s = 0.0_f32;
+                }
+            } else if next_roll >= HALF_PI_FALL_LIMIT_RAD {
+                self.torso_roll_rad = HALF_PI_FALL_LIMIT_RAD;
+                if self.roll_rate_rad_s > 0.0_f32 {
+                    self.roll_rate_rad_s = 0.0_f32;
+                }
+            } else {
+                self.torso_roll_rad = next_roll;
             }
         }
 
@@ -3173,10 +4285,20 @@ impl SimRobotIo {
         self.record_event(SimEventKind::ResetUpright);
     }
 
+    pub fn reset_upright_with_pose(&mut self, raw_pose: [f32; MAX_JOINTS]) {
+        self.plant.reset_upright_with_pose(raw_pose);
+        self.record_event(SimEventKind::ResetUpright);
+    }
+
     /// Updates active get-up recovery progress so ground push-off lifts the fallen torso upright.
     pub fn set_recovery_progress(&mut self, progress: Option<f32>) {
         self.plant.set_recovery_progress(progress);
         self.record_event(SimEventKind::Recovery(progress));
+    }
+
+    /// Live single-source-of-truth CoG, DCM, CoP, and convex support polygon snapshot.
+    pub fn cog_support_snapshot(&self) -> CogSupportSnapshot {
+        self.plant.cog_support_snapshot()
     }
 
     /// Applies one scripted plant event. This is the single replay entry point
@@ -3650,6 +4772,7 @@ struct RunnerResetSpec {
     joint_count: usize,
     initial_cal: Vec<JointCalibration>,
     initial_raw_pose: [f32; MAX_JOINTS],
+    start_supine: bool,
 }
 
 // SAFETY: Embassy's `raw::Executor` and our raw IO pointer are deliberately
@@ -3681,14 +4804,30 @@ impl CopperSimRunner {
         initial_cal: &[JointCalibration],
         initial_raw_pose: [f32; MAX_JOINTS],
     ) -> Self {
+        Self::new_with_posture(joint_count, initial_cal, initial_raw_pose, false)
+    }
+
+    /// Creates a new simulation runner starting safely **lying flat on its back**
+    /// (`-90 deg` pitch, relaxed flat-back supine pose) in Teach mode.
+    pub fn new_supine(joint_count: usize, initial_cal: &[JointCalibration]) -> Self {
+        let raw_pose = supine_raw_pose(joint_count, initial_cal);
+        Self::new_with_posture(joint_count, initial_cal, raw_pose, true)
+    }
+
+    fn new_with_posture(
+        joint_count: usize,
+        initial_cal: &[JointCalibration],
+        initial_raw_pose: [f32; MAX_JOINTS],
+        start_supine: bool,
+    ) -> Self {
         // SAFETY: the box is never freed — the long-lived task holds a raw
         // pointer to it, and the global mock timer queue may hold a waker into
         // that task after the last `step_n`.
-        let io = Box::into_raw(Box::new(SimRobotIo::new(
-            joint_count,
-            initial_cal,
-            initial_raw_pose,
-        )));
+        let mut sim_io = SimRobotIo::new(joint_count, initial_cal, initial_raw_pose);
+        if start_supine {
+            sim_io.plant.set_supine_rest();
+        }
+        let io = Box::into_raw(Box::new(sim_io));
         unsafe {
             (*io).use_mock_clock = true;
             (*io).dt_override = None;
@@ -3710,6 +4849,7 @@ impl CopperSimRunner {
                 joint_count,
                 initial_cal: initial_cal.to_vec(),
                 initial_raw_pose,
+                start_supine,
             },
         }
     }
@@ -3805,6 +4945,9 @@ impl CopperSimRunner {
         // Plant: replace wholesale with a fresh instance seeded from the same
         // pose. Fault injection defaults to off, so all four wire knobs reset.
         io.plant = SimulatedServoPlant::new(spec.joint_count, spec.initial_raw_pose);
+        if spec.start_supine {
+            io.plant.set_supine_rest();
+        }
 
         // Wire: drop any queued commands, clear the stream framer and reset the
         // local mailbox so no stale packet or error count leaks into the run.
@@ -4233,14 +5376,14 @@ mod tests {
             rk_proto::fall_orientation::PRONE
         );
         assert!(
-            last.imu.pitch_rad > 0.66 && last.imu.pitch_rad < 1.32,
-            "expected fallen prone pitch in (0.66, 1.32), got {}",
+            last.imu.pitch_rad > 0.66 && last.imu.pitch_rad < 1.60,
+            "expected fallen prone pitch in (0.66, 1.60), got {}",
             last.imu.pitch_rad
         );
 
-        // 3. Temporarily raise fall_cutoff_rad to 1.35 and disable UVC balance, then ClearFaults.
+        // 3. Temporarily raise fall_cutoff_rad to 2.00 and disable UVC balance, then ClearFaults.
         let mut rec_gains = rk_proto::BalanceGains::default();
-        rec_gains.fall_cutoff_rad = 1.35;
+        rec_gains.fall_cutoff_rad = 2.00;
         cmd.mode = ControlMode::Teach;
         cmd.walk.balance_enabled = false;
         cmd.config = rk_proto::ConfigCmd::SetBalanceGains(rec_gains);
@@ -6394,6 +7537,7 @@ mod tests {
         let mut seq = 1u32;
         let mut last = McuToHost::default();
         let mut max_pitch_rate = 0.0_f32;
+        let mut min_pitch_rad = f32::INFINITY;
         // 720 ticks * 5 ms = 3.6 s (2.0 s 3-stage descent + 1.6 s active low crawl)
         for _ in 0..720 {
             let cmd = HostToMcu {
@@ -6413,6 +7557,7 @@ mod tests {
             seq += 1;
             last = crawl_sim.tick(0.005, &cmd);
             max_pitch_rate = max_pitch_rate.max(last.imu.pitch_rate_rad_s.abs());
+            min_pitch_rad = min_pitch_rad.min(last.imu.pitch_rad);
         }
         let disp_z = crawl_sim.plant.world_position_m()[2] - start_z;
         assert!(
@@ -6424,6 +7569,15 @@ mod tests {
             "3-stage Stand -> Crawl descent must stay controlled without free-fall (max_rate={max_pitch_rate:.2} rad/s)"
         );
         assert_eq!(last.balance.uvc_phase, rk_proto::uvc_phase::CRAWLING);
+        assert!(
+            last.imu.pitch_rad > 1.25_f32 && last.imu.pitch_rad < 1.60_f32,
+            "Army crawl must settle PRONE face-down (+72..+91 deg), never supine on back (got {:.3} rad)",
+            last.imu.pitch_rad
+        );
+        assert!(
+            min_pitch_rad > -0.15_f32,
+            "Stand -> Crawl descent must pitch forward without tipping backward onto back (min_pitch={min_pitch_rad:.3} rad)"
+        );
         assert!(
             disp_z > 0.10_f32,
             "Army crawl must advance forward cleanly (got {disp_z:.4} m)"
@@ -6456,6 +7610,570 @@ mod tests {
             last.imu.pitch_rad.abs() < 0.15_f32,
             "Robot must return upright after rising from crawl (pitch={:.3} rad)",
             last.imu.pitch_rad
+        );
+    }
+
+    #[test]
+    fn crawl_moves_purely_from_limb_contact_without_thruster() {
+        let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cal = [JointCalibration {
+            min_rad: -2.2,
+            max_rad: 2.2,
+            ..Default::default()
+        }; MAX_JOINTS];
+
+        // Helper: descend cleanly into idle prone CRAWLING on a chosen surface
+        let setup_prone = |surface: SurfacePreset| -> (CopperSimRunner, u32) {
+            let mut sim = CopperSimRunner::new(28, &cal, [0.0; MAX_JOINTS]);
+            sim.plant.faults_mut().foot_friction_mu = surface.friction_mu();
+            let mut seq = 1u32;
+            let mut last = McuToHost::default();
+            // 2.0 s descent + 0.5 s prone settle
+            for _ in 0..500 {
+                let cmd = HostToMcu {
+                    seq,
+                    mode: ControlMode::Drive,
+                    torque_mask: (1u64 << 28) - 1,
+                    speed_limit_pct: 100,
+                    walk: WalkCmd {
+                        walk_enabled: true,
+                        balance_enabled: true,
+                        locomotion_mode: LocomotionMode::Crawl,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                seq += 1;
+                last = sim.tick(0.005, &cmd);
+            }
+            assert_eq!(last.balance.uvc_phase, rk_proto::uvc_phase::CRAWLING);
+            assert!(!last.faults.contains(FaultFlags::TILT_FALL_CUTOFF));
+            (sim, seq)
+        };
+
+        // 1. Zero-thruster proof: freeze joints in prone pose while injecting full crawl walk_cmd
+        //    directly into the plant. Without any limb motion, Rocky must not slide or spin.
+        {
+            let (mut sim, mut seq) = setup_prone(SurfacePreset::Mat);
+            let frozen_q = sim.plant.raw_angle_rad;
+            let p0 = sim.plant.world_position_m();
+            let yaw0 = sim.plant.torso_yaw_rad;
+            for _ in 0..200 {
+                // Directly inject non-zero crawl joystick command onto the plant
+                sim.plant.set_walk_cmd(WalkCmd {
+                    walk_enabled: true,
+                    balance_enabled: true,
+                    vx: 1.0,
+                    yaw_rate: 1.0,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                });
+                let cmd = HostToMcu {
+                    seq,
+                    mode: ControlMode::Teach,
+                    torque_mask: (1u64 << 28) - 1,
+                    speed_limit_pct: 100,
+                    target_rad: frozen_q,
+                    ..Default::default()
+                };
+                seq += 1;
+                let _ = sim.tick(0.005, &cmd);
+            }
+            let p1 = sim.plant.world_position_m();
+            let disp = ((p1[0] - p0[0]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+            let dyaw = (sim.plant.torso_yaw_rad - yaw0).abs();
+            assert!(
+                disp < 0.005_f32 && dyaw < 0.02_f32,
+                "Frozen joints must NOT move under crawl walk_cmd (proves zero joystick thruster): disp={disp:.4} m, dyaw={dyaw:.4} rad"
+            );
+        }
+
+        // 2. Idle prone stiction: neutral crawl command holds rock steady
+        {
+            let (mut sim, mut seq) = setup_prone(SurfacePreset::Mat);
+            let p0 = sim.plant.world_position_m();
+            let yaw0 = sim.plant.torso_yaw_rad;
+            for _ in 0..300 {
+                let cmd = HostToMcu {
+                    seq,
+                    mode: ControlMode::Drive,
+                    torque_mask: (1u64 << 28) - 1,
+                    speed_limit_pct: 100,
+                    walk: WalkCmd {
+                        walk_enabled: true,
+                        balance_enabled: true,
+                        locomotion_mode: LocomotionMode::Crawl,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                seq += 1;
+                let _ = sim.tick(0.005, &cmd);
+            }
+            let p1 = sim.plant.world_position_m();
+            let drift = ((p1[0] - p0[0]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+            let dyaw = (sim.plant.torso_yaw_rad - yaw0).abs();
+            assert!(
+                drift < 0.005_f32 && dyaw < 0.02_f32,
+                "Idle prone robot must stay static without drift: drift={drift:.4} m, dyaw={dyaw:.4} rad"
+            );
+        }
+
+        // Helper to measure crawl motion along initial body forward heading + yaw change
+        let run_crawl_cmd = |surface: SurfacePreset, vx: f32, yaw_rate: f32| -> (f32, f32, f32) {
+            let (mut sim, mut seq) = setup_prone(surface);
+            let p0 = sim.plant.world_position_m();
+            let yaw0 = sim.plant.torso_yaw_rad;
+            let mut slip_accum = 0.0_f32;
+            for _ in 0..400 {
+                let cmd = HostToMcu {
+                    seq,
+                    mode: ControlMode::Drive,
+                    torque_mask: (1u64 << 28) - 1,
+                    speed_limit_pct: 100,
+                    walk: WalkCmd {
+                        walk_enabled: true,
+                        balance_enabled: true,
+                        vx,
+                        yaw_rate,
+                        locomotion_mode: LocomotionMode::Crawl,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                seq += 1;
+                let fb = sim.tick(0.005, &cmd);
+                assert!(!fb.faults.contains(FaultFlags::TILT_FALL_CUTOFF));
+                slip_accum += sim.plant.foot_contacts[0]
+                    .slip_m_s
+                    .max(sim.plant.foot_contacts[1].slip_m_s);
+            }
+            let p1 = sim.plant.world_position_m();
+            let dx = p1[0] - p0[0];
+            let dz = p1[2] - p0[2];
+            let fwd = dx * yaw0.sin() + dz * yaw0.cos();
+            let dyaw = sim.plant.torso_yaw_rad - yaw0;
+            (fwd, dyaw, slip_accum / 400.0_f32)
+        };
+
+        // 3. Forward crawl traction on Mat vs Ice
+        let (fwd_mat, _, slip_mat) = run_crawl_cmd(SurfacePreset::Mat, 1.0, 0.0);
+        let (fwd_ice, _, slip_ice) = run_crawl_cmd(SurfacePreset::Ice, 1.0, 0.0);
+        assert!(
+            fwd_mat > 0.08_f32,
+            "Forward crawl on Mat must advance via limb traction (got {fwd_mat:.4} m)"
+        );
+        assert!(
+            fwd_mat > fwd_ice + 0.015_f32 || slip_ice > slip_mat + 0.01_f32,
+            "Ice must degrade crawl traction relative to Mat (fwd_mat={fwd_mat:.4}, fwd_ice={fwd_ice:.4}, slip_mat={slip_mat:.4}, slip_ice={slip_ice:.4})"
+        );
+
+        // 4. Reverse crawl pushes backward genuinely via reversed limb strokes
+        let (rev_mat, _, _) = run_crawl_cmd(SurfacePreset::Mat, -1.0, 0.0);
+        assert!(
+            rev_mat < -0.03_f32,
+            "Reverse crawl on Mat must push genuinely backward (got {rev_mat:.4} m)"
+        );
+
+        // 5. Differential left/right strokes generate real yaw rotation in both directions
+        let (_, yaw_left, _) = run_crawl_cmd(SurfacePreset::Mat, 0.0, 1.0);
+        let (_, yaw_right, _) = run_crawl_cmd(SurfacePreset::Mat, 0.0, -1.0);
+        assert!(
+            yaw_left > 0.10_f32,
+            "Positive yaw_rate crawl must turn left via differential limb strokes (got {yaw_left:.4} rad)"
+        );
+        assert!(
+            yaw_right < -0.10_f32,
+            "Negative yaw_rate crawl must turn right via differential limb strokes (got {yaw_right:.4} rad)"
+        );
+    }
+
+    #[test]
+    fn startup_teach_and_drive_stays_upright() {
+        let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cal = [JointCalibration {
+            min_rad: -2.2,
+            max_rad: 2.2,
+            ..Default::default()
+        }; 28];
+        // Reproduce exact Rocky default_pose() converted to raw motor space
+        // (knees have motor_to_joint_ratio = 0.5, so 0.30 rad anatomical = 0.15 rad raw).
+        let mut init_pose = [0.0_f32; MAX_JOINTS];
+        init_pose[1] = -0.15; // r_hip_pitch
+        init_pose[2] = -0.03; // r_hip_roll
+        init_pose[4] = 0.15;  // r_knee_pitch (raw = 0.30 * 0.5)
+        init_pose[5] = 0.03;  // r_ankle_roll
+        init_pose[6] = -0.15; // r_ankle_pitch
+        init_pose[8] = -0.15; // l_hip_pitch
+        init_pose[9] = 0.03;  // l_hip_roll
+        init_pose[11] = 0.15; // l_knee_pitch (raw = 0.30 * 0.5)
+        init_pose[12] = -0.03; // l_ankle_roll
+        init_pose[13] = -0.15; // l_ankle_pitch
+        init_pose[21] = -0.03; // r_shoulder_roll
+        init_pose[25] = 0.03;  // l_shoulder_roll
+
+        let mut sim = CopperSimRunner::new(28, &cal, init_pose);
+        let mut seq = 1u32;
+        let mut last = McuToHost::default();
+
+        // Phase 1: 2 seconds in Teach mode (Torque OFF) as connected by UI
+        for t in 0..400 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Teach,
+                torque_mask: 0,
+                speed_limit_pct: 65,
+                target_rad: if t == 0 { init_pose } else { last.measured_rad },
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.tick(0.005, &cmd);
+            if t == 0 || t == 50 || t == 150 || t == 399 {
+                let snap = sim.cog_support_snapshot();
+                eprintln!(
+                    "TEACH t={t}: pitch={:.4} roll={:.4} margin={:.4} cop={:?} hull_n={} faults={:?} mode={:?}",
+                    last.imu.pitch_rad, last.imu.roll_rad, snap.margin_m, snap.cop_body_rel_xz_m, snap.support_hull_body_len, last.faults, last.active_mode
+                );
+            }
+        }
+
+        // Phase 2: Operator clicks Engage Drive (bumpless sync target_rad = measured_rad)
+        let bumpless_target = last.measured_rad;
+        for t in 0..400 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                target_rad: bumpless_target,
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.tick(0.005, &cmd);
+            if t == 0 || t == 50 || t == 150 || t == 399 {
+                let snap = sim.cog_support_snapshot();
+                eprintln!(
+                    "DRIVE t={t}: pitch={:.4} roll={:.4} margin={:.4} cop={:?} phase={} faults={:?} mode={:?}",
+                    last.imu.pitch_rad, last.imu.roll_rad, snap.margin_m, snap.cop_body_rel_xz_m, last.balance.uvc_phase, last.faults, last.active_mode
+                );
+            }
+        }
+
+        assert!(
+            !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+            "Startup Teach -> Drive must never trip TILT_FALL_CUTOFF (pitch={:.3}, faults={:?})",
+            last.imu.pitch_rad,
+            last.faults
+        );
+        assert!(
+            last.imu.pitch_rad.abs() < 0.15_f32 && last.imu.roll_rad.abs() < 0.15_f32,
+            "Startup Teach -> Drive must stay upright (pitch={:.3}, roll={:.3})",
+            last.imu.pitch_rad,
+            last.imu.roll_rad
+        );
+    }
+
+    #[test]
+    fn supine_startup_stands_up_and_auto_squats_on_teach() {
+        let mut cal = [JointCalibration::default(); 28];
+        for c in &mut cal {
+            c.min_rad = -3.0;
+            c.max_rad = 3.0;
+        }
+        let mut sim = CopperSimRunner::new_supine(28, &cal);
+        let mut seq = 1u32;
+        let mut last = McuToHost::default();
+
+        // Phase 1: 2.0 s resting flat on back in safe Teach mode (Torque OFF)
+        for _ in 0..400 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Teach,
+                torque_mask: 0,
+                speed_limit_pct: 65,
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.tick(0.005, &cmd);
+            assert_eq!(last.active_mode, ControlMode::Teach);
+            assert_eq!(last.torque_state_mask, 0);
+            assert!(!last.faults.contains(FaultFlags::TILT_FALL_CUTOFF));
+        }
+        assert!(
+            last.imu.pitch_rad < -1.40_f32,
+            "Supine rest must stay flat on back in Teach mode (pitch={:.3})",
+            last.imu.pitch_rad
+        );
+
+        // Phase 2: Operator enables Drive -> autonomous Sit -> Tuck -> Squat -> Stand -> Ready
+        let mut seen_sit = false;
+        let mut seen_tuck = false;
+        let mut seen_squat = false;
+        let mut seen_rise = false;
+        let mut seen_ready = false;
+        for _ in 0..900 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.tick(0.005, &cmd);
+            assert!(
+                !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+                "Stand-up must never trip TILT_FALL_CUTOFF (phase={}, pitch={:.3}, faults={:?})",
+                last.balance.uvc_phase,
+                last.imu.pitch_rad,
+                last.faults
+            );
+            match last.balance.uvc_phase {
+                rk_proto::uvc_phase::STANDUP_SIT => seen_sit = true,
+                rk_proto::uvc_phase::STANDUP_TUCK => seen_tuck = true,
+                rk_proto::uvc_phase::STANDUP_SQUAT => seen_squat = true,
+                rk_proto::uvc_phase::STANDUP_RISE => seen_rise = true,
+                rk_proto::uvc_phase::READY_WATCH => seen_ready = true,
+                _ => {}
+            }
+        }
+        assert!(seen_sit && seen_tuck && seen_squat && seen_rise && seen_ready,
+            "Stand-up must visit Sit={seen_sit} Tuck={seen_tuck} Squat={seen_squat} Rise={seen_rise} Ready={seen_ready}");
+        assert!(
+            last.imu.pitch_rad.abs() < 0.12_f32 && last.imu.roll_rad.abs() < 0.12_f32,
+            "Rocky must finish upright after stand-up (pitch={:.3}, roll={:.3})",
+            last.imu.pitch_rad,
+            last.imu.roll_rad
+        );
+        let stand_snap = sim.cog_support_snapshot();
+        assert!(
+            stand_snap.margin_m > 0.0_f32,
+            "Standing stability margin must be positive after stand-up (margin={:.4})",
+            stand_snap.margin_m
+        );
+
+        // Phase 3: Operator switches Drive -> Teach -> automatic low squat, then torque off
+        let mut seen_park = false;
+        let mut reached_teach = false;
+        for _ in 0..450 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Teach,
+                torque_mask: 0,
+                speed_limit_pct: 65,
+                walk: WalkCmd::default(),
+                ..Default::default()
+            };
+            seq += 1;
+            last = sim.tick(0.005, &cmd);
+            assert!(
+                !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+                "Park-squat power-down must never trip TILT_FALL_CUTOFF (phase={}, pitch={:.3})",
+                last.balance.uvc_phase,
+                last.imu.pitch_rad
+            );
+            if last.balance.uvc_phase == rk_proto::uvc_phase::PARK_SQUAT {
+                seen_park = true;
+                assert_eq!(last.active_mode, ControlMode::Drive);
+            }
+            if last.active_mode == ControlMode::Teach {
+                assert_eq!(last.torque_state_mask, 0);
+                reached_teach = true;
+                break;
+            }
+        }
+        assert!(seen_park, "Drive -> Teach must run PARK_SQUAT before releasing torque");
+        assert!(reached_teach, "PARK_SQUAT must complete cleanly into Teach mode");
+
+        // Phase 4: Stand Upright shortcut snaps to 0 deg, and reset_experiment restores supine rest
+        let upright_cal_pose = [0.0_f32; MAX_JOINTS];
+        let upright_raw = calibrated_pose_to_raw(28, &cal, upright_cal_pose);
+        sim.reset_upright_with_pose(upright_raw);
+        let cmd_u = HostToMcu {
+            seq,
+            mode: ControlMode::Teach,
+            torque_mask: 0,
+            ..Default::default()
+        };
+        seq += 1;
+        let after_upright = sim.tick(0.005, &cmd_u);
+        assert!(
+            after_upright.imu.pitch_rad.abs() < 0.05_f32,
+            "Stand Upright shortcut must snap pitch to 0 deg (got {:.3})",
+            after_upright.imu.pitch_rad
+        );
+
+        sim.reset_experiment();
+        let cmd_r = HostToMcu {
+            seq,
+            mode: ControlMode::Teach,
+            torque_mask: 0,
+            ..Default::default()
+        };
+        let after_reset = sim.tick(0.005, &cmd_r);
+        assert!(
+            after_reset.imu.pitch_rad < -1.40_f32,
+            "reset_experiment on supine sim must restore flat-on-back posture (got {:.3})",
+            after_reset.imu.pitch_rad
+        );
+    }
+
+    #[test]
+    fn estop_cuts_immediately_during_standup_and_park() {
+        let mut cal = [JointCalibration::default(); 28];
+        for c in &mut cal {
+            c.min_rad = -3.0;
+            c.max_rad = 3.0;
+        }
+        let mut sim = CopperSimRunner::new_supine(28, &cal);
+        let mut seq = 1u32;
+
+        // Enter stand-up
+        for _ in 0..40 {
+            let cmd = HostToMcu {
+                seq,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                ..Default::default()
+            };
+            seq += 1;
+            let telem = sim.tick(0.005, &cmd);
+            assert!(rk_proto::uvc_phase::is_standup_active(telem.balance.uvc_phase));
+        }
+        // E-Stop must cut torque on the very next tick
+        let estop_cmd = HostToMcu {
+            seq,
+            mode: ControlMode::EStop,
+            torque_mask: 0,
+            ..Default::default()
+        };
+        let telem_estop = sim.tick(0.005, &estop_cmd);
+        assert_eq!(telem_estop.active_mode, ControlMode::EStop);
+        assert_eq!(telem_estop.torque_state_mask, 0);
+    }
+
+    #[test]
+    fn standing_holds_ground_without_sliding_while_ice_and_shoves_still_slip() {
+        let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cal = [JointCalibration::default(); 28];
+        for c in &mut cal {
+            c.min_rad = -3.0;
+            c.max_rad = 3.0;
+        }
+
+        // 1. Standing upright on Mat for 5.0 seconds (1000 ticks @ 200 Hz) must not slide.
+        let mut upright_sim = CopperSimRunner::new(28, &cal, [0.0; MAX_JOINTS]);
+        let mut seq = 1u32;
+        let stand_cmd = |seq: u32| HostToMcu {
+            seq,
+            mode: ControlMode::Drive,
+            torque_mask: (1u64 << 28) - 1,
+            speed_limit_pct: 65,
+            walk: WalkCmd {
+                walk_enabled: false,
+                balance_enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Settle 0.25 s, then measure drift across 5.0 full seconds of idle standing.
+        for _ in 0..50 {
+            let _ = upright_sim.tick(0.005, &stand_cmd(seq));
+            seq += 1;
+        }
+        let start_xz = [
+            upright_sim.plant.world_position_m()[0],
+            upright_sim.plant.world_position_m()[2],
+        ];
+        let mut max_drift_upright = 0.0_f32;
+        for _ in 0..1000 {
+            let _ = upright_sim.tick(0.005, &stand_cmd(seq));
+            seq += 1;
+            let p = upright_sim.plant.world_position_m();
+            let drift = ((p[0] - start_xz[0]).powi(2) + (p[2] - start_xz[1]).powi(2)).sqrt();
+            max_drift_upright = max_drift_upright.max(drift);
+        }
+        assert!(
+            max_drift_upright < 0.001_f32,
+            "Standing upright on Mat must not slide over 5 s (got {:.5} m drift)",
+            max_drift_upright
+        );
+        let end_vel = upright_sim.plant.world_velocity_m_s();
+        assert!(
+            end_vel[0].abs() < 1e-4 && end_vel[2].abs() < 1e-4,
+            "Standing upright residual velocity must settle to zero, got {:?}",
+            end_vel
+        );
+
+        // 2. Full supine autonomous stand-up followed by 5.0 s of standing must not slide.
+        let mut supine_sim = CopperSimRunner::new_supine(28, &cal);
+        let mut seq_s = 1u32;
+        let mut reached_standing = false;
+        for _ in 0..1400 {
+            let telem = supine_sim.tick(0.005, &stand_cmd(seq_s));
+            seq_s += 1;
+            if telem.balance.uvc_phase == rk_proto::uvc_phase::READY_WATCH {
+                reached_standing = true;
+                break;
+            }
+        }
+        assert!(reached_standing, "Supine stand-up must reach READY_WATCH");
+        // Allow 0.25 s post-rise settle, then verify zero ground drift over 5.0 s.
+        for _ in 0..50 {
+            let _ = supine_sim.tick(0.005, &stand_cmd(seq_s));
+            seq_s += 1;
+        }
+        let stand_xz = [
+            supine_sim.plant.world_position_m()[0],
+            supine_sim.plant.world_position_m()[2],
+        ];
+        let mut max_drift_after_standup = 0.0_f32;
+        for _ in 0..1000 {
+            let _ = supine_sim.tick(0.005, &stand_cmd(seq_s));
+            seq_s += 1;
+            let p = supine_sim.plant.world_position_m();
+            let drift = ((p[0] - stand_xz[0]).powi(2) + (p[2] - stand_xz[1]).powi(2)).sqrt();
+            max_drift_after_standup = max_drift_after_standup.max(drift);
+        }
+        assert!(
+            max_drift_after_standup < 0.001_f32,
+            "Standing after supine stand-up must not slide over 5 s (got {:.5} m drift)",
+            max_drift_after_standup
+        );
+
+        // 3. True Coulomb breakaway: a shove still slides further on Ice than on Mat.
+        let run_shove_slide = |preset: SurfacePreset| -> f32 {
+            let mut sim = CopperSimRunner::new(28, &cal, [0.0; MAX_JOINTS]);
+            sim.plant.faults_mut().foot_friction_mu = preset.friction_mu();
+            let mut s = 1u32;
+            for _ in 0..40 {
+                let _ = sim.tick(0.005, &stand_cmd(s));
+                s += 1;
+            }
+            let p0 = sim.plant.world_position_m();
+            sim.plant.apply_push_impulse(1.8_f32, 0.0_f32);
+            for _ in 0..160 {
+                let _ = sim.tick(0.005, &stand_cmd(s));
+                s += 1;
+            }
+            let p1 = sim.plant.world_position_m();
+            ((p1[0] - p0[0]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt()
+        };
+        let slide_mat = run_shove_slide(SurfacePreset::Mat);
+        let slide_ice = run_shove_slide(SurfacePreset::Ice);
+        assert!(
+            slide_ice > 0.015_f32,
+            "Shove on Ice must break static friction and slide (got {:.4} m)",
+            slide_ice
+        );
+        assert!(
+            slide_ice > slide_mat * 1.5_f32,
+            "Ice must slide significantly further than Mat under the same shove (ice={slide_ice:.4} m, mat={slide_mat:.4} m)"
         );
     }
 }

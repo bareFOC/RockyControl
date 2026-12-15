@@ -503,12 +503,30 @@ pub fn de_rotate_imu(imu: ImuState, r_pelvis_to_imu: [[f32; 3]; 3]) -> ImuState 
     ];
     let r_world_to_pelvis = mat_mul(r_world_to_imu, r_imu_to_pelvis);
 
-    let roll_rad = atan2f(r_world_to_pelvis[1][2], r_world_to_pelvis[2][2]);
     let cos_p_mag = sqrtf(
         r_world_to_pelvis[1][2] * r_world_to_pelvis[1][2]
             + r_world_to_pelvis[2][2] * r_world_to_pelvis[2][2],
     );
-    let pitch_rad = atan2f(-r_world_to_pelvis[0][2], cos_p_mag);
+    // Guard ZYX Euler gimbal lock at ±90 deg pitch (e.g. flat-floor prone/supine falls
+    // with waist_pitch flexed): prevent atan2(R[1][2], R[2][2]) from flipping roll by ±π.
+    let near_pitch_pole = cos_p_mag < 0.12_f32
+        || (r_world_to_pelvis[2][2] < 0.0_f32
+            && r_world_to_pelvis[0][2].abs() > r_world_to_pelvis[1][2].abs());
+    let (roll_rad, pitch_rad) = if near_pitch_pole {
+        let horiz = sqrtf(
+            r_world_to_pelvis[0][2] * r_world_to_pelvis[0][2]
+                + r_world_to_pelvis[2][2] * r_world_to_pelvis[2][2],
+        );
+        (
+            atan2f(r_world_to_pelvis[1][2], horiz),
+            atan2f(-r_world_to_pelvis[0][2], r_world_to_pelvis[2][2]),
+        )
+    } else {
+        (
+            atan2f(r_world_to_pelvis[1][2], r_world_to_pelvis[2][2]),
+            atan2f(-r_world_to_pelvis[0][2], cos_p_mag),
+        )
+    };
     let yaw_rad = atan2f(r_world_to_pelvis[0][1], r_world_to_pelvis[0][0]);
 
     let rates = mat_vec(

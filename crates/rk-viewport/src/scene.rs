@@ -49,6 +49,10 @@ pub struct ViewportFrameData {
     /// Rotates the dotted floor grid and arena markings by `-world_yaw_rad` around `(0, 0, 0)`
     /// beneath the robot-centered viewport so turning feels physically grounded.
     pub world_yaw_rad: f32,
+    /// Moving-average filtered robot Center of Gravity `[x, z]` on the arena floor (m).
+    /// Translates the floor center crosshairs and inner stance circle together with the
+    /// turntable camera's rotational axis so orbiting always spins around Rocky's CoG.
+    pub cross_center_xz: [f32; 2],
     /// Selects obsidian dark studio lighting/backdrop/floor vs daylight light studio.
     pub dark_mode: bool,
 }
@@ -83,15 +87,33 @@ pub(crate) fn floor_grid_transform(world_offset: [f32; 3], world_yaw_rad: f32, s
     Mat4::from_angle_y(radians(-yaw)) * Mat4::from_translation(vec3(scroll_x, 0.0, scroll_z))
 }
 
-/// Computes the world-to-viewport rotation for the origin crosshairs, stance rings,
-/// and North heading marker around the exact center of the cross `(0, 0, 0)`.
-pub(crate) fn arena_ring_transform(world_yaw_rad: f32) -> Mat4 {
+/// Computes the world-to-viewport transform for the outer arena ring
+/// and North heading marker: rotates by `-world_yaw_rad` around the ring's
+/// own center, then translates onto `cross_center_xz` so it stays strictly
+/// concentric with the inner stance circle and floor center cross.
+pub(crate) fn arena_ring_transform(cross_center_xz: [f32; 2], world_yaw_rad: f32) -> Mat4 {
     let yaw = if world_yaw_rad.is_finite() {
         world_yaw_rad
     } else {
         0.0
     };
-    Mat4::from_angle_y(radians(-yaw))
+    center_cross_transform(cross_center_xz) * Mat4::from_angle_y(radians(-yaw))
+}
+
+/// Translates the floor center crosshairs and inner stance circle onto the
+/// moving-average filtered robot Center of Gravity `[x, z]` on the floor plane.
+pub(crate) fn center_cross_transform(cross_center_xz: [f32; 2]) -> Mat4 {
+    let cx = if cross_center_xz[0].is_finite() {
+        cross_center_xz[0]
+    } else {
+        0.0
+    };
+    let cz = if cross_center_xz[1].is_finite() {
+        cross_center_xz[1]
+    } else {
+        0.0
+    };
+    Mat4::from_translation(vec3(cx, 0.0, cz))
 }
 
 struct SolidVisualItem {
@@ -301,9 +323,9 @@ impl SceneResources {
         );
         camera.set_viewport(viewport);
 
-        // Rotate only the dotted floor lattice (2 cm minor + 20 cm black major dots) and
-        // the outer arena ring (+ heading ticks) around `(0, 0, 0)` when the robot turns;
-        // the center cross and inner stance circle stay strictly aligned to the robot.
+        // Keep the dotted floor lattice (2 cm minor + 20 cm major dots) world-locked while
+        // translating the arena mat disc, center cross, inner stance ring, and yaw-rotated
+        // outer competition ring together onto Rocky's filtered Center of Gravity.
         for (layer, wrap_step) in &mut self.floor_grid {
             layer.set_transformation(floor_grid_transform(
                 frame.world_offset,
@@ -311,7 +333,12 @@ impl SceneResources {
                 *wrap_step,
             ));
         }
-        let ring_transform = arena_ring_transform(frame.world_yaw_rad);
+        let cross_transform = center_cross_transform(frame.cross_center_xz);
+        self.floor_plate.set_transformation(cross_transform);
+        for marker in &mut self.center_markers {
+            marker.set_transformation(cross_transform);
+        }
+        let ring_transform = arena_ring_transform(frame.cross_center_xz, frame.world_yaw_rad);
         for ring in &mut self.outer_ring {
             ring.set_transformation(ring_transform);
         }
@@ -1076,7 +1103,7 @@ mod tests {
 
         // Turning 90 deg left (+PI/2) rotates world North (+Z) to the robot's right (-X)
         // while keeping the exact center of the cross (0, 0, 0) fixed.
-        let ring_m = arena_ring_transform(std::f32::consts::FRAC_PI_2);
+        let ring_m = arena_ring_transform([0.0, 0.0], std::f32::consts::FRAC_PI_2);
         let origin_p = ring_m * vec4(0.0, 0.0015, 0.0, 1.0);
         assert!(origin_p.x.abs() < 1e-6 && origin_p.z.abs() < 1e-6);
         let north_p = ring_m * vec4(0.0, 0.0, 0.88, 1.0);
@@ -1091,5 +1118,58 @@ mod tests {
             "expected dot to glide -0.005 m in viewport Z when walking forward at +90 deg yaw, got {:?}",
             dot_p
         );
+    }
+
+    #[test]
+    fn center_cross_transform_tracks_filtered_cog_and_sanitizes_non_finite() {
+        use three_d::vec4;
+
+        let m = center_cross_transform([0.04, -0.16]);
+        let p = m * vec4(0.0, 0.0015, 0.0, 1.0);
+        assert!((p.x - 0.04).abs() < 1e-6);
+        assert!((p.y - 0.0015).abs() < 1e-6);
+        assert!((p.z + 0.16).abs() < 1e-6);
+
+        let safe = center_cross_transform([f32::NAN, f32::INFINITY]);
+        let p_safe = safe * vec4(0.0, 0.0015, 0.0, 1.0);
+        assert!(p_safe.x.abs() < 1e-6 && p_safe.z.abs() < 1e-6);
+    }
+
+    #[test]
+    fn outer_ring_stays_concentric_with_inner_ring_and_mat_under_cog_shift_and_yaw() {
+        use three_d::vec4;
+
+        let cog = [0.07_f32, -0.14_f32];
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let inner_m = center_cross_transform(cog);
+        let outer_m = arena_ring_transform(cog, yaw);
+
+        // Both transforms share the exact same center on the arena floor.
+        let inner_center = inner_m * vec4(0.0, 0.0, 0.0, 1.0);
+        let outer_center = outer_m * vec4(0.0, 0.0, 0.0, 1.0);
+        assert!((inner_center.x - cog[0]).abs() < 1e-6 && (inner_center.z - cog[1]).abs() < 1e-6);
+        assert!((outer_center.x - cog[0]).abs() < 1e-6 && (outer_center.z - cog[1]).abs() < 1e-6);
+
+        // North tick on the r=0.88 m outer ring rotates around the shifted center, not (0, 0).
+        let north_p = outer_m * vec4(0.0, 0.0, 0.88, 1.0);
+        assert!((north_p.x - (cog[0] - 0.88)).abs() < 1e-5);
+        assert!((north_p.z - cog[1]).abs() < 1e-5);
+
+        // Radial gap between inner ring (0.34 m) and outer ring (0.88 m) stays 0.54 m around 360 deg.
+        for k in 0..8 {
+            let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+            let p_in = inner_m * vec4(0.34 * a.sin(), 0.0, 0.34 * a.cos(), 1.0);
+            let p_out = outer_m * vec4(0.88 * a.sin(), 0.0, 0.88 * a.cos(), 1.0);
+            let r_in = ((p_in.x - cog[0]).powi(2) + (p_in.z - cog[1]).powi(2)).sqrt();
+            let r_out = ((p_out.x - cog[0]).powi(2) + (p_out.z - cog[1]).powi(2)).sqrt();
+            assert!((r_in - 0.34).abs() < 1e-5);
+            assert!((r_out - 0.88).abs() < 1e-5);
+            assert!(((r_out - r_in) - 0.54).abs() < 1e-5);
+        }
+
+        // Non-finite inputs fall back cleanly to identity.
+        let safe = arena_ring_transform([f32::NAN, f32::INFINITY], f32::NAN);
+        let safe_p = safe * vec4(0.0, 0.0, 0.88, 1.0);
+        assert!(safe_p.x.abs() < 1e-6 && (safe_p.z - 0.88).abs() < 1e-5);
     }
 }

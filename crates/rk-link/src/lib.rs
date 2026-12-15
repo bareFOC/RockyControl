@@ -4,7 +4,9 @@ use rk_control::JointCalibration;
 use rk_proto::{
     ConfigCmd, HostToMcu, MAX_JOINTS, McuToHost, ModelFormat, ModelRequest, ModelResponse,
 };
-use rk_sim::{CopperReplayLog, CopperSimRunner, SimFaultInjection, WalkQuality};
+use rk_sim::{
+    CogSupportSnapshot, CopperReplayLog, CopperSimRunner, SimFaultInjection, WalkQuality,
+};
 
 /// Fixed period of one control tick (5 ms / 200 Hz).
 ///
@@ -80,6 +82,10 @@ pub trait RobotTransport {
     fn walk_quality(&self) -> Option<WalkQuality> {
         None
     }
+    /// Live 3D CoG, DCM, CoP, and convex support polygon snapshot (Sim mode only).
+    fn cog_support_snapshot(&self) -> Option<CogSupportSnapshot> {
+        None
+    }
     fn sim_faults_mut(&mut self) -> Option<&mut SimFaultInjection> {
         None
     }
@@ -104,6 +110,15 @@ pub trait RobotTransport {
     fn apply_push_impulse(&mut self, _pitch_impulse_rad_s: f32, _roll_impulse_rad_s: f32) {}
     /// Resets the simulated torso upright at 0 deg pitch/roll (Sim mode only).
     fn reset_upright(&mut self) {}
+    /// Snaps the simulated robot upright AND resets joints to `calibrated_pose` (Stand Upright shortcut).
+    fn reset_upright_with_pose(
+        &mut self,
+        _joint_count: usize,
+        _cal: &[JointCalibration],
+        _calibrated_pose: [f32; MAX_JOINTS],
+    ) {
+        self.reset_upright();
+    }
     /// Updates active get-up recovery progress (`Some(0.0..=1.0)`) for simulated ground push-off.
     fn set_recovery_progress(&mut self, _progress: Option<f32>) {}
     fn is_recording(&self) -> bool {
@@ -263,13 +278,28 @@ impl SimTransport {
         self.runner.reset_mock_clock();
     }
 
+    /// Creates a new simulation transport from an initial **calibrated (anatomical)**
+    /// joint pose (e.g. `HumanoidRig::default_pose()`), converting it into raw motor-shaft
+    /// coordinates via each joint's `motor_to_joint_ratio` and calibration.
     pub fn new(
         joint_count: usize,
         initial_cal: &[JointCalibration],
-        initial_raw_pose: [f32; MAX_JOINTS],
+        initial_calibrated_pose: [f32; MAX_JOINTS],
     ) -> Self {
+        let initial_raw_pose =
+            rk_sim::calibrated_pose_to_raw(joint_count, initial_cal, initial_calibrated_pose);
         Self {
             runner: CopperSimRunner::new(joint_count, initial_cal, initial_raw_pose),
+            rate_hz_smooth: 200.0,
+            rtt_ms: 1.4,
+        }
+    }
+
+    /// Creates a new simulation transport starting safely **lying flat on its back**
+    /// (`-90 deg` pitch, flat-back resting pose) in safe Teach mode.
+    pub fn new_supine(joint_count: usize, initial_cal: &[JointCalibration]) -> Self {
+        Self {
+            runner: CopperSimRunner::new_supine(joint_count, initial_cal),
             rate_hz_smooth: 200.0,
             rtt_ms: 1.4,
         }
@@ -389,6 +419,10 @@ impl RobotTransport for SimTransport {
         Some(self.runner.last_walk_quality())
     }
 
+    fn cog_support_snapshot(&self) -> Option<CogSupportSnapshot> {
+        Some(self.runner.cog_support_snapshot())
+    }
+
     fn sim_faults_mut(&mut self) -> Option<&mut SimFaultInjection> {
         Some(self.runner.plant.faults_mut())
     }
@@ -424,6 +458,16 @@ impl RobotTransport for SimTransport {
 
     fn reset_upright(&mut self) {
         self.runner.reset_upright();
+    }
+
+    fn reset_upright_with_pose(
+        &mut self,
+        joint_count: usize,
+        cal: &[JointCalibration],
+        calibrated_pose: [f32; MAX_JOINTS],
+    ) {
+        let raw = rk_sim::calibrated_pose_to_raw(joint_count, cal, calibrated_pose);
+        self.runner.reset_upright_with_pose(raw);
     }
 
     fn set_recovery_progress(&mut self, progress: Option<f32>) {
