@@ -13,3 +13,6 @@ libm = "0.2"
 rk-proto.workspace = true
 rk-robot-profile.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

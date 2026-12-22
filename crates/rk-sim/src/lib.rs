@@ -2137,9 +2137,12 @@ impl SimulatedServoPlant {
 
         // Advance plant-side 3-stage Stand <-> Crawl transition in lockstep with UvcController
         // (0.00..0.35 Deep Squat, 0.35..0.70 Hands-Down Kneel, 0.70..1.00 Extend Prone).
-        let is_crawl_mode = self.walk_cmd.locomotion_mode == LocomotionMode::Crawl
-            || rk_proto::uvc_phase::is_crawl_active(self.last_balance.uvc_phase);
-        let crawl_goal = if self.walk_cmd.locomotion_mode == LocomotionMode::Crawl && legs_energized {
+        let uvc_crawl_active = rk_proto::uvc_phase::is_crawl_active(self.last_balance.uvc_phase);
+        let is_crawl_mode = uvc_crawl_active;
+        let crawl_goal = if uvc_crawl_active
+            && self.walk_cmd.locomotion_mode == LocomotionMode::Crawl
+            && legs_energized
+        {
             1.0_f32
         } else {
             0.0_f32
@@ -3145,7 +3148,6 @@ impl SimulatedServoPlant {
 
         let is_crawl_active = legs_energized
             && (self.crawl_blend_plant > 0.005_f32
-                || self.walk_cmd.locomotion_mode == LocomotionMode::Crawl
                 || rk_proto::uvc_phase::is_crawl_active(self.last_balance.uvc_phase));
         let is_standup_active =
             legs_energized && rk_proto::uvc_phase::is_standup_active(self.last_balance.uvc_phase);
@@ -7789,6 +7791,274 @@ mod tests {
     }
 
     #[test]
+    fn crawl_with_urdf_limits_never_falls_supine() {
+        let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = &rk_robot_profile::generated::humanoid::PROFILE;
+        let mut cal = [JointCalibration::default(); MAX_JOINTS];
+        for i in 0..profile.joint_count {
+            cal[i].min_rad = profile.default_limits[i][0];
+            cal[i].max_rad = profile.default_limits[i][1];
+        }
+
+        let make_sim = || {
+            let mut sim = CopperSimRunner::new_supine(28, &cal);
+            let mut seq = 1u32;
+            let mut last = McuToHost::default();
+            for _ in 0..900 {
+                let cmd = HostToMcu {
+                    seq,
+                    mode: ControlMode::Drive,
+                    torque_mask: (1u64 << 28) - 1,
+                    speed_limit_pct: 65,
+                    walk: WalkCmd {
+                        balance_enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                seq += 1;
+                last = sim.tick(0.005, &cmd);
+            }
+            (sim, seq, last)
+        };
+
+        // Case A: Upright -> Crawl (vx=0, speed_limit=65%) -> Rise
+        let (mut sim_a, mut seq_a, _) = make_sim();
+        let mut last_a = McuToHost::default();
+        for _ in 0..600 {
+            let cmd = HostToMcu {
+                seq: seq_a,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_a += 1;
+            last_a = sim_a.tick(0.005, &cmd);
+        }
+        let a_down_p = last_a.imu.pitch_rad;
+        for _ in 0..600 {
+            let cmd = HostToMcu {
+                seq: seq_a,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Walk,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_a += 1;
+            last_a = sim_a.tick(0.005, &cmd);
+        }
+
+        // Case B: Supine startup -> click Crawl IMMEDIATELY
+        let mut sim_b = CopperSimRunner::new_supine(28, &cal);
+        let mut seq_b = 1u32;
+        let mut last_b = McuToHost::default();
+        for _ in 0..1400 {
+            let cmd = HostToMcu {
+                seq: seq_b,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_b += 1;
+            last_b = sim_b.tick(0.005, &cmd);
+        }
+
+        // Case C: Upright -> Crouch (1.5s) -> Crawl (3.0s)
+        let (mut sim_c, mut seq_c, _) = make_sim();
+        let mut last_c = McuToHost::default();
+        for _ in 0..300 {
+            let cmd = HostToMcu {
+                seq: seq_c,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crouch,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_c += 1;
+            last_c = sim_c.tick(0.005, &cmd);
+        }
+        let c_crouch_p = last_c.imu.pitch_rad;
+        for _ in 0..600 {
+            let cmd = HostToMcu {
+                seq: seq_c,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_c += 1;
+            last_c = sim_c.tick(0.005, &cmd);
+        }
+
+        // Case D: Upright -> Walk+Turn (2.0s) -> click Crawl immediately while moving
+        let (mut sim_d, mut seq_d, _) = make_sim();
+        let mut last_d = McuToHost::default();
+        for _ in 0..400 {
+            let cmd = HostToMcu {
+                seq: seq_d,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: true,
+                    balance_enabled: true,
+                    vx: 0.7,
+                    yaw_rate: 0.6,
+                    locomotion_mode: LocomotionMode::Walk,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_d += 1;
+            last_d = sim_d.tick(0.005, &cmd);
+        }
+        let d_walk_p = last_d.imu.pitch_rad;
+        for _ in 0..600 {
+            let cmd = HostToMcu {
+                seq: seq_d,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_d += 1;
+            last_d = sim_d.tick(0.005, &cmd);
+        }
+
+        // Case E: Upright -> Backward Walk (-0.7) -> click Crawl
+        let (mut sim_e, mut seq_e, _) = make_sim();
+        let mut last_e = McuToHost::default();
+        for _ in 0..400 {
+            let cmd = HostToMcu {
+                seq: seq_e,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: true,
+                    balance_enabled: true,
+                    vx: -0.7,
+                    locomotion_mode: LocomotionMode::Walk,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_e += 1;
+            last_e = sim_e.tick(0.005, &cmd);
+        }
+        let e_walk_p = last_e.imu.pitch_rad;
+        for _ in 0..600 {
+            let cmd = HostToMcu {
+                seq: seq_e,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_e += 1;
+            last_e = sim_e.tick(0.005, &cmd);
+        }
+
+        // Case F: Upright -> Crawl on Ice (mu=0.12)
+        let (mut sim_f, mut seq_f, _) = make_sim();
+        sim_f.plant.faults_mut().foot_friction_mu = SurfacePreset::Ice.friction_mu();
+        let mut last_f = McuToHost::default();
+        for _ in 0..600 {
+            let cmd = HostToMcu {
+                seq: seq_f,
+                mode: ControlMode::Drive,
+                torque_mask: (1u64 << 28) - 1,
+                speed_limit_pct: 65,
+                walk: WalkCmd {
+                    walk_enabled: false,
+                    balance_enabled: true,
+                    locomotion_mode: LocomotionMode::Crawl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            seq_f += 1;
+            last_f = sim_f.tick(0.005, &cmd);
+        }
+        assert!(
+            a_down_p > 1.15_f32
+                && last_a.imu.pitch_rad.abs() < 0.20_f32
+                && !last_a.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+            "Case A (upright->crawl->rise, URDF limits, 65% speed): down_p={a_down_p:.3}, up_p={:.3}, fault={:?}",
+            last_a.imu.pitch_rad,
+            last_a.faults
+        );
+        assert!(
+            last_b.imu.pitch_rad > 1.15_f32 && last_b.balance.uvc_phase == rk_proto::uvc_phase::CRAWLING,
+            "Case B (supine->crawl): must stand up then settle prone (p={:.3}, ph={})",
+            last_b.imu.pitch_rad,
+            last_b.balance.uvc_phase
+        );
+        assert!(
+            last_c.imu.pitch_rad > 1.15_f32 && last_c.balance.uvc_phase == rk_proto::uvc_phase::CRAWLING,
+            "Case C (crouch->crawl): must settle prone, never supine (crouch_p={c_crouch_p:.3}, crawl_p={:.3})",
+            last_c.imu.pitch_rad
+        );
+        assert!(
+            last_d.imu.pitch_rad > 1.15_f32 && last_d.balance.uvc_phase == rk_proto::uvc_phase::CRAWLING,
+            "Case D (walk+turn->crawl): must settle prone, never supine (walk_p={d_walk_p:.3}, crawl_p={:.3})",
+            last_d.imu.pitch_rad
+        );
+        assert!(
+            last_e.imu.pitch_rad > 1.15_f32 && last_e.balance.uvc_phase == rk_proto::uvc_phase::CRAWLING,
+            "Case E (backwalk->crawl): must settle prone (walk_p={e_walk_p:.3}, crawl_p={:.3})",
+            last_e.imu.pitch_rad
+        );
+        assert!(
+            last_f.imu.pitch_rad > 1.15_f32 && last_f.balance.uvc_phase == rk_proto::uvc_phase::CRAWLING,
+            "Case F (ice->crawl): must settle prone (crawl_p={:.3})",
+            last_f.imu.pitch_rad
+        );
+    }
+
+    #[test]
     fn startup_teach_and_drive_stays_upright() {
         let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cal = [JointCalibration {
@@ -8175,5 +8445,58 @@ mod tests {
             slide_ice > slide_mat * 1.5_f32,
             "Ice must slide significantly further than Mat under the same shove (ice={slide_ice:.4} m, mat={slide_mat:.4} m)"
         );
+    }
+
+    #[test]
+    fn supine_standup_succeeds_at_100_and_65_percent_speed() {
+        let _guard = HARNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cal = [JointCalibration::default(); 28];
+        for c in &mut cal {
+            c.min_rad = -3.0;
+            c.max_rad = 3.0;
+        }
+        for speed_limit_pct in [100u8, 65u8] {
+            let mut sim = CopperSimRunner::new_supine(28, &cal);
+            let mut seq = 1u32;
+            let mut last = McuToHost::default();
+            let mut reached_ready = false;
+            for _ in 0..900 {
+                let cmd = HostToMcu {
+                    seq,
+                    mode: ControlMode::Drive,
+                    torque_mask: (1u64 << 28) - 1,
+                    speed_limit_pct,
+                    walk: WalkCmd::default(),
+                    ..Default::default()
+                };
+                seq += 1;
+                last = sim.tick(0.005, &cmd);
+                assert!(
+                    !last.faults.contains(FaultFlags::TILT_FALL_CUTOFF),
+                    "speed={speed_limit_pct}%: must not trip TILT_FALL_CUTOFF (phase={}, pitch={:.3})",
+                    last.balance.uvc_phase,
+                    last.imu.pitch_rad
+                );
+                if last.balance.uvc_phase == rk_proto::uvc_phase::READY_WATCH {
+                    reached_ready = true;
+                }
+            }
+            assert!(
+                reached_ready,
+                "speed={speed_limit_pct}%: supine stand-up must reach READY_WATCH"
+            );
+            assert!(
+                last.imu.pitch_rad.abs() < 0.08_f32 && last.imu.roll_rad.abs() < 0.08_f32,
+                "speed={speed_limit_pct}%: must finish upright (pitch={:.3}, roll={:.3})",
+                last.imu.pitch_rad,
+                last.imu.roll_rad
+            );
+            let snap = sim.cog_support_snapshot();
+            assert!(
+                snap.margin_m > 0.01_f32,
+                "speed={speed_limit_pct}%: standing stability margin must be solid (margin={:.4})",
+                snap.margin_m
+            );
+        }
     }
 }

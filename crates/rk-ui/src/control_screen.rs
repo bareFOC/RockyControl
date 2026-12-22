@@ -10,7 +10,7 @@
 //! - Bottom-Left Gamepad Left Stick (`HEIGHT · STRAFE`: vertical spring-back standing
 //!   height/crouch + horizontal lateral strafe + tabular readout)
 //! - Bottom-Right Gamepad Right Stick (`WALK · TURN`: vertical forward/back + horizontal yaw turn
-//!   + tabular readout) with floating 2×3 Robo-One Combat Action Pad stacked directly above it
+//!   + tabular readout) with open top-right viewport
 //! - Single unified collapsible **Tools Drawer** toggled from the Top HUD Bar with 5 tabs
 //!   (`Joints | Moves | Tune | Tele | Setup`) and overflow-safe responsive layout.
 
@@ -26,23 +26,7 @@ use rk_proto::{
 };
 use rk_viewport::{CameraPreset, CogOverlayState, DragMode, FootContactState, ViewportOptions};
 
-use crate::{ControlTool, PushStrength, RecoveryState, RockyStudioApp, theme};
-
-#[derive(Clone, Copy)]
-enum CombatRole {
-    Defense,
-    Strike,
-    Combo,
-    Recovery,
-}
-
-struct CombatSlot {
-    label: String,
-    move_idx: Option<usize>,
-    role: CombatRole,
-    pad_hint: &'static str,
-    is_get_up: bool,
-}
+use crate::{ControlTool, RecoveryState, RockyStudioApp, theme};
 
 impl RockyStudioApp {
     fn tool_has_alert_dot(&self, tool: ControlTool) -> Option<Color32> {
@@ -177,77 +161,6 @@ impl RockyStudioApp {
         self.apply_viewport_interaction(&interaction);
 
         self.render_control_floating_hud(ui, interaction.rect);
-    }
-
-    fn resolve_combat_slots(&self) -> Vec<CombatSlot> {
-        let mut used = Vec::new();
-        let find_move = |used: &mut Vec<usize>, needles: &[&str], allow_fallback: bool| -> Option<usize> {
-            for needle in needles {
-                if let Some((idx, _)) = self.model.moves.iter().enumerate().find(|(i, mv)| {
-                    !used.contains(i)
-                        && mv
-                            .name
-                            .to_ascii_lowercase()
-                            .contains(&needle.to_ascii_lowercase())
-                }) {
-                    used.push(idx);
-                    return Some(idx);
-                }
-            }
-            if allow_fallback {
-                let next = (0..self.model.moves.len()).find(|i| !used.contains(i));
-                if let Some(idx) = next {
-                    used.push(idx);
-                }
-                return next;
-            }
-            None
-        };
-
-        let mut slots = Vec::with_capacity(6);
-        let presets: [(&str, &[&str], CombatRole, &str); 5] = [
-            ("Guard", &["guard", "ready"], CombatRole::Defense, "A"),
-            ("Left Jab", &["left jab", "jab"], CombatRole::Strike, "X"),
-            ("Right Cross", &["right cross", "cross"], CombatRole::Strike, "B"),
-            ("Front Kick", &["front kick", "kick"], CombatRole::Strike, "Y"),
-            ("Combo", &["combo: jab", "combo"], CombatRole::Combo, "RB"),
-        ];
-
-        for (fallback_lbl, needles, role, hint) in presets {
-            let found = find_move(&mut used, needles, true);
-            let label = match found {
-                Some(idx) => {
-                    let raw = self.model.moves[idx].name.as_str();
-                    if raw.starts_with("Combo:") {
-                        "Combo".to_string()
-                    } else {
-                        raw.to_string()
-                    }
-                }
-                None => fallback_lbl.to_string(),
-            };
-            slots.push(CombatSlot {
-                label,
-                move_idx: found,
-                role,
-                pad_hint: hint,
-                is_get_up: false,
-            });
-        }
-
-        let getup_idx = find_move(&mut used, &["get up", "neutral zero"], false);
-        slots.push(CombatSlot {
-            label: if self.fall_event_active {
-                format!("Get Up ({})", self.fall_orientation.label())
-            } else {
-                "Get Up / Stand".to_string()
-            },
-            move_idx: getup_idx,
-            role: CombatRole::Recovery,
-            pad_hint: "LB",
-            is_get_up: true,
-        });
-        slots
     }
 
     fn render_control_floating_hud(&mut self, ui: &mut egui::Ui, vp_rect: Rect) {
@@ -894,181 +807,6 @@ impl RockyStudioApp {
                         });
                     });
                 self.viewport_hud_rects[3] = right_resp.response.rect.expand(3.0);
-
-                // ── Slot 6: Floating Combat Action Pad (Stacked Above Right Stick) ──
-                let combat_top = vp_rect.top() + pad;
-                let combat_bottom = right_resp.response.rect.top() - 8.0;
-                let avail_combat_h = combat_bottom - combat_top;
-                if avail_combat_h >= 122.0 {
-                    let combat_w = (pod_w.max(216.0))
-                        .min((vp_rect.width() - pod_w - pad * 3.0).max(196.0))
-                        .min(256.0);
-                    let btn_h = if avail_combat_h >= 164.0 { 36.0 } else { 29.0 };
-                    let combat_area = Rect::from_min_max(
-                        pos2(vp_rect.right() - combat_w - pad, combat_top),
-                        pos2(vp_rect.right() - pad, combat_bottom),
-                    );
-                    let mut moves_ui = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(combat_area)
-                            .layout(Layout::bottom_up(Align::RIGHT)),
-                    );
-                    moves_ui.set_clip_rect(vp_rect);
-                    let slots = self.resolve_combat_slots();
-                    let show_pad_hints = self.active_gamepad_name.is_some();
-
-                    let moves_resp = theme::hud_frame()
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(&mut moves_ui, |ui| {
-                            ui.set_width(combat_w - 20.0);
-                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("COMBAT PAD")
-                                            .strong()
-                                            .size(11.0)
-                                            .color(theme::ink_secondary()),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let open_actions = egui::Button::new(
-                                            RichText::new("Moves →")
-                                                .strong()
-                                                .size(11.0)
-                                                .color(theme::accent_primary_dark()),
-                                        )
-                                        .fill(theme::accent_primary_soft())
-                                        .stroke(Stroke::NONE)
-                                        .min_size(Vec2::new(62.0, 22.0))
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui.add(open_actions).clicked() {
-                                            self.last_tool = ControlTool::Actions;
-                                            self.active_tool = Some(ControlTool::Actions);
-                                        }
-                                    });
-                                });
-
-                                ui.add_space(5.0);
-                                if let Some(pb) = self.model.playback.clone() {
-                                    let mv_name = self
-                                        .model
-                                        .moves
-                                        .get(pb.move_idx)
-                                        .map(|m| m.name.as_str())
-                                        .unwrap_or("Sequence");
-                                    let kf_lbl = self
-                                        .model
-                                        .moves
-                                        .get(pb.move_idx)
-                                        .and_then(|m| m.keyframes.get(pb.active_keyframe))
-                                        .map(|k| k.label.as_str())
-                                        .unwrap_or("Executing");
-                                    ui.label(
-                                        RichText::new(mv_name)
-                                            .strong()
-                                            .size(13.0)
-                                            .color(theme::ink_primary()),
-                                    );
-                                    ui.label(
-                                        RichText::new(kf_lbl)
-                                            .size(11.0)
-                                            .color(theme::ink_secondary()),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        egui::ProgressBar::new(pb.progress.clamp(0.0, 1.0))
-                                            .desired_height(16.0)
-                                            .fill(theme::accent_drive())
-                                            .text(format!("{:.0}%", pb.progress * 100.0)),
-                                    );
-                                    ui.add_space(6.0);
-                                    let stop_btn = egui::Button::new(
-                                        RichText::new("CANCEL MOVE")
-                                            .strong()
-                                            .size(12.5)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(theme::accent_danger())
-                                    .stroke(Stroke::new(1.2, theme::accent_danger_ink()))
-                                    .min_size(Vec2::new(ui.available_width(), 36.0))
-                                    .corner_radius(CornerRadius::same(8));
-                                    if ui.add(stop_btn).clicked() {
-                                        self.model.stop_playback();
-                                    }
-                                } else {
-                                    let cell_w =
-                                        ((ui.available_width() - 5.0) * 0.5).floor().max(76.0);
-                                    egui::Grid::new("robo_one_combat_pad_2x3")
-                                        .num_columns(2)
-                                        .spacing([5.0, 5.0])
-                                        .show(ui, |ui| {
-                                            for (idx, slot) in slots.iter().enumerate() {
-                                                let (fill, stroke, text_col) = match slot.role {
-                                                    CombatRole::Defense => (
-                                                        theme::accent_primary_soft(),
-                                                        theme::accent_primary(),
-                                                        theme::accent_primary_dark(),
-                                                    ),
-                                                    CombatRole::Strike => (
-                                                        theme::accent_drive_soft(),
-                                                        theme::accent_drive(),
-                                                        theme::accent_drive_ink(),
-                                                    ),
-                                                    CombatRole::Combo => (
-                                                        theme::accent_combo_soft(),
-                                                        theme::accent_combo(),
-                                                        theme::accent_combo(),
-                                                    ),
-                                                    CombatRole::Recovery => (
-                                                        theme::accent_nominal_soft(),
-                                                        theme::accent_nominal(),
-                                                        theme::accent_nominal(),
-                                                    ),
-                                                };
-                                                let caption = if show_pad_hints {
-                                                    format!("{} [{}]", slot.label, slot.pad_hint)
-                                                } else {
-                                                    slot.label.clone()
-                                                };
-                                                let b = egui::Button::new(
-                                                    RichText::new(caption)
-                                                        .strong()
-                                                        .size(11.5)
-                                                        .color(text_col),
-                                                )
-                                                .fill(fill)
-                                                .stroke(Stroke::new(1.0, stroke))
-                                                .min_size(Vec2::new(cell_w, btn_h))
-                                                .corner_radius(CornerRadius::same(7));
-
-                                                if ui.add(b).clicked() {
-                                                    if slot.is_get_up && self.fall_event_active {
-                                                        self.operator_confirmed = true;
-                                                        self.get_up_requested = true;
-                                                    } else if let Some(move_idx) = slot.move_idx {
-                                                        if self.model.requested_mode
-                                                            == ControlMode::Teach
-                                                            && !self.model.is_estop_active()
-                                                        {
-                                                            self.model.set_authority_mode(
-                                                                ControlMode::Drive,
-                                                            );
-                                                        }
-                                                        self.model.walk_cmd.walk_enabled = false;
-                                                        self.model.play_move(move_idx);
-                                                    } else {
-                                                        self.manual_reset_upright_and_clear();
-                                                    }
-                                                }
-                                                if idx % 2 == 1 {
-                                                    ui.end_row();
-                                                }
-                                            }
-                                        });
-                                }
-                            });
-                        });
-                    self.viewport_hud_rects[6] = moves_resp.response.rect.expand(3.0);
-                }
             }
 
             // ── Slot 7: Bottom-Center Locomotion Mode & Floor Surface Dock ───
@@ -1732,68 +1470,7 @@ impl RockyStudioApp {
 
         ui.add_space(10.0);
 
-        // 3. Combat Shove Impulse Tester
-        theme::section_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::section_heading(ui, "Combat Shove Test");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for strength in [PushStrength::Heavy, PushStrength::Shove, PushStrength::Jab] {
-                        let active = self.push_strength == strength;
-                        let b = theme::segmented_button(
-                            strength.label(),
-                            active,
-                            theme::accent_drive(),
-                            Vec2::new(50.0, 30.0),
-                        );
-                        if ui.add(b).clicked() {
-                            self.push_strength = strength;
-                        }
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            let imp = self.push_strength.impulse_rad_s();
-            let btn_w = ((ui.available_width() - 18.0) / 4.0).floor().max(54.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (lbl, dp, dr) in [
-                    ("Push F", imp, 0.0),
-                    ("Push B", -imp, 0.0),
-                    ("Push L", 0.0, -imp * 0.85),
-                    ("Push R", 0.0, imp * 0.85),
-                ] {
-                    let b = egui::Button::new(
-                        RichText::new(lbl)
-                            .strong()
-                            .size(12.0)
-                            .color(theme::ink_primary()),
-                    )
-                    .fill(theme::bg_panel())
-                    .stroke(Stroke::new(1.0, theme::border_strong()))
-                    .min_size(Vec2::new(btn_w, 38.0))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(b).clicked() {
-                        if self.model.requested_mode == ControlMode::Teach
-                            && !self.model.is_estop_active()
-                        {
-                            self.model.set_authority_mode(ControlMode::Drive);
-                        }
-                        self.transport.apply_push_impulse(dp, dr);
-                        self.model.status_message = format!(
-                            "Injected {} ({}) into simulated torso.",
-                            lbl,
-                            self.push_strength.label()
-                        );
-                    }
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        // 4. Live Daylight Telemetry Plots
+        // 3. Live Daylight Telemetry Plots
         theme::section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             theme::section_heading(ui, "Live Balance & Contact Plots");

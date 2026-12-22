@@ -4,14 +4,12 @@
 //! - [`bundle`]: In-memory `AssetBundle`, `.zip` mesh resolution, and CRC32-verified MCU flash blobs
 //! - [`kinematics`]: `urdf-rs` parsing, `k::Chain<f32>` FK evaluation, ROS Z-Up auto-detection, and grounding
 //! - [`studio`]: Bidirectional mirroring authority state machine (`Teach`, `Drive`, `EStop`), keyframes, and playback
-//! - [`strike_optimizer`]: Host-only offline impact-aware strike keyframe optimizer (never linked into firmware)
 //! - [`samples`]: Built-in test URDF presets
 
 pub mod bundle;
 pub mod kinematics;
 pub mod samples;
 pub mod studio;
-pub mod strike_optimizer;
 
 pub use bundle::{AssetBundle, BUNDLED_URDF_XML, BundleDiagnostics, ModelSource};
 pub use k::nalgebra;
@@ -20,12 +18,8 @@ pub use kinematics::{
 };
 pub use studio::{
     ActionMove, CalibrationFile, Keyframe, MAX_STUDIO_EVENTS, PlaybackState, StudioEvent,
-    StudioModel, cubic_smoothstep, default_combat_library, sample_action_move,
-};
-pub use strike_optimizer::{
-    BindingConstraint, OptimizedStrike, OptimizerError, StrikeExport, StrikeMetrics, StrikeParams,
-    StrikeTarget, export_strikes_json, import_strikes_json, optimize_and_export_json,
-    optimize_strike, optimize_strikes, optimized_strikes,
+    StudioModel, cubic_smoothstep, default_posture_library, default_recovery_library,
+    sample_action_move,
 };
 
 #[cfg(test)]
@@ -58,17 +52,17 @@ mod tests {
     #[test]
     fn cubic_interpolator_reaches_exact_endpoints() {
         let rig = KinematicRig::from_urdf_xml(BUNDLED_URDF_XML).unwrap();
-        let moves = default_combat_library(&rig);
-        let jab = &moves[1];
+        let moves = default_recovery_library(&rig);
+        let mv = &moves[0];
         let start = rig.default_pose();
-        let (p0, done0, _, _) = sample_action_move(jab, &start, 0.0, 100);
+        let (p0, done0, _, _) = sample_action_move(mv, &start, 0.0, 100);
         assert!(!done0);
         assert!((p0[3] - start[3]).abs() < 1e-6);
 
-        let (p_end, done_end, prog, _) = sample_action_move(jab, &start, 5000.0, 100);
+        let (p_end, done_end, prog, _) = sample_action_move(mv, &start, 5000.0, 100);
         assert!(done_end);
         assert!((prog - 1.0).abs() < 1e-6);
-        assert!((p_end[3] - jab.keyframes.last().unwrap().angles_rad[3]).abs() < 1e-6);
+        assert!((p_end[3] - mv.keyframes.last().unwrap().angles_rad[3]).abs() < 1e-6);
     }
 
     #[test]

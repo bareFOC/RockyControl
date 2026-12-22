@@ -321,10 +321,10 @@ fn e2e_fixed_step_combo_playback_stays_upright() {
         .model
         .moves
         .iter()
-        .position(|m| m.name == "Combo: Jab-Cross-Kick")
-        .expect("Jab-Cross-Kick combo exists");
+        .position(|m| m.name == "Neutral Zero")
+        .expect("Neutral Zero posture exists");
     app.model.play_move(move_idx);
-    assert!(app.model.playback.is_some(), "combo playback must start");
+    assert!(app.model.playback.is_some(), "posture playback must start");
 
     let mut ticks = 0_usize;
     let mut peak_tilt_rad = 0.0_f32;

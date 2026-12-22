@@ -57,11 +57,11 @@ const CRAWL_TRANSITION_DURATION_SEC: f32 = 2.0_f32;
 pub const CRAWL_STAGE1_END: f32 = 0.35_f32;
 pub const CRAWL_STAGE2_END: f32 = 0.70_f32;
 /// Controlled 4-stage Supine -> Stand startup duration (seconds):
-/// Sit Up (`0.00..0.30`), Tuck Feet (`0.30..0.56`), Deep Squat (`0.56..0.80`), Rise (`0.80..1.00`).
+/// Sit Up (`0.00..0.38`), Tuck Feet (`0.38..0.64`), Deep Squat (`0.64..0.82`), Rise (`0.82..1.00`).
 const STANDUP_TRANSITION_DURATION_SEC: f32 = 3.2_f32;
-pub const STANDUP_SIT_END: f32 = 0.30_f32;
-pub const STANDUP_TUCK_END: f32 = 0.56_f32;
-pub const STANDUP_SQUAT_END: f32 = 0.80_f32;
+pub const STANDUP_SIT_END: f32 = 0.38_f32;
+pub const STANDUP_TUCK_END: f32 = 0.64_f32;
+pub const STANDUP_SQUAT_END: f32 = 0.82_f32;
 /// Pitch threshold (rad) below which a settled robot lying flat on its back
 /// triggers the autonomous supine stand-up sequence on Drive enable (~-71.6 deg).
 pub const SUPINE_TRIGGER_PITCH_RAD: f32 = -1.25_f32;
@@ -810,6 +810,11 @@ impl UvcController {
         self.crawl_blend
     }
 
+    /// Normalized Supine -> Stand transition progress in `[0.0, 1.0]`.
+    pub const fn standup_progress(&self) -> f32 {
+        self.standup_progress
+    }
+
     /// Swing-foot landing target `(dxis, dyis)` in meters for the most recent tick.
     ///
     /// Exposed for deterministic replay/unit tests so the capture law can be inspected
@@ -974,7 +979,7 @@ impl UvcController {
         let yaw_cmd = walk.yaw_rate.clamp(-1.0_f32, 1.0_f32);
         let walk_vel_mag = sqrtf(vx * vx + vy * vy + yaw_cmd * yaw_cmd);
         let speed_norm = walk_vel_mag.clamp(0.0_f32, 1.0_f32);
-        let wants_walk = walk.walk_enabled && walk_vel_mag > 0.04_f32;
+        let wants_walk = walk.walk_enabled && walk_vel_mag > 0.04_f32 && !is_crawl_mode;
 
         // 1. Protective Fall-Tuck detection (ai2001 `detAng`) — safely bypassed in Crawl & transitions
         let crawl_guard =
@@ -1031,9 +1036,17 @@ impl UvcController {
         self.landing_dip_m *= (1.0_f32 - 7.0_f32 * dt).max(0.0_f32);
         let target_h = (raw_target_h - self.landing_dip_m).clamp(self.geom.min_height, tall_h);
 
-        // Detect settled flat-on-back supine rest on initial Drive enable BEFORE the upright
-        // tilt-fall check so powering on from supine cleanly runs Sit -> Tuck -> Squat -> Stand.
-        if (!self.initialized || self.phase == UvcPhase::Idle) && is_supine_rest_attitude(&imu) {
+        // Detect settled flat-on-back supine rest on initial Drive enable (or if Crawl is requested
+        // while lying supine on the back) BEFORE tilt-fall & crawl checks so Rocky always stands
+        // upright first rather than waving limbs supine on his back.
+        let supine_in_crawl = (is_crawl_mode || self.phase.is_crawl_phase())
+            && !self.phase.is_standup_phase()
+            && imu.pitch_rad < -0.75_f32
+            && imu.roll_rad.abs() < 0.85_f32;
+        if ((!self.initialized || self.phase == UvcPhase::Idle) && is_supine_rest_attitude(&imu))
+            || supine_in_crawl
+        {
+            self.crawl_blend = 0.0;
             self.begin_supine_standup();
         }
 
@@ -1084,17 +1097,42 @@ impl UvcController {
             };
         }
 
-        // 1b. Autonomous 4-Stage Supine -> Stand Sequence:
-        // Stage 1 (0.00..0.30): Sit Up (arms swing forward, waist & hips curl torso upright)
-        // Stage 2 (0.30..0.56): Tuck Feet (knees flex & ankles dorsiflex soles flat under hips)
-        // Stage 3 (0.56..0.80): Deep Squat (shift weight forward over planted soles)
-        // Stage 4 (0.80..1.00): Rise to Guard (extend smoothly to upright ReadyWatch)
+        // 1b. Physically Grounded 4-Stage Supine -> Stand Sequence (Pure CoG & Multi-Point Contact):
+        // Stage 1 (0.00..0.42): Frog-Splay Rear-Palm Push-Up (fold shins sideways via hip_yaw so
+        //                       soles clear the mat while straight rear palms press strictly behind
+        //                       CoM to physically pivot the torso upright from -90 deg -> ~0 deg)
+        // Stage 2 (0.42..0.66): Unwind & Sole Plant (unwind frog-splay into URDF-legal flat-sole
+        //                       deep squat while flexing waist & arms forward so real CoG lands
+        //                       squarely inside the flat-sole polygon)
+        // Stage 3 (0.66..0.82): Deep Squat Stabilize (settle on flat soles with physical ankle damping)
+        // Stage 4 (0.82..1.00): Controlled Upright Rise (extend smoothly via leg IK to ReadyWatch)
         if self.phase.is_standup_phase() {
-            self.standup_progress =
-                (self.standup_progress + dt / STANDUP_TRANSITION_DURATION_SEC).min(1.0_f32);
+            const SIT_PLANT_END: f32 = 0.16_f32;
+            const SIT_HOLD_END: f32 = 0.42_f32;
+            const TUCK_END: f32 = 0.66_f32;
+            const SQUAT_END: f32 = 0.82_f32;
+
+            let pitch_now = if imu.available {
+                imu.pitch_rad
+            } else {
+                -core::f32::consts::FRAC_PI_2 * (1.0_f32 - self.standup_progress)
+            };
+            let step_p = dt / STANDUP_TRANSITION_DURATION_SEC;
+            // Bounded IMU-gated hold at the end of Stage 1 so lower speed limits (e.g. 65%)
+            // finish pushing the torso upright before unwinding the legs into the flat-sole squat.
+            let hold_sit = self.standup_progress >= SIT_HOLD_END - 0.02_f32
+                && self.standup_progress <= SIT_HOLD_END + step_p
+                && pitch_now < -0.20_f32
+                && self.phase_elapsed_sec < 0.70_f32;
+            if hold_sit {
+                self.standup_progress = SIT_HOLD_END;
+                self.phase_elapsed_sec += dt;
+            } else {
+                self.standup_progress = (self.standup_progress + step_p).min(1.0_f32);
+            }
             let p = self.standup_progress;
 
-            // Pose 0: Flat on back resting posture (legs extended, arms relaxed at sides)
+            // Pose 0 (p = 0.00): Flat on back resting posture (legs extended, arms relaxed at sides)
             let s0_l = LegIkAngles {
                 hip_yaw: 0.0,
                 hip_roll: 0.04_f32,
@@ -1111,51 +1149,77 @@ impl UvcController {
                 ..s0_l
             };
 
-            // Pose 1: Seated upright on pelvis, arms swung forward as counterweight
-            let s1_l = LegIkAngles {
-                hip_yaw: 0.0,
-                hip_roll: 0.06_f32,
-                hip_pitch: -1.25_f32,
-                knee_pitch: 0.55_f32,
-                ankle_pitch: 0.15_f32,
-                ankle_roll: -0.06_f32,
-                toe_pitch: 0.0,
+            // Pose 1 (Stage 1): Frog-splay leg clearance (identical to Crawl -> Stand push-up).
+            // Because hip_pitch precedes hip_yaw in Rocky's Y-X-Z hip chain, hip_yaw = +1.52 rad
+            // at hip_pitch = -1.84 folds both shins horizontally sideways above the hips so soles
+            // never snag early while straight rear palms push the chest all the way upright.
+            let frog_l = LegIkAngles {
+                hip_yaw: 1.52_f32,
+                hip_roll: 0.10_f32,
+                hip_pitch: -1.84_f32,
+                knee_pitch: 2.30_f32,
+                ankle_pitch: -0.35_f32,
+                ankle_roll: 0.0_f32,
+                toe_pitch: 0.0_f32,
                 clamped_h: self.geom.min_height,
             };
-            let s1_r = LegIkAngles {
+            let frog_r = LegIkAngles {
+                hip_roll: -0.10_f32,
+                ..frog_l
+            };
+
+            // Pose 2 (Stage 2): Deep URDF-legal flat-sole squat (`-1.35 + 2.05 - 0.70 = 0.00`)
+            // directly adjacent to `frog_l` so unwinding `hip_yaw: 1.52 -> 0` keeps all 4 sole corners planted.
+            let squat_l = LegIkAngles {
+                hip_yaw: 0.0_f32,
+                hip_roll: 0.06_f32,
+                hip_pitch: -1.35_f32,
+                knee_pitch: 2.05_f32,
+                ankle_pitch: -0.70_f32,
+                ankle_roll: -0.06_f32,
+                toe_pitch: 0.0_f32,
+                clamped_h: self.geom.min_height,
+            };
+            let squat_r = LegIkAngles {
                 hip_roll: -0.06_f32,
                 ankle_roll: 0.06_f32,
-                ..s1_l
+                ..squat_l
             };
 
-            // Pose 2: Feet tucked close underneath hips, soles flat, arms reaching forward
-            let s2_l = LegIkAngles {
-                hip_yaw: 0.0,
-                hip_roll: 0.08_f32,
-                hip_pitch: -1.42_f32,
-                knee_pitch: 2.02_f32,
-                ankle_pitch: -0.58_f32,
-                ankle_roll: -0.08_f32,
-                toe_pitch: 0.0,
+            // Pose 3 (Stage 3): Mid URDF-legal flat-sole squat (`-0.75 + 1.45 - 0.70 = 0.00`)
+            // smoothly lifting hips halfway to standing while keeping soles 100% flat under CoM.
+            let squat_settle_l = LegIkAngles {
+                hip_yaw: 0.0_f32,
+                hip_roll: 0.05_f32,
+                hip_pitch: -0.75_f32,
+                knee_pitch: 1.45_f32,
+                ankle_pitch: -0.70_f32,
+                ankle_roll: -0.05_f32,
+                toe_pitch: 0.0_f32,
                 clamped_h: self.geom.min_height,
             };
-            let s2_r = LegIkAngles {
-                hip_roll: -0.08_f32,
-                ankle_roll: 0.08_f32,
-                ..s2_l
+            let squat_settle_r = LegIkAngles {
+                hip_roll: -0.05_f32,
+                ankle_roll: 0.05_f32,
+                ..squat_settle_l
             };
 
-            // Pose 3: Balanced deep squat over flat soles (CoM inside foot support polygon)
-            let s3_l = solve_leg_ik(0.042_f32, 0.014_f32, self.geom.min_height, 0.0, true, &self.geom);
-            let s3_r = solve_leg_ik(0.042_f32, 0.014_f32, self.geom.min_height, 0.0, false, &self.geom);
-
-            // Pose 4: Upright athletic standing stance
+            // Pose 4 (p = 1.00): Exact upright standing stance matching `ReadyWatch`
             let s4_l = solve_leg_ik(0.0, 0.0, target_h, 0.0, true, &self.geom);
             let s4_r = solve_leg_ik(0.0, 0.0, target_h, 0.0, false, &self.geom);
 
+            // Real-time IMU + waist-compensated straight-arm rear-palm angle:
+            // Keeps straight palms angled ~0.22 rad BEHIND world-vertical so rear palms stay
+            // strictly behind CoM and reach below the hips across the entire -90 deg -> 0 deg rise.
+            let sit_waist_p = -0.18_f32;
+            let sh_press_track = (-(pitch_now + sit_waist_p) + 0.22_f32).clamp(0.42_f32, 2.02_f32);
+            let squat_waist_p = 0.44_f32;
+            let squat_sh_p = -0.92_f32;
+            let squat_el_p = -0.16_f32;
+
             let (
-                out_l,
-                out_r,
+                mut out_l,
+                mut out_r,
                 waist_p,
                 head_p,
                 sh_p,
@@ -1163,59 +1227,92 @@ impl UvcController {
                 el_p,
                 hip_h,
                 active_phase,
-            ) = if p < STANDUP_SIT_END {
-                let u = smoothstep01(p / STANDUP_SIT_END);
+            ) = if p < SIT_PLANT_END {
+                let u = smoothstep01(p / SIT_PLANT_END);
                 (
-                    lerp_leg(s0_l, s1_l, u),
-                    lerp_leg(s0_r, s1_r, u),
-                    lerp_f32(0.0_f32, 0.48_f32, u),
-                    lerp_f32(0.0_f32, 0.25_f32, u),
-                    lerp_f32(0.0_f32, -1.35_f32, u),
-                    lerp_f32(0.06_f32, 0.14_f32, u),
-                    lerp_f32(-0.05_f32, -0.25_f32, u),
+                    lerp_leg(s0_l, frog_l, u),
+                    lerp_leg(s0_r, frog_r, u),
+                    lerp_f32(0.0_f32, sit_waist_p, u),
+                    lerp_f32(0.0_f32, 0.22_f32, u),
+                    lerp_f32(0.0_f32, sh_press_track, u),
+                    lerp_f32(0.06_f32, 0.22_f32, u),
+                    lerp_f32(-0.05_f32, 0.0_f32, u),
                     self.geom.min_height,
                     UvcPhase::StandUpSit,
                 )
-            } else if p < STANDUP_TUCK_END {
-                let u = smoothstep01((p - STANDUP_SIT_END) / (STANDUP_TUCK_END - STANDUP_SIT_END));
+            } else if p < SIT_HOLD_END {
                 (
-                    lerp_leg(s1_l, s2_l, u),
-                    lerp_leg(s1_r, s2_r, u),
-                    lerp_f32(0.48_f32, 0.50_f32, u),
-                    lerp_f32(0.25_f32, -0.15_f32, u),
-                    lerp_f32(-1.35_f32, -1.45_f32, u),
-                    lerp_f32(0.14_f32, 0.16_f32, u),
-                    lerp_f32(-0.25_f32, -0.20_f32, u),
+                    frog_l,
+                    frog_r,
+                    sit_waist_p,
+                    0.18_f32,
+                    sh_press_track,
+                    0.20_f32,
+                    0.0_f32,
+                    self.geom.min_height,
+                    UvcPhase::StandUpSit,
+                )
+            } else if p < TUCK_END {
+                let u = smoothstep01((p - SIT_HOLD_END) / (TUCK_END - SIT_HOLD_END));
+                let cur_waist = lerp_f32(sit_waist_p, squat_waist_p, u);
+                let rear_guard = (-(pitch_now.min(0.0_f32) + cur_waist) + 0.22_f32)
+                    .clamp(0.25_f32, 1.35_f32);
+                (
+                    lerp_leg(frog_l, squat_l, u),
+                    lerp_leg(frog_r, squat_r, u),
+                    cur_waist,
+                    lerp_f32(0.18_f32, -0.18_f32, u),
+                    lerp_f32(rear_guard, squat_sh_p, u),
+                    lerp_f32(0.20_f32, 0.16_f32, u),
+                    lerp_f32(0.0_f32, squat_el_p, u),
                     self.geom.min_height,
                     UvcPhase::StandUpTuck,
                 )
-            } else if p < STANDUP_SQUAT_END {
-                let u = smoothstep01((p - STANDUP_TUCK_END) / (STANDUP_SQUAT_END - STANDUP_TUCK_END));
+            } else if p < SQUAT_END {
+                let u = smoothstep01((p - TUCK_END) / (SQUAT_END - TUCK_END));
                 (
-                    lerp_leg(s2_l, s3_l, u),
-                    lerp_leg(s2_r, s3_r, u),
-                    lerp_f32(0.50_f32, 0.42_f32, u),
-                    lerp_f32(-0.15_f32, -0.30_f32, u),
-                    lerp_f32(-1.45_f32, -1.10_f32, u),
-                    lerp_f32(0.16_f32, 0.16_f32, u),
-                    lerp_f32(-0.20_f32, -0.30_f32, u),
+                    lerp_leg(squat_l, squat_settle_l, u),
+                    lerp_leg(squat_r, squat_settle_r, u),
+                    lerp_f32(squat_waist_p, 0.26_f32, u),
+                    lerp_f32(-0.18_f32, -0.12_f32, u),
+                    lerp_f32(squat_sh_p, -0.52_f32, u),
+                    0.15_f32,
+                    lerp_f32(squat_el_p, -0.14_f32, u),
                     self.geom.min_height,
                     UvcPhase::StandUpSquat,
                 )
             } else {
-                let u = smoothstep01((p - STANDUP_SQUAT_END) / (1.0_f32 - STANDUP_SQUAT_END));
+                let u = smoothstep01((p - SQUAT_END) / (1.0_f32 - SQUAT_END));
                 (
-                    lerp_leg(s3_l, s4_l, u),
-                    lerp_leg(s3_r, s4_r, u),
-                    lerp_f32(0.42_f32, 0.0_f32, u),
-                    lerp_f32(-0.30_f32, 0.0_f32, u),
-                    lerp_f32(-1.10_f32, 0.0_f32, u),
-                    lerp_f32(0.16_f32, REST_SHOULDER_CLEAR_RAD, u),
-                    lerp_f32(-0.30_f32, REST_ELBOW_FLEX_RAD, u),
+                    lerp_leg(squat_settle_l, s4_l, u),
+                    lerp_leg(squat_settle_r, s4_r, u),
+                    lerp_f32(0.26_f32, 0.0_f32, u),
+                    lerp_f32(-0.12_f32, 0.0_f32, u),
+                    lerp_f32(-0.52_f32, 0.0_f32, u),
+                    lerp_f32(0.15_f32, REST_SHOULDER_CLEAR_RAD, u),
+                    lerp_f32(-0.14_f32, REST_ELBOW_FLEX_RAD, u),
                     lerp_f32(self.geom.min_height, target_h, u),
                     UvcPhase::StandUpRise,
                 )
             };
+
+            // Engage physical ankle tilt + gyro damping once the torso has pushed upright onto flat soles
+            // (zero ankle authority while lying supine or pushing off rear palms).
+            let raw_p = imu.pitch_rad - self.pitch_bias;
+            let raw_r = imu.roll_rad - self.roll_bias;
+            let (damp_p, damp_r) = if p >= SIT_HOLD_END && raw_p.abs() < 0.55_f32 {
+                let dp = (-gains.gyro_damp_pitch * imu.pitch_rate_rad_s - 1.15_f32 * raw_p)
+                    .clamp(-0.24_f32, 0.24_f32);
+                let dr = (-gains.gyro_damp_roll * imu.roll_rate_rad_s - 0.90_f32 * raw_r)
+                    .clamp(-0.20_f32, 0.20_f32);
+                (dp, dr)
+            } else {
+                (0.0_f32, 0.0_f32)
+            };
+            out_l.ankle_pitch = (out_l.ankle_pitch + damp_p).clamp(-0.78_f32, 0.78_f32);
+            out_r.ankle_pitch = (out_r.ankle_pitch + damp_p).clamp(-0.78_f32, 0.78_f32);
+            out_l.ankle_roll += damp_r;
+            out_r.ankle_roll += damp_r;
 
             self.arm_l_sh_p = sh_p;
             self.arm_l_sh_r = sh_r;
@@ -1259,8 +1356,8 @@ impl UvcController {
                 head_yaw: 0.0,
                 head_pitch: head_p,
                 head_roll: 0.0,
-                pitch_corr_rad: 0.0,
-                roll_corr_rad: 0.0,
+                pitch_corr_rad: damp_p,
+                roll_corr_rad: damp_r,
                 gait_phase_rad: p,
                 phase: active_phase,
                 support_foot: 0,
@@ -1286,18 +1383,30 @@ impl UvcController {
             let start_h = self.park_start_h.clamp(self.geom.min_height, tall_h);
             let p_start_l = solve_leg_ik(0.0, 0.0, start_h, 0.0, true, &self.geom);
             let p_start_r = solve_leg_ik(0.0, 0.0, start_h, 0.0, false, &self.geom);
-            let p_low_l =
-                solve_leg_ik(0.046_f32, 0.016_f32, self.geom.min_height, 0.0, true, &self.geom);
-            let p_low_r =
-                solve_leg_ik(0.046_f32, 0.016_f32, self.geom.min_height, 0.0, false, &self.geom);
+            // URDF-legal flat-sole balanced squat (`-0.38 + 1.08 - 0.70 = 0.00`) keeping CoM inside soles.
+            let p_low_l = LegIkAngles {
+                hip_yaw: 0.0,
+                hip_roll: 0.06_f32,
+                hip_pitch: -0.38_f32,
+                knee_pitch: 1.08_f32,
+                ankle_pitch: -0.70_f32,
+                ankle_roll: -0.06_f32,
+                toe_pitch: 0.0,
+                clamped_h: self.geom.min_height,
+            };
+            let p_low_r = LegIkAngles {
+                hip_roll: -0.06_f32,
+                ankle_roll: 0.06_f32,
+                ..p_low_l
+            };
 
             let mut out_l = lerp_leg(p_start_l, p_low_l, u);
             let mut out_r = lerp_leg(p_start_r, p_low_r, u);
-            let waist_p = lerp_f32(0.0_f32, 0.44_f32, u);
-            let head_p = lerp_f32(0.0_f32, -0.25_f32, u);
-            let sh_p = lerp_f32(0.0_f32, -0.85_f32, u);
-            let sh_r = lerp_f32(REST_SHOULDER_CLEAR_RAD, 0.18_f32, u);
-            let el_p = lerp_f32(REST_ELBOW_FLEX_RAD, -0.25_f32, u);
+            let waist_p = lerp_f32(0.0_f32, 0.36_f32, u);
+            let head_p = lerp_f32(0.0_f32, -0.20_f32, u);
+            let sh_p = lerp_f32(0.0_f32, -0.82_f32, u);
+            let sh_r = lerp_f32(REST_SHOULDER_CLEAR_RAD, 0.14_f32, u);
+            let el_p = lerp_f32(REST_ELBOW_FLEX_RAD, -0.12_f32, u);
             let hip_h = lerp_f32(start_h, self.geom.min_height, u);
 
             let raw_p = imu.pitch_rad - self.pitch_bias;
@@ -1502,15 +1611,38 @@ impl UvcController {
         // Stage 3 (0.70 -> 1.00): Extend legs back & widen elbows into belly-low prone forearm support.
         // Reverse (1.00 -> 0.00): Exact inverse choreography back to relaxed straight-arm standing.
         if is_crawl_mode && !self.phase.is_crawl_phase() {
-            self.phase = UvcPhase::CrawlSquat;
-            self.phase_elapsed_sec = 0.0;
+            // Wait until any in-flight walk/catch step finishes planting both feet and upright
+            // balance levels backward tilt (>= -0.04 rad) before initiating the forward squat.
+            let mid_stride =
+                matches!(self.phase, UvcPhase::Walking | UvcPhase::ActiveCatchStep);
+            let level_for_descent = pitch_eff >= -0.04_f32 && roll_eff.abs() < 0.25_f32;
+            if !mid_stride && level_for_descent {
+                self.phase = UvcPhase::CrawlSquat;
+                self.phase_elapsed_sec = 0.0;
+            }
         }
         if self.phase.is_crawl_phase() {
+            const RISE_FROG_END_GATE: f32 = 0.72_f32;
+            const RISE_PUSH_END_GATE: f32 = 0.44_f32;
             let blend_step = dt / CRAWL_TRANSITION_DURATION_SEC;
             if is_crawl_mode {
                 self.crawl_blend = (self.crawl_blend + blend_step).min(1.0_f32);
+                self.phase_elapsed_sec = 0.0;
             } else {
-                self.crawl_blend = (self.crawl_blend - blend_step).max(0.0_f32);
+                self.phase_elapsed_sec += dt;
+                // IMU-gated rise: hold the frog-splay palm push-up at `RISE_PUSH_END_GATE` until
+                // real torso pitch reaches upright (< 0.24 rad), so lower speed limits (e.g. 65%)
+                // never unwind the legs prematurely while still tilted forward.
+                let hold_push = self.crawl_blend <= RISE_PUSH_END_GATE + blend_step
+                    && self.crawl_blend >= RISE_PUSH_END_GATE - 0.02_f32
+                    && pitch_eff > 0.24_f32
+                    && self.phase_elapsed_sec < 2.2_f32;
+                let _ = RISE_FROG_END_GATE;
+                if hold_push {
+                    self.crawl_blend = RISE_PUSH_END_GATE;
+                } else {
+                    self.crawl_blend = (self.crawl_blend - blend_step).max(0.0_f32);
+                }
             }
 
             let p = self.crawl_blend.clamp(0.0_f32, 1.0_f32);
@@ -1561,27 +1693,55 @@ impl UvcController {
                 let p0_r = solve_leg_ik(0.0, 0.0, target_h, 0.0, false, &self.geom);
 
                 // --- Pose 1: Stage 1 Forward-Loaded Squat (p = 0.35) ---
-                // Feet sit slightly behind hips (-0.016 m) while Backbone pitches forward (+33 deg)
-                // and arms reach forward/down so the real CoM moves over the forefoot (never tipping back).
-                let p1_l = solve_leg_ik(-0.016_f32, 0.018_f32, self.geom.min_height, 0.0, true, &self.geom);
-                let p1_r = solve_leg_ik(-0.016_f32, 0.018_f32, self.geom.min_height, 0.0, false, &self.geom);
-                let p1_waist_p = 0.58_f32;
+                // Explicit URDF-limit-legal flat-sole squat (`-0.38 + 1.08 - 0.70 = 0.00`, strictly
+                // inside `±0.785 rad` ankle limits) keeping ankles BEHIND hips (`x_ankle = -18 mm`)
+                // while waist (+0.52) and arms shift real CoM far forward over the forefoot.
+                let p1_l = LegIkAngles {
+                    hip_yaw: 0.0,
+                    hip_roll: 0.08_f32,
+                    hip_pitch: -0.38_f32,
+                    knee_pitch: 1.08_f32,
+                    ankle_pitch: -0.70_f32,
+                    ankle_roll: -0.08_f32,
+                    toe_pitch: 0.0,
+                    clamped_h: self.geom.min_height,
+                };
+                let p1_r = LegIkAngles {
+                    hip_roll: -0.08_f32,
+                    ankle_roll: 0.08_f32,
+                    ..p1_l
+                };
+                let p1_waist_p = 0.52_f32;
                 let p1_head_p = -0.35_f32;
-                let p1_sh_p = -1.25_f32;
+                let p1_sh_p = -1.48_f32;
                 let p1_sh_r = 0.18_f32;
                 let p1_sh_y = 0.15_f32;
-                let p1_el_p = -0.12_f32;
+                let p1_el_p = -0.08_f32;
 
                 // --- Pose 1.5: Stage 2a Hand-Plant Bridge (p = 0.54) ---
-                // Extended arms plant firmly ahead of toes to catch the forward pitch on Feet + Palms.
-                let p15_l = solve_leg_ik(-0.022_f32, 0.020_f32, self.geom.min_height, 0.0, true, &self.geom);
-                let p15_r = solve_leg_ik(-0.022_f32, 0.020_f32, self.geom.min_height, 0.0, false, &self.geom);
+                // URDF-legal forward roll onto forefoot/toes (`-0.72 + 1.44 - 0.58 = +0.14 rad`)
+                // while extended arms plant firmly ahead of toes to catch the forward pitch.
+                let p15_l = LegIkAngles {
+                    hip_yaw: 0.0,
+                    hip_roll: 0.09_f32,
+                    hip_pitch: -0.72_f32,
+                    knee_pitch: 1.44_f32,
+                    ankle_pitch: -0.58_f32,
+                    ankle_roll: -0.09_f32,
+                    toe_pitch: -0.14_f32,
+                    clamped_h: self.geom.min_height,
+                };
+                let p15_r = LegIkAngles {
+                    hip_roll: -0.09_f32,
+                    ankle_roll: 0.09_f32,
+                    ..p15_l
+                };
                 let p15_waist_p = 0.52_f32;
                 let p15_head_p = -0.46_f32;
-                let p15_sh_p = -1.52_f32;
+                let p15_sh_p = -1.60_f32;
                 let p15_sh_r = 0.22_f32;
                 let p15_sh_y = 0.20_f32;
-                let p15_el_p = -0.06_f32;
+                let p15_el_p = -0.05_f32;
 
                 // --- Pose 2: Stage 2b 4-Point Hands-Down Kneel (p = 0.70) ---
                 // Weight carried on planted palms while knees lower softly onto the mat with toes tucked.
@@ -1738,20 +1898,20 @@ impl UvcController {
                     // hip_yaw = +1.48 rad at hip_pitch = -1.80 folds both shins horizontally sideways,
                     // raising soles (~210 mm) above hips (~196 mm) and straight-arm palm reach (~176 mm).
                     let frog_l = LegIkAngles {
-                        hip_yaw: 1.48_f32,
+                        hip_yaw: 1.52_f32,
                         hip_roll: 0.10_f32,
-                        hip_pitch: -1.80_f32,
-                        knee_pitch: 2.15_f32,
+                        hip_pitch: -1.84_f32,
+                        knee_pitch: 2.30_f32,
                         ankle_pitch: -0.35_f32,
                         ankle_roll: 0.0_f32,
                         toe_pitch: 0.0_f32,
                         clamped_h: self.geom.min_height,
                     };
                     let frog_r = LegIkAngles {
-                        hip_yaw: 1.48_f32,
+                        hip_yaw: 1.52_f32,
                         hip_roll: -0.10_f32,
-                        hip_pitch: -1.80_f32,
-                        knee_pitch: 2.15_f32,
+                        hip_pitch: -1.84_f32,
+                        knee_pitch: 2.30_f32,
                         ankle_pitch: -0.35_f32,
                         ankle_roll: 0.0_f32,
                         toe_pitch: 0.0_f32,
@@ -1785,7 +1945,7 @@ impl UvcController {
                     // while pushing the chest smoothly from prone (+80 deg) up to upright (~8 deg).
                     let r_waist_p = 0.52_f32;
                     let push_sh_p = (-(pitch_eff.max(0.0_f32) + r_waist_p) - 0.22_f32)
-                        .clamp(-1.95_f32, -0.82_f32);
+                        .clamp(-1.95_f32, -0.74_f32);
                     let r_sh_r = 0.18_f32;
                     let r_sh_y = 0.10_f32;
                     let r_el_p = 0.0_f32;
@@ -1889,23 +2049,28 @@ impl UvcController {
                         )
                     }
                 } else if p < CRAWL_STAGE1_END {
-                    let u = smoothstep01((p - 0.12_f32) / (CRAWL_STAGE1_END - 0.12_f32));
+                    // Begin shifting weight forward IMMEDIATELY from p=0.0 (no dead delay) and
+                    // arrest any initial backward lean (e.g. entering Crawl from Walk or Crouch)
+                    // by pitching the waist and reaching straight arms forward over the forefoot.
+                    let u = smoothstep01(p / CRAWL_STAGE1_END);
+                    let back_arrest = (-pitch_eff).max(0.0_f32);
+                    let arrest_u = (u + (back_arrest * 5.0_f32).min(1.0_f32)).min(1.0_f32);
                     (
                         lerp_leg(p0_l, p1_l, u),
                         lerp_leg(p0_r, p1_r, u),
                         0.0_f32,
-                        lerp_f32(0.0_f32, p1_waist_p, u),
+                        lerp_f32(0.0_f32, p1_waist_p, arrest_u),
                         0.0_f32,
-                        lerp_f32(0.0_f32, p1_sh_p, u),
-                        lerp_f32(REST_SHOULDER_CLEAR_RAD, p1_sh_r, u),
-                        lerp_f32(0.0_f32, p1_sh_y, u),
-                        lerp_f32(0.0_f32, p1_sh_p, u),
-                        lerp_f32(-REST_SHOULDER_CLEAR_RAD, -p1_sh_r, u),
-                        lerp_f32(0.0_f32, p1_sh_y, u),
-                        lerp_f32(REST_ELBOW_FLEX_RAD, p1_el_p, u),
-                        lerp_f32(REST_ELBOW_FLEX_RAD, p1_el_p, u),
+                        lerp_f32(0.0_f32, p1_sh_p, arrest_u),
+                        lerp_f32(REST_SHOULDER_CLEAR_RAD, p1_sh_r, arrest_u),
+                        lerp_f32(0.0_f32, p1_sh_y, arrest_u),
+                        lerp_f32(0.0_f32, p1_sh_p, arrest_u),
+                        lerp_f32(-REST_SHOULDER_CLEAR_RAD, -p1_sh_r, arrest_u),
+                        lerp_f32(0.0_f32, p1_sh_y, arrest_u),
+                        lerp_f32(REST_ELBOW_FLEX_RAD, p1_el_p, arrest_u),
+                        lerp_f32(REST_ELBOW_FLEX_RAD, p1_el_p, arrest_u),
                         0.0_f32,
-                        lerp_f32(0.0_f32, p1_head_p, u),
+                        lerp_f32(0.0_f32, p1_head_p, arrest_u),
                         0.0_f32,
                         lerp_f32(target_h, self.geom.min_height, u),
                     )

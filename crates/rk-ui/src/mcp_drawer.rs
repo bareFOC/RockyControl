@@ -476,7 +476,7 @@ impl RockyStudioApp {
             4 => self.run_inline_mcp_tool(
                 "sim_push_shove",
                 json!({
-                    "pitch_impulse_rad_s": self.push_strength.impulse_rad_s(),
+                    "pitch_impulse_rad_s": 2.4,
                     "roll_impulse_rad_s": -0.9,
                     "step_ticks": 260,
                 }),

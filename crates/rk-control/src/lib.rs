@@ -16,6 +16,7 @@ pub mod cbf;
 pub mod com_fk;
 pub mod estimator;
 pub mod impact;
+pub mod residual_policy;
 pub mod slip;
 pub mod uvc;
 
@@ -40,6 +41,11 @@ use rk_proto::{
     estimator_valid, fall_orientation, uvc_phase,
 };
 use serde::{Deserialize, Serialize};
+pub use residual_policy::{
+    POLICY_DECIMATION_TICKS, RESIDUAL_ACT_DIM, RESIDUAL_HIDDEN_DIM, RESIDUAL_HOLD_MAX_RAD,
+    RESIDUAL_OBS_DIM, RESIDUAL_STANDUP_MAX_RAD, ResidualPolicyMode, ResidualPolicyState,
+    ResidualPolicyWeights,
+};
 pub use slip::{FlightDetector, SlipConfig, SlipController, SlipInputs, SlipOutput, SlipPhase};
 pub use uvc::{LegIkAngles, UvcController, UvcPhase, UvcStepOutput, solve_leg_ik};
 
@@ -293,6 +299,8 @@ pub struct DirectServoKernel {
     // the current-spike heuristic, v2 firmware opts into the momentum observer.
     /// Stateful impact detector (momentum observer or v1 current heuristic).
     impact: ImpactDetector,
+    /// Opt-in 50 Hz-decimated hybrid RL residual policy (`BaselineOnly` by default).
+    residual_policy: ResidualPolicyState,
 }
 
 impl DirectServoKernel {
@@ -354,6 +362,7 @@ impl DirectServoKernel {
                 profile.leg_geometry.nominal_height,
             )),
             impact: ImpactDetector::new(ImpactConfig::default()),
+            residual_policy: ResidualPolicyState::new(),
         }
     }
 
@@ -507,6 +516,34 @@ impl DirectServoKernel {
     /// Impact magnitude in N·m-equivalent from the most recent tick.
     pub const fn impact_magnitude_nm(&self) -> f32 {
         self.impact.last_magnitude_nm()
+    }
+
+    /// Active hybrid residual policy mode (`BaselineOnly` by default).
+    pub const fn residual_policy_mode(&self) -> ResidualPolicyMode {
+        self.residual_policy.mode()
+    }
+
+    /// Switches between pure baseline (`BaselineOnly`) and opt-in bounded RL residual (`HybridResidual`).
+    pub fn set_residual_policy_mode(&mut self, mode: ResidualPolicyMode) {
+        self.residual_policy.set_mode(mode);
+    }
+
+    /// Installs static `no_std` residual MLP weights. Rejects non-finite weights.
+    pub fn set_residual_policy_weights(
+        &mut self,
+        weights: &'static ResidualPolicyWeights,
+    ) -> bool {
+        self.residual_policy.set_weights(Some(weights))
+    }
+
+    /// Clears installed residual policy weights and resets policy state.
+    pub fn clear_residual_policy_weights(&mut self) {
+        self.residual_policy.set_weights(None);
+    }
+
+    /// Last applied normalized residual actions in `[-1.0, 1.0]`.
+    pub const fn last_residual_action(&self) -> &[f32; RESIDUAL_ACT_DIM] {
+        self.residual_policy.last_action()
     }
 
     /// Maps the wire `RunningConfig` (Group 2) onto the kernel's local
@@ -706,6 +743,7 @@ impl DirectServoKernel {
                     self.park_squat_pending = false;
                     self.slip.reset();
                     self.impact.reset();
+                    self.residual_policy.reset();
                     self.fall_orientation = fall_orientation::UNKNOWN;
                     cleared_faults_this_tick = true;
                 }
@@ -732,6 +770,7 @@ impl DirectServoKernel {
             if cmd.mode == ControlMode::EStop {
                 self.active_mode = ControlMode::EStop;
                 self.park_squat_pending = false;
+                self.residual_policy.reset();
                 self.latched_faults.insert(FaultFlags::ESTOP_ACTIVE);
             } else if !cleared_faults_this_tick && self.active_mode != ControlMode::EStop {
                 let ji_mode = &self.profile.joint_indices;
@@ -747,6 +786,7 @@ impl DirectServoKernel {
                     self.uvc_blend = 0.0;
                     self.park_squat_pending = false;
                     self.impact.reset();
+                    self.residual_policy.reset();
                     self.active_mode = ControlMode::Drive;
                 } else if cmd.mode == ControlMode::Drive && self.park_squat_pending {
                     // Operator re-engaged Drive mid-park: resume upright balance smoothly.
@@ -767,6 +807,7 @@ impl DirectServoKernel {
                         self.active_mode = ControlMode::Drive;
                     } else {
                         self.park_squat_pending = false;
+                        self.residual_policy.reset();
                         self.active_mode = ControlMode::Teach;
                     }
                 } else {
@@ -968,6 +1009,7 @@ impl DirectServoKernel {
                     self.active_mode = ControlMode::Teach;
                     self.uvc.reset();
                     self.uvc_blend = 0.0;
+                    self.residual_policy.reset();
                     self.applied_target_rad = measured_rad;
                 } else {
                     let target_blend = 1.0_f32;
@@ -1028,6 +1070,19 @@ impl DirectServoKernel {
                     set_lerp(&mut desired_rad, ji.head_yaw, uvc_out.head_yaw);
                     set_lerp(&mut desired_rad, ji.head_pitch, uvc_out.head_pitch);
                     set_lerp(&mut desired_rad, ji.head_roll, uvc_out.head_roll);
+
+                    // 5b-ii. Opt-in 50 Hz-decimated hybrid RL residual overlay (no-op in BaselineOnly).
+                    // Strictly upstream of step-6 soft limits, slew clamp, torque ceiling, and E-Stop.
+                    self.residual_policy.step_and_apply(
+                        self.profile,
+                        self.joint_count,
+                        uvc_out.phase,
+                        self.uvc.standup_progress(),
+                        &pelvis_imu,
+                        &measured_rad,
+                        &measured_vel_rad_s,
+                        &mut desired_rad,
+                    );
                 }
 
                 balance_telem = BalanceTelemetry {
@@ -1070,6 +1125,7 @@ impl DirectServoKernel {
             self.uvc.reset();
             self.uvc_blend = 0.0;
             self.slip.reset();
+            self.residual_policy.reset();
             balance_telem.uvc_phase = uvc_phase::IDLE;
         }
 

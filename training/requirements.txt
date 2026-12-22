@@ -1,0 +1,10 @@
+# Rocky Mk1 offline MuJoCo + MJX training dependencies (Colab / Kaggle / RunPod / local)
+# Note: On cloud GPUs install the matching CUDA JAX wheel, e.g.:
+#   pip install -U "jax[cuda12]"
+mujoco>=3.2.0
+mujoco-mjx>=3.2.0
+brax>=0.11.0
+flax>=0.8.5
+optax>=0.2.3
+mediapy>=1.2.2
+numpy>=1.26.0

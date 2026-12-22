@@ -109,281 +109,42 @@ pub fn sample_action_move(
     (*start_pose, true, 1.0, 0)
 }
 
-pub fn default_combat_library(rig: &KinematicRig) -> Vec<ActionMove> {
-    let pose = |overrides: &[(&str, f32)]| -> [f32; MAX_JOINTS] {
-        rig.pose_from_overrides(overrides)
-    };
-
-    let neutral = pose(&[]);
-    let guard = pose(&[
-        ("waist_yaw", 0.22),
-        ("head_yaw", -0.18),
-        ("l_shoulder_pitch", -1.10),
-        ("l_shoulder_roll", 0.20),
-        ("l_elbow_pitch", -1.72),
-        ("r_shoulder_pitch", -1.18),
-        ("r_shoulder_roll", -0.20),
-        ("r_elbow_pitch", -1.85),
-        ("l_hip_pitch", -0.26),
-        ("l_knee_pitch", 0.50),
-        ("l_ankle_pitch", -0.24),
-        ("r_hip_pitch", -0.16),
-        ("r_knee_pitch", 0.34),
-        ("r_ankle_pitch", -0.18),
-    ]);
-
-    let left_jab = pose(&[
-        ("waist_yaw", -0.35),
-        ("head_yaw", 0.28),
-        ("l_shoulder_pitch", -1.56),
-        ("l_shoulder_roll", 0.05),
-        ("l_elbow_pitch", -0.06),
-        ("r_shoulder_pitch", -1.20),
-        ("r_shoulder_roll", -0.18),
-        ("r_elbow_pitch", -1.92),
-        ("l_hip_pitch", -0.32),
-        ("l_knee_pitch", 0.60),
-        ("l_ankle_pitch", -0.28),
-    ]);
-
-    let right_cross_windup = pose(&[
-        ("waist_yaw", -0.34),
-        ("head_yaw", 0.26),
-        ("l_shoulder_pitch", -1.12),
-        ("l_elbow_pitch", -1.65),
-        ("r_shoulder_pitch", -0.80),
-        ("r_shoulder_roll", -0.32),
-        ("r_elbow_pitch", -1.75),
-    ]);
-
-    let right_cross_impact = pose(&[
-        ("waist_yaw", 0.56),
-        ("head_yaw", -0.44),
-        ("l_shoulder_pitch", -1.22),
-        ("l_elbow_pitch", -1.90),
-        ("r_shoulder_pitch", -1.58),
-        ("r_shoulder_roll", -0.04),
-        ("r_elbow_pitch", -0.05),
-        ("l_hip_pitch", -0.34),
-        ("l_knee_pitch", 0.62),
-        ("l_ankle_pitch", -0.28),
-    ]);
-
-    let kick_chamber = pose(&[
-        ("waist_yaw", -0.14),
-        ("l_shoulder_pitch", -1.00),
-        ("l_shoulder_roll", 0.35),
-        ("l_elbow_pitch", -1.55),
-        ("r_shoulder_pitch", -1.00),
-        ("r_shoulder_roll", -0.35),
-        ("r_elbow_pitch", -1.55),
-        ("l_hip_roll", 0.14),
-        ("r_hip_pitch", -1.35),
-        ("r_knee_pitch", 1.85),
-        ("r_ankle_pitch", 0.25),
-    ]);
-
-    let kick_snap = pose(&[
-        ("waist_yaw", 0.18),
-        ("l_shoulder_pitch", -0.92),
-        ("l_shoulder_roll", 0.48),
-        ("l_elbow_pitch", -1.45),
-        ("r_shoulder_pitch", -0.86),
-        ("r_shoulder_roll", -0.42),
-        ("r_elbow_pitch", -1.45),
-        ("l_hip_roll", 0.16),
-        ("r_hip_pitch", -1.42),
-        ("r_knee_pitch", 0.10),
-        ("r_ankle_pitch", 0.42),
-    ]);
-
-    // Capture-safe Guard used as the final balance-restore stage of every combo:
-    // centred waist, tight arms, and a slightly deeper symmetric crouch lower the CoM
-    // and keep the capture point inside the support margin while momentum decays.
-    let capture_guard = pose(&[
-        ("waist_yaw", 0.10),
-        ("head_yaw", -0.08),
-        ("l_shoulder_pitch", -1.04),
-        ("l_shoulder_roll", 0.16),
-        ("l_elbow_pitch", -1.64),
-        ("r_shoulder_pitch", -1.10),
-        ("r_shoulder_roll", -0.16),
-        ("r_elbow_pitch", -1.74),
-        ("l_hip_pitch", -0.34),
-        ("l_knee_pitch", 0.62),
-        ("l_ankle_pitch", -0.28),
-        ("r_hip_pitch", -0.30),
-        ("r_knee_pitch", 0.58),
-        ("r_ankle_pitch", -0.26),
-    ]);
-
-    let kf = |label: &str, duration_ms: u32, angles_rad: [f32; MAX_JOINTS]| Keyframe {
-        label: label.to_string(),
-        duration_ms,
-        angles_rad,
-    };
-
-    vec![
-        ActionMove {
-            name: "Guard".to_string(),
-            category: "Stance".to_string(),
-            keyframes: vec![Keyframe {
-                label: "High Guard".to_string(),
-                duration_ms: 600,
-                angles_rad: guard,
-            }],
-        },
-        ActionMove {
-            name: "Left Jab".to_string(),
-            category: "Strike".to_string(),
-            keyframes: vec![
-                Keyframe {
-                    label: "Guard Ready".to_string(),
-                    duration_ms: 300,
-                    angles_rad: guard,
-                },
-                Keyframe {
-                    label: "Snap Extend".to_string(),
-                    duration_ms: 360,
-                    angles_rad: left_jab,
-                },
-                Keyframe {
-                    label: "Guard Return".to_string(),
-                    duration_ms: 400,
-                    angles_rad: guard,
-                },
-            ],
-        },
-        ActionMove {
-            name: "Right Cross".to_string(),
-            category: "Strike".to_string(),
-            keyframes: vec![
-                Keyframe {
-                    label: "Torque Load".to_string(),
-                    duration_ms: 320,
-                    angles_rad: right_cross_windup,
-                },
-                Keyframe {
-                    label: "Full Impact".to_string(),
-                    duration_ms: 420,
-                    angles_rad: right_cross_impact,
-                },
-                Keyframe {
-                    label: "Guard Return".to_string(),
-                    duration_ms: 460,
-                    angles_rad: guard,
-                },
-            ],
-        },
-        ActionMove {
-            name: "Front Kick".to_string(),
-            category: "Kick".to_string(),
-            keyframes: vec![
-                Keyframe {
-                    label: "Chamber Knee".to_string(),
-                    duration_ms: 440,
-                    angles_rad: kick_chamber,
-                },
-                Keyframe {
-                    label: "Snap Thrust".to_string(),
-                    duration_ms: 400,
-                    angles_rad: kick_snap,
-                },
-                Keyframe {
-                    label: "Re-Chamber".to_string(),
-                    duration_ms: 360,
-                    angles_rad: kick_chamber,
-                },
-                Keyframe {
-                    label: "Plant Guard".to_string(),
-                    duration_ms: 460,
-                    angles_rad: guard,
-                },
-            ],
-        },
-        ActionMove {
-            name: "Neutral Zero".to_string(),
-            category: "Stance".to_string(),
-            keyframes: vec![Keyframe {
-                label: "Calibration Pose".to_string(),
-                duration_ms: 650,
-                angles_rad: neutral,
-            }],
-        },
-        // Combos chain the authored strikes above and finish with an explicit
-        // two-stage balance tail: settle into the capture-safe crouch, then return
-        // to the standard Guard so a finished combo always ends ready to defend.
-        ActionMove {
-            name: "Combo: Jab-Cross-Kick".to_string(),
-            category: "Combo".to_string(),
-            keyframes: vec![
-                kf("Guard Ready", 240, guard),
-                kf("Jab Snap", 320, left_jab),
-                kf("Cross Windup", 260, right_cross_windup),
-                kf("Cross Impact", 380, right_cross_impact),
-                kf("Kick Chamber", 340, kick_chamber),
-                kf("Kick Snap", 380, kick_snap),
-                kf("Balance Restore", 540, capture_guard),
-                kf("Guard", 420, guard),
-            ],
-        },
-        ActionMove {
-            name: "Combo: Guard-Cross-Jab-Guard".to_string(),
-            category: "Combo".to_string(),
-            keyframes: vec![
-                kf("Guard Ready", 240, guard),
-                kf("Cross Windup", 300, right_cross_windup),
-                kf("Cross Impact", 380, right_cross_impact),
-                kf("Guard", 300, guard),
-                kf("Jab Snap", 320, left_jab),
-                kf("Guard", 300, guard),
-                kf("Balance Restore", 540, capture_guard),
-                kf("Guard", 420, guard),
-            ],
-        },
-    ]
+/// Default posture library containing neutral upright calibration stance.
+pub fn default_posture_library(rig: &KinematicRig) -> Vec<ActionMove> {
+    let neutral = rig.pose_from_overrides(&[]);
+    vec![ActionMove {
+        name: "Neutral Zero".to_string(),
+        category: "Stance".to_string(),
+        keyframes: vec![Keyframe {
+            label: "Calibration Pose".to_string(),
+            duration_ms: 650,
+            angles_rad: neutral,
+        }],
+    }]
 }
 
 /// Pre-computed get-up motions, one per supported fall orientation.
 ///
 /// Every move transitions from a tucked/fallen posture through a push-off, kneeling,
-/// and standing stage into the standard Guard stance. Poses are authored by joint name
-/// via [`KinematicRig::pose_from_overrides`], so every angle is clamped to that joint's
+/// and upright standing stage. Poses are authored by joint name via
+/// [`KinematicRig::pose_from_overrides`], so every angle is clamped to that joint's
 /// URDF limits (which also matches the calibration soft limits for the bundled rig).
 pub fn default_recovery_library(rig: &KinematicRig) -> Vec<ActionMove> {
     let pose = |overrides: &[(&str, f32)]| -> [f32; MAX_JOINTS] {
         rig.pose_from_overrides(overrides)
     };
 
-    // Final standing guard stance, identical to the combat library's Guard.
-    let guard = pose(&[
-        ("waist_yaw", 0.22),
-        ("head_yaw", -0.18),
-        ("l_shoulder_pitch", -1.10),
-        ("l_shoulder_roll", 0.20),
-        ("l_elbow_pitch", -1.72),
-        ("r_shoulder_pitch", -1.18),
-        ("r_shoulder_roll", -0.20),
-        ("r_elbow_pitch", -1.85),
-        ("l_hip_pitch", -0.26),
-        ("l_knee_pitch", 0.50),
-        ("l_ankle_pitch", -0.24),
-        ("r_hip_pitch", -0.16),
-        ("r_knee_pitch", 0.34),
-        ("r_ankle_pitch", -0.18),
-    ]);
-
-    // A balanced standing pose used as the fourth (stand) keyframe before Guard.
+    // Final balanced upright standing stance (relaxed arms, slight athletic knee flex).
     let stand = pose(&[
         ("waist_yaw", 0.0),
         ("head_yaw", 0.0),
         ("head_pitch", 0.0),
-        ("l_shoulder_pitch", -0.22),
-        ("l_shoulder_roll", 0.14),
-        ("l_elbow_pitch", -0.52),
-        ("r_shoulder_pitch", -0.22),
-        ("r_shoulder_roll", -0.14),
-        ("r_elbow_pitch", -0.52),
+        ("l_shoulder_pitch", 0.0),
+        ("l_shoulder_roll", 0.03),
+        ("l_elbow_pitch", 0.0),
+        ("r_shoulder_pitch", 0.0),
+        ("r_shoulder_roll", -0.03),
+        ("r_elbow_pitch", 0.0),
         ("l_hip_pitch", -0.22),
         ("l_hip_roll", 0.04),
         ("l_knee_pitch", 0.44),
@@ -604,7 +365,6 @@ pub fn default_recovery_library(rig: &KinematicRig) -> Vec<ActionMove> {
             kf("Push Off", 620, push),
             kf("Kneel", 600, kneel),
             kf("Stand", 640, stand),
-            kf("Guard", 480, guard),
         ],
     };
 
@@ -677,10 +437,7 @@ impl StudioModel {
             .expect("bundled humanoid.urdf must be valid");
         let calibration = rig.default_calibration();
         let default_pose = rig.default_pose();
-        let mut moves = default_combat_library(&rig);
-        // Offline impact-aware optimized strikes (computed once on the host from
-        // the authored library; never solved at runtime on the MCU).
-        moves.extend(crate::strike_optimizer::optimized_strikes(&rig, &moves));
+        let mut moves = default_posture_library(&rig);
         moves.extend(default_recovery_library(&rig));
         let all_mask = if rig.joints.len() >= 64 {
             u64::MAX
@@ -776,10 +533,7 @@ impl StudioModel {
         self.target_rad = default_pose;
         self.latest_telemetry.measured_rad = default_pose;
         self.latest_telemetry.applied_target_rad = default_pose;
-        let mut moves = default_combat_library(&rig);
-        // Offline impact-aware optimized strikes (computed once on the host from
-        // the authored library; never solved at runtime on the MCU).
-        moves.extend(crate::strike_optimizer::optimized_strikes(&rig, &moves));
+        let mut moves = default_posture_library(&rig);
         moves.extend(default_recovery_library(&rig));
         self.moves = moves;
         self.selected_joint = 0;
@@ -1313,94 +1067,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn combos_chain_strikes_and_end_in_guard_after_balance_tail() {
-        let rig = rig();
-        let moves = default_combat_library(&rig);
-        let combos: Vec<&ActionMove> = moves
-            .iter()
-            .filter(|m| m.category == "Combo")
-            .collect();
-        assert_eq!(combos.len(), 2, "expected two scripted combos");
-        assert!(combos.iter().all(|m| m.name.starts_with("Combo: ")));
-
-        let guard = moves.iter().find(|m| m.name == "Guard").unwrap();
-        let guard_pose = guard.keyframes[0].angles_rad;
-        let jab = moves.iter().find(|m| m.name == "Left Jab").unwrap();
-        let cross = moves.iter().find(|m| m.name == "Right Cross").unwrap();
-        let kick = moves.iter().find(|m| m.name == "Front Kick").unwrap();
-
-        let calibration = rig.default_calibration();
-        for combo in combos {
-            assert!(combo.keyframes.len() >= 6, "{} too short", combo.name);
-            assert!(
-                combo.keyframes.iter().any(|k| k.label == "Balance Restore"),
-                "{} missing explicit balance tail",
-                combo.name
-            );
-            let last = combo.keyframes.last().unwrap();
-            assert_eq!(last.label, "Guard");
-            assert_eq!(last.angles_rad, guard_pose, "{} must finish in Guard", combo.name);
-
-            let expected_poses: &[&[f32; MAX_JOINTS]] = if combo.name == "Combo: Jab-Cross-Kick" {
-                &[
-                    &jab.keyframes[1].angles_rad,
-                    &cross.keyframes[1].angles_rad,
-                    &kick.keyframes[1].angles_rad,
-                ]
-            } else {
-                &[
-                    &jab.keyframes[1].angles_rad,
-                    &cross.keyframes[1].angles_rad,
-                    &guard_pose,
-                ]
-            };
-            for expected in expected_poses {
-                assert!(
-                    combo
-                        .keyframes
-                        .iter()
-                        .any(|k| &k.angles_rad == *expected),
-                    "{} must reuse the authored strike/Guard poses",
-                    combo.name
-                );
-            }
-
-            for kf in &combo.keyframes {
-                for (idx, &angle) in kf.angles_rad.iter().enumerate() {
-                    if idx >= rig.joints.len() {
-                        assert!((angle - rig.default_pose()[idx]).abs() < 1e-6);
-                        continue;
-                    }
-                    let j = &rig.joints[idx];
-                    assert!(
-                        angle >= j.default_min_rad - 1e-5 && angle <= j.default_max_rad + 1e-5,
-                        "{} / {}: outside URDF limits for {}",
-                        combo.name,
-                        kf.label,
-                        j.name
-                    );
-                    let cal = &calibration[idx];
-                    assert!(
-                        angle >= cal.min_rad - 1e-5 && angle <= cal.max_rad + 1e-5,
-                        "{} / {}: outside calibration soft limits for {}",
-                        combo.name,
-                        kf.label,
-                        j.name
-                    );
-                }
-            }
-        }
-    }
-
     fn playing_model() -> (StudioModel, usize) {
         let mut model = StudioModel::new_default();
         model.set_authority_mode(ControlMode::Drive);
         let idx = model
             .moves
             .iter()
-            .position(|m| m.name == "Combo: Jab-Cross-Kick")
-            .expect("combo exists");
+            .position(|m| m.name == "Neutral Zero")
+            .expect("Neutral Zero posture exists");
         model.play_move(idx);
         assert!(model.playback.is_some());
         (model, idx)
@@ -1506,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_and_combat_libraries_respect_28dof_joint_limits() {
+    fn recovery_and_posture_libraries_respect_28dof_joint_limits() {
         let model = StudioModel::new_default();
         let prof = &rk_robot_profile::generated::humanoid::PROFILE;
         let check_lib = |lib: Vec<ActionMove>, label: &str| {
@@ -1539,7 +1213,7 @@ mod tests {
             }
         };
         check_lib(default_recovery_library(&model.rig), "recovery");
-        check_lib(default_combat_library(&model.rig), "combat");
+        check_lib(default_posture_library(&model.rig), "posture");
     }
 
     #[test]

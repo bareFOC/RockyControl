@@ -1,4 +1,4 @@
-//! Keyframe Action Studio — Combat, Combo & Fall-Recovery Motion Library.
+//! Keyframe Action Studio — Posture & Fall-Recovery Motion Library.
 
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use rk_proto::ControlMode;
@@ -10,8 +10,7 @@ use crate::{RockyStudioApp, theme};
 pub enum ActionCategoryFilter {
     #[default]
     All,
-    Combat,
-    Combo,
+    Stance,
     Recovery,
 }
 
@@ -19,8 +18,7 @@ impl ActionCategoryFilter {
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Combat => "Combat",
-            Self::Combo => "Combos",
+            Self::Stance => "Posture",
             Self::Recovery => "Recovery",
         }
     }
@@ -29,17 +27,13 @@ impl ActionCategoryFilter {
         match self {
             Self::All => true,
             Self::Recovery => category.eq_ignore_ascii_case("Recovery"),
-            Self::Combo => category.eq_ignore_ascii_case("Combo"),
-            Self::Combat => {
-                !category.eq_ignore_ascii_case("Recovery")
-                    && !category.eq_ignore_ascii_case("Combo")
-            }
+            Self::Stance => !category.eq_ignore_ascii_case("Recovery"),
         }
     }
 }
 
 impl RockyStudioApp {
-    /// Renders the Keyframe Action Studio: move library (Combat, Combos & Recovery get-ups),
+    /// Renders the Keyframe Action Studio: posture and recovery move library,
     /// per-keyframe timeline, live playback bar, pose preview, and pose capture.
     pub(crate) fn render_action_studio_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
         let estop = self.model.is_estop_active();
@@ -49,21 +43,19 @@ impl RockyStudioApp {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             for filter in [
                 ActionCategoryFilter::All,
-                ActionCategoryFilter::Combat,
-                ActionCategoryFilter::Combo,
+                ActionCategoryFilter::Stance,
                 ActionCategoryFilter::Recovery,
             ] {
                 let active = self.action_category_filter == filter;
                 let accent = match filter {
                     ActionCategoryFilter::Recovery => theme::accent_drive(),
-                    ActionCategoryFilter::Combo => theme::accent_combo(),
                     _ => theme::accent_primary(),
                 };
                 let btn = theme::segmented_button(
                     filter.label(),
                     active,
                     accent,
-                    Vec2::new(66.0, 34.0),
+                    Vec2::new(72.0, 34.0),
                 );
                 if ui.add(btn).clicked() {
                     self.action_category_filter = filter;
@@ -98,7 +90,6 @@ impl RockyStudioApp {
                     .as_ref()
                     .is_some_and(|pb| pb.move_idx == *idx);
                 let is_recovery = mv.category.eq_ignore_ascii_case("Recovery");
-                let is_combo = mv.category.eq_ignore_ascii_case("Combo");
 
                 let (fill, stroke, text_col) = if is_playing {
                     (
@@ -109,8 +100,6 @@ impl RockyStudioApp {
                 } else if is_sel {
                     let accent = if is_recovery {
                         theme::accent_drive()
-                    } else if is_combo {
-                        theme::accent_combo()
                     } else {
                         theme::accent_primary()
                     };
@@ -120,12 +109,6 @@ impl RockyStudioApp {
                         theme::accent_drive_soft(),
                         Stroke::new(1.0, theme::accent_drive()),
                         theme::accent_drive_ink(),
-                    )
-                } else if is_combo {
-                    (
-                        theme::accent_combo_soft(),
-                        Stroke::new(1.0, theme::accent_combo()),
-                        theme::accent_combo(),
                     )
                 } else {
                     (

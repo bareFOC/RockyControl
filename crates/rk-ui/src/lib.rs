@@ -166,32 +166,6 @@ impl ControlTool {
     }
 }
 
-/// Preset combat push test impulse intensities for verifying upper-body vertical balance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PushStrength {
-    Jab,
-    Shove,
-    Heavy,
-}
-
-impl PushStrength {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Jab => "Jab",
-            Self::Shove => "Shove",
-            Self::Heavy => "Heavy",
-        }
-    }
-
-    pub const fn impulse_rad_s(self) -> f32 {
-        match self {
-            Self::Jab => 1.05,
-            Self::Shove => 1.65,
-            Self::Heavy => 2.35,
-        }
-    }
-}
-
 /// Platform file I/O hook supplied by `apps/rk-desktop` (`craft-atomic` + native picker)
 /// or `apps/rk-web` (`craft-platform::browser` + pure-Rust `web-sys` `<input type="file">`).
 pub trait PlatformSaver {
@@ -282,7 +256,6 @@ pub struct RockyStudioApp {
     /// Opt-in translucent cyan target pose ghost overlay (off by default in Game Control).
     pub show_target_ghost: bool,
     pub(crate) action_category_filter: ActionCategoryFilter,
-    pub push_strength: PushStrength,
     keymap: Keymap,
     keymap_dispatcher: craft_keymap::egui::Dispatcher,
     keymap_platform: craft_keymap::Platform,
@@ -394,7 +367,6 @@ impl RockyStudioApp {
             last_tool: ControlTool::Tune,
             show_target_ghost: false,
             action_category_filter: ActionCategoryFilter::All,
-            push_strength: PushStrength::Shove,
             keymap,
             keymap_dispatcher: craft_keymap::egui::Dispatcher::new(),
             keymap_platform: platform,
@@ -1547,10 +1519,6 @@ impl RockyStudioApp {
                 gilrs::EventType::ButtonPressed(btn, _) => {
                     self.last_gamepad_event = format!("Button {:?} pressed", btn);
                     match btn {
-                        gilrs::Button::South => self.model.play_move(0),
-                        gilrs::Button::West => self.model.play_move(1),
-                        gilrs::Button::East => self.model.play_move(2),
-                        gilrs::Button::North => self.model.play_move(3),
                         gilrs::Button::Start | gilrs::Button::Select => {
                             self.mcp.on_estop_disarm();
                             self.model.trigger_estop();

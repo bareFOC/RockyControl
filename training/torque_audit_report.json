@@ -1,0 +1,57 @@
+{
+  "mode": "analytic",
+  "mass_kg": 1.3930869565099795,
+  "weight_n": 13.6662,
+  "cases": [
+    [
+      "Deep squat knee extension (bilateral)",
+      0.44415094890929424
+    ],
+    [
+      "Deep squat hip rise (bilateral)",
+      0.37582003369247974
+    ],
+    [
+      "Rear-palm supine press-up (bilateral shoulders)",
+      0.5972121989949588
+    ],
+    [
+      "Single-leg balance ankle pitch",
+      0.4373178573876128
+    ],
+    [
+      "Dynamic push-off (1.5x quasi-static)",
+      0.669642969124782
+    ]
+  ],
+  "sweep": [
+    {
+      "torque_cap_nm": 0.25,
+      "cases_covered": 0,
+      "total_cases": 5,
+      "safety_factor": 0.419,
+      "status": "UNDER-TORQUED"
+    },
+    {
+      "torque_cap_nm": 0.5,
+      "cases_covered": 3,
+      "total_cases": 5,
+      "safety_factor": 0.837,
+      "status": "MARGINAL (needs momentum)"
+    },
+    {
+      "torque_cap_nm": 0.9,
+      "cases_covered": 5,
+      "total_cases": 5,
+      "safety_factor": 1.507,
+      "status": "PASS"
+    },
+    {
+      "torque_cap_nm": 1.2,
+      "cases_covered": 5,
+      "total_cases": 5,
+      "safety_factor": 2.009,
+      "status": "PASS"
+    }
+  ]
+}
