@@ -17,6 +17,10 @@
 # Cloned reference repositories (local analysis only)
 /ref/
 
+# Offline RL checkpoints and local JAX/XLA compilation cache
+/training/checkpoints/
+/training/.jax_cache/
+
 # Local verification & OS/editor artifacts
 /.playwright-cli/
 .DS_Store

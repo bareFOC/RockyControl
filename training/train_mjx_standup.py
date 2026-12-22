@@ -23,12 +23,20 @@ import argparse
 import functools
 import json
 import math
+import os
+import platform
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_XML = REPO_ROOT / "training" / "mujoco" / "humanoid.xml"
 DEFAULT_META = REPO_ROOT / "training" / "mujoco" / "humanoid_meta.json"
+DEFAULT_JAX_CACHE = REPO_ROOT / "training" / ".jax_cache"
+CHECKPOINT_ROOT = REPO_ROOT / "training" / "checkpoints"
 
 SIM_DT = 0.005
 ACTION_REPEAT = 4  # 50 Hz policy over 200 Hz servo loop
@@ -36,6 +44,311 @@ CTRL_DT = SIM_DT * ACTION_REPEAT
 STANDUP_DURATION_S = 2.8
 RESIDUAL_STANDUP_RAD = 0.35
 RESIDUAL_HOLD_RAD = 0.15
+
+
+@dataclass(frozen=True)
+class HardwarePreset:
+    name: str
+    description: str
+    scope: str  # "local" or "cloud"
+    requires_gpu: bool
+    num_envs: int
+    batch_size: int
+    num_minibatches: int
+    unroll_length: int
+    default_timesteps_supine: int
+    default_timesteps_mixed: int
+    preallocate: Optional[bool]  # None leaves JAX default untouched
+    mem_fraction: Optional[float]
+    enable_disk_cache: bool
+
+
+@dataclass(frozen=True)
+class GpuInfo:
+    name: str
+    vram_mb: int
+    driver_version: str
+
+
+PRESETS: Dict[str, HardwarePreset] = {
+    "cpu-smoke": HardwarePreset(
+        name="cpu-smoke",
+        description="CPU-only sanity check (no NVIDIA GPU required)",
+        scope="local",
+        requires_gpu=False,
+        num_envs=4,
+        batch_size=4,
+        num_minibatches=2,
+        unroll_length=8,
+        default_timesteps_supine=2048,
+        default_timesteps_mixed=2048,
+        preallocate=None,
+        mem_fraction=None,
+        enable_disk_cache=True,
+    ),
+    "local-3050-4gb": HardwarePreset(
+        name="local-3050-4gb",
+        description="RTX 3050 Laptop / 4 GB VRAM (desktop-safe dynamic VRAM)",
+        scope="local",
+        requires_gpu=True,
+        num_envs=256,
+        batch_size=128,
+        num_minibatches=16,
+        unroll_length=10,
+        default_timesteps_supine=4_000_000,
+        default_timesteps_mixed=6_000_000,
+        preallocate=False,
+        mem_fraction=0.75,
+        enable_disk_cache=True,
+    ),
+    "local-3050-8gb": HardwarePreset(
+        name="local-3050-8gb",
+        description="RTX 3050 Desktop / 6-8 GB VRAM (dynamic VRAM)",
+        scope="local",
+        requires_gpu=True,
+        num_envs=512,
+        batch_size=256,
+        num_minibatches=16,
+        unroll_length=12,
+        default_timesteps_supine=6_000_000,
+        default_timesteps_mixed=8_000_000,
+        preallocate=False,
+        mem_fraction=0.80,
+        enable_disk_cache=True,
+    ),
+    "cloud-t4": HardwarePreset(
+        name="cloud-t4",
+        description="Cloud T4 / 16 GB VRAM (Colab / Kaggle)",
+        scope="cloud",
+        requires_gpu=True,
+        num_envs=2048,
+        batch_size=512,
+        num_minibatches=32,
+        unroll_length=16,
+        default_timesteps_supine=8_000_000,
+        default_timesteps_mixed=12_000_000,
+        preallocate=None,
+        mem_fraction=None,
+        enable_disk_cache=False,
+    ),
+    "cloud-a100": HardwarePreset(
+        name="cloud-a100",
+        description="Cloud L4 / A100 / 24-80 GB VRAM (Colab Pro / RunPod)",
+        scope="cloud",
+        requires_gpu=True,
+        num_envs=4096,
+        batch_size=1024,
+        num_minibatches=32,
+        unroll_length=16,
+        default_timesteps_supine=12_000_000,
+        default_timesteps_mixed=16_000_000,
+        preallocate=None,
+        mem_fraction=None,
+        enable_disk_cache=False,
+    ),
+}
+
+
+def detect_os_summary() -> tuple[str, bool]:
+    """Return human-readable OS string and whether it appears to be Fedora."""
+    os_release = Path("/etc/os-release")
+    if os_release.exists():
+        data: Dict[str, str] = {}
+        for line in os_release.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                data[k.strip()] = v.strip().strip('"')
+        pretty = data.get("PRETTY_NAME") or platform.platform()
+        is_fedora = "fedora" in (data.get("ID", "") + " " + data.get("ID_LIKE", "")).lower()
+        return pretty, is_fedora
+    return platform.platform(), False
+
+
+def detect_nvidia_gpu() -> Optional[GpuInfo]:
+    """Probe the first NVIDIA GPU via nvidia-smi without importing JAX."""
+    if shutil.which("nvidia-smi") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    first = proc.stdout.strip().splitlines()
+    if not first:
+        return None
+    parts = [p.strip() for p in first[0].split(",")]
+    if len(parts) < 3:
+        return None
+    try:
+        vram_mb = int(float(parts[1]))
+    except ValueError:
+        return None
+    return GpuInfo(name=parts[0], vram_mb=vram_mb, driver_version=parts[2])
+
+
+def auto_select_preset_name(gpu: Optional[GpuInfo]) -> str:
+    if gpu is None:
+        return "cpu-smoke"
+    if gpu.vram_mb <= 5120:
+        return "local-3050-4gb"
+    if gpu.vram_mb <= 10240:
+        return "local-3050-8gb"
+    if gpu.vram_mb <= 20480:
+        return "cloud-t4"
+    return "cloud-a100"
+
+
+def resolve_preset(requested: str, gpu: Optional[GpuInfo]) -> HardwarePreset:
+    if requested == "auto":
+        return PRESETS[auto_select_preset_name(gpu)]
+    return PRESETS[requested]
+
+
+def configure_xla_env(preset: HardwarePreset) -> Dict[str, str]:
+    """Apply XLA VRAM and cache settings strictly before importing JAX.
+
+    Respects any environment variables already set by the caller.
+    """
+    applied: Dict[str, str] = {}
+    if preset.preallocate is not None:
+        val = "true" if preset.preallocate else "false"
+        applied["XLA_PYTHON_CLIENT_PREALLOCATE"] = os.environ.setdefault(
+            "XLA_PYTHON_CLIENT_PREALLOCATE", val
+        )
+    if preset.mem_fraction is not None:
+        applied["XLA_PYTHON_CLIENT_MEM_FRACTION"] = os.environ.setdefault(
+            "XLA_PYTHON_CLIENT_MEM_FRACTION", f"{preset.mem_fraction:.2f}"
+        )
+    if preset.enable_disk_cache:
+        DEFAULT_JAX_CACHE.mkdir(parents=True, exist_ok=True)
+        applied["JAX_COMPILATION_CACHE_DIR"] = os.environ.setdefault(
+            "JAX_COMPILATION_CACHE_DIR", str(DEFAULT_JAX_CACHE)
+        )
+    return applied
+
+
+def default_checkpoint_path(preset: HardwarePreset, stage: str) -> Path:
+    suffix = "stage_a" if stage == "supine" else "stage_b"
+    return CHECKPOINT_ROOT / preset.scope / f"rocky_standup_{suffix}.pkl"
+
+
+def _parse_driver_major(driver_version: str) -> Optional[int]:
+    try:
+        return int(driver_version.split(".", 1)[0])
+    except ValueError:
+        return None
+
+
+def print_startup_banner(
+    preset: HardwarePreset,
+    requested_preset: str,
+    gpu: Optional[GpuInfo],
+    num_envs: int,
+    batch_size: int,
+    num_minibatches: int,
+    unroll_length: int,
+    timesteps: int,
+    out_path: Path,
+    stage: str,
+    torque_nm: float,
+    xla_env: Dict[str, str],
+) -> None:
+    os_name, _ = detect_os_summary()
+    gpu_str = (
+        f"{gpu.name} ({gpu.vram_mb} MB VRAM, driver {gpu.driver_version})"
+        if gpu is not None
+        else "None detected (CPU)"
+    )
+    print("=== Rocky Mk1 MJX Stand-Up Trainer ===")
+    print(f"  OS             : {os_name}")
+    print(f"  Preset         : {preset.name} (requested: {requested_preset}) [{preset.scope}]")
+    print(f"  GPU            : {gpu_str}")
+    print(f"  Stage / Torque : {stage} | {torque_nm:.2f} N·m")
+    print(
+        f"  Schedule       : timesteps={timesteps:,} | num_envs={num_envs} | "
+        f"batch_size={batch_size} | minibatches={num_minibatches} | unroll={unroll_length}"
+    )
+    if xla_env:
+        env_line = ", ".join(f"{k}={v}" for k, v in xla_env.items())
+        print(f"  XLA Env        : {env_line}")
+    else:
+        print("  XLA Env        : JAX defaults")
+    print(f"  Checkpoint Out : {out_path}")
+
+
+def run_preflight_check(requested_preset: str) -> int:
+    """Inspect OS, NVIDIA driver, VRAM, and optional JAX CUDA visibility."""
+    os_name, is_fedora = detect_os_summary()
+    gpu = detect_nvidia_gpu()
+    recommended = auto_select_preset_name(gpu)
+    effective = resolve_preset(requested_preset, gpu)
+    print("=== Rocky Mk1 GPU Preflight Check ===")
+    print(f"  Python         : {platform.python_version()}")
+    print(f"  OS             : {os_name}")
+    if gpu is not None:
+        print(f"  NVIDIA GPU     : {gpu.name}")
+        print(f"  VRAM           : {gpu.vram_mb} MB")
+        print(f"  Driver Version : {gpu.driver_version}")
+        major = _parse_driver_major(gpu.driver_version)
+        if major is not None and major < 525:
+            print(
+                "  WARNING        : Driver < 525 may be too old for jax[cuda12]. "
+                "Update your NVIDIA driver first."
+            )
+    else:
+        print("  NVIDIA GPU     : NOT DETECTED via nvidia-smi")
+        if is_fedora:
+            print(
+                "  Fedora Hint    : Enable RPM Fusion nonfree and install the driver:\n"
+                "                   sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda\n"
+                "                   Then reboot and re-run `nvidia-smi`."
+            )
+        else:
+            print(
+                "  Hint           : Ensure proprietary NVIDIA drivers and `nvidia-smi` "
+                "are installed (on Windows use WSL2; native Windows JAX is CPU-only)."
+            )
+
+    print(f"  Recommended    : --preset {recommended} ({PRESETS[recommended].description})")
+    print(f"  Selected       : --preset {effective.name} -> {default_checkpoint_path(effective, 'supine')}")
+
+    # Optional JAX probe (only if installed in current environment)
+    try:
+        configure_xla_env(effective)
+        import jax  # type: ignore
+
+        backend = jax.default_backend()
+        devices = jax.devices()
+        print(f"  JAX            : {jax.__version__} | backend={backend} | devices={devices}")
+        if effective.requires_gpu and backend != "gpu":
+            print(
+                "  WARNING        : JAX did not detect CUDA! Install the CUDA wheel inside your venv:\n"
+                '                   pip install -U "jax[cuda12]"'
+            )
+            return 1
+    except ImportError:
+        print(
+            "  JAX            : not installed in this Python environment\n"
+            "  Install Hint   : python3 -m venv .venv && source .venv/bin/activate && "
+            'pip install -U "jax[cuda12]" -r training/requirements.txt'
+        )
+    except Exception as exc:
+        print(f"  JAX WARNING    : failed to initialize JAX ({exc})")
+        return 1
+
+    print("Preflight complete.")
+    return 0
 
 
 def build_mjx_env(
@@ -321,14 +634,29 @@ def build_mjx_env(
     return RockyStandUpEnv()
 
 
-def train(args: argparse.Namespace) -> None:
+def train(
+    args: argparse.Namespace,
+    preset: HardwarePreset,
+    gpu: Optional[GpuInfo],
+    xla_env: Dict[str, str],
+) -> None:
     import jax
     from brax.training.agents.ppo import networks as ppo_networks
     from brax.training.agents.ppo import train as ppo
     import pickle
 
+    backend = jax.default_backend()
+    print(f"JAX backend: {backend} | devices: {jax.devices()}")
+    if preset.requires_gpu and backend != "gpu":
+        print(
+            "WARNING: Requested GPU preset "
+            f"'{preset.name}', but JAX initialized on '{backend}'. "
+            "Training will be VERY slow on CPU. "
+            'Install CUDA JAX via: pip install -U "jax[cuda12]" '
+            "and check `python3 training/train_mjx_standup.py --check-gpu`."
+        )
+
     meta = json.loads(args.meta.read_text(encoding="utf-8"))
-    print(f"JAX devices: {jax.devices()}")
     env = build_mjx_env(
         args.xml,
         meta,
@@ -343,31 +671,45 @@ def train(args: argparse.Namespace) -> None:
         value_hidden_layer_sizes=(128, 128),
     )
 
+    t_start = time.monotonic()
+
     def progress(num_steps: int, metrics: Dict[str, Any]) -> None:
+        elapsed = max(time.monotonic() - t_start, 1e-6)
+        sps = num_steps / elapsed
         r = metrics.get("eval/episode_reward", float("nan"))
         s = metrics.get("eval/episode_success", float("nan"))
-        print(f"step={num_steps:9d} | reward={r:8.2f} | success={s:.3f}")
+        print(f"step={num_steps:9d} | reward={r:8.2f} | success={s:.3f} | {sps:8.0f} steps/s")
 
-    make_inference_fn, params, metrics = ppo.train(
-        environment=env,
-        num_timesteps=args.timesteps,
-        num_evals=10,
-        reward_scaling=1.0,
-        episode_length=args.episode_len,
-        normalize_observations=True,
-        action_repeat=1,
-        unroll_length=16,
-        num_minibatches=32,
-        num_updates_per_batch=4,
-        discounting=0.985,
-        learning_rate=3e-4,
-        entropy_cost=1e-3,
-        num_envs=args.num_envs,
-        batch_size=args.batch_size,
-        network_factory=make_networks,
-        seed=args.seed,
-        progress_fn=progress,
-    )
+    try:
+        make_inference_fn, params, metrics = ppo.train(
+            environment=env,
+            num_timesteps=args.timesteps,
+            num_evals=10,
+            reward_scaling=1.0,
+            episode_length=args.episode_len,
+            normalize_observations=True,
+            action_repeat=1,
+            unroll_length=args.unroll_length,
+            num_minibatches=args.num_minibatches,
+            num_updates_per_batch=4,
+            discounting=0.985,
+            learning_rate=3e-4,
+            entropy_cost=1e-3,
+            num_envs=args.num_envs,
+            batch_size=args.batch_size,
+            network_factory=make_networks,
+            seed=args.seed,
+            progress_fn=progress,
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "out of memory" in msg or "resource_exhausted" in msg or "oom" in msg:
+            raise SystemExit(
+                f"CUDA out of memory under preset '{preset.name}' "
+                f"(num_envs={args.num_envs}, batch_size={args.batch_size}).\n"
+                "Retry with `--preset local-3050-4gb` or lower `--num-envs` / `--batch-size`."
+            ) from exc
+        raise
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("wb") as f:
@@ -376,9 +718,15 @@ def train(args: argparse.Namespace) -> None:
                 "params": params,
                 "meta": meta,
                 "stage": args.stage,
+                "preset": preset.name,
+                "scope": preset.scope,
                 "torque_cap_nm": args.torque_nm,
                 "hidden_dim": 64,
-                "metrics": {k: float(v) for k, v in metrics.items() if hasattr(v, "item") or isinstance(v, (int, float))},
+                "metrics": {
+                    k: float(v)
+                    for k, v in metrics.items()
+                    if hasattr(v, "item") or isinstance(v, (int, float))
+                },
             },
             f,
         )
@@ -386,20 +734,75 @@ def train(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Rocky Mk1 hybrid residual stand-up policy with MuJoCo MJX + Brax PPO")
+    preset_choices = ["auto", *PRESETS.keys()]
+    parser = argparse.ArgumentParser(
+        description="Train Rocky Mk1 hybrid residual stand-up policy (local Fedora RTX 3050 or cloud GPU)"
+    )
+    parser.add_argument("--preset", choices=preset_choices, default="auto")
+    parser.add_argument("--check-gpu", action="store_true", help="Inspect OS, NVIDIA driver, VRAM, and JAX CUDA status")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved config and exit without importing JAX/MuJoCo")
     parser.add_argument("--xml", type=Path, default=DEFAULT_XML)
     parser.add_argument("--meta", type=Path, default=DEFAULT_META)
     parser.add_argument("--stage", choices=["supine", "mixed"], default="supine")
     parser.add_argument("--torque-nm", type=float, default=0.90)
-    parser.add_argument("--timesteps", type=int, default=8_000_000)
-    parser.add_argument("--num-envs", type=int, default=2048)
-    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--timesteps", type=int, default=None)
+    parser.add_argument("--num-envs", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--num-minibatches", type=int, default=None)
+    parser.add_argument("--unroll-length", type=int, default=None)
     parser.add_argument("--episode-len", type=int, default=350, help="Policy steps (350 * 0.02s = 7.0s)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-dr", action="store_true")
-    parser.add_argument("--out", type=Path, default=REPO_ROOT / "training" / "checkpoints" / "rocky_standup_stage_a.pkl")
+    parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
-    train(args)
+
+    if args.check_gpu:
+        raise SystemExit(run_preflight_check(args.preset))
+
+    gpu = detect_nvidia_gpu()
+    preset = resolve_preset(args.preset, gpu)
+
+    # Apply preset defaults for any unset CLI overrides.
+    if args.timesteps is None:
+        args.timesteps = (
+            preset.default_timesteps_supine
+            if args.stage == "supine"
+            else preset.default_timesteps_mixed
+        )
+    if args.num_envs is None:
+        args.num_envs = preset.num_envs
+    if args.batch_size is None:
+        args.batch_size = preset.batch_size
+    if args.num_minibatches is None:
+        args.num_minibatches = preset.num_minibatches
+    if args.unroll_length is None:
+        args.unroll_length = preset.unroll_length
+    if args.out is None:
+        args.out = default_checkpoint_path(preset, args.stage)
+
+    # MUST run strictly before `import jax` inside `train()`.
+    xla_env = configure_xla_env(preset)
+
+    print_startup_banner(
+        preset=preset,
+        requested_preset=args.preset,
+        gpu=gpu,
+        num_envs=args.num_envs,
+        batch_size=args.batch_size,
+        num_minibatches=args.num_minibatches,
+        unroll_length=args.unroll_length,
+        timesteps=args.timesteps,
+        out_path=args.out,
+        stage=args.stage,
+        torque_nm=args.torque_nm,
+        xla_env=xla_env,
+    )
+
+    if args.dry_run:
+        print("Dry run complete (no training started).")
+        return
+
+    train(args, preset, gpu, xla_env)
 
 
 if __name__ == "__main__":

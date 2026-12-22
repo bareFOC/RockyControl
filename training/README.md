@@ -1,10 +1,25 @@
 # Rocky Mk1 Offline Training (MuJoCo + MJX)
 
-Non-Isaac offline RL pipeline using **MuJoCo + MJX (JAX)** and **Brax PPO** on cloud GPUs (Google Colab, Kaggle, or RunPod) to train a compact hybrid residual stand-up and balance policy deployed directly into `rk-control` (`no_std`, `f32`, RP2350 Cortex-M33F).
+Non-Isaac offline RL pipeline using **MuJoCo + MJX (JAX)** and **Brax PPO** to train a compact hybrid residual stand-up and balance policy deployed directly into `rk-control` (`no_std`, `f32`, RP2350 Cortex-M33F).
 
-## Quickstart
+One trainer (`training/train_mjx_standup.py`) supports both **local Fedora Linux NVIDIA GPUs (RTX 3050)** and **cloud GPUs (Colab, Kaggle, RunPod)** via `--preset`, while keeping local and cloud checkpoints completely separate.
 
-1. **Generate MJCF from URDF + robot profile (pure Python stdlib, no deps):**
+## Hardware Presets
+
+| Preset | Target Hardware | Envs | Batch | Minibatches | Unroll | Default Checkpoint Folder |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `cpu-smoke` | No GPU / sanity check | 4 | 4 | 2 | 8 | `training/checkpoints/local/` |
+| `local-3050-4gb` | RTX 3050 Laptop (4 GB) | 256 | 128 | 16 | 10 | `training/checkpoints/local/` |
+| `local-3050-8gb` | RTX 3050 Desktop (6–8 GB) | 512 | 256 | 16 | 12 | `training/checkpoints/local/` |
+| `cloud-t4` | Colab / Kaggle T4 (16 GB) | 2048 | 512 | 32 | 16 | `training/checkpoints/cloud/` |
+| `cloud-a100` | RunPod / L4 / A100 (24–80 GB) | 4096 | 1024 | 32 | 16 | `training/checkpoints/cloud/` |
+| `auto` | Auto-selected from VRAM | — | — | — | — | Matches detected preset |
+
+Local presets automatically disable JAX's default 75% upfront VRAM grab (`XLA_PYTHON_CLIENT_PREALLOCATE=false`) so your Fedora desktop stays responsive, cap VRAM (`0.75` for 4 GB, `0.80` for 6–8 GB), and enable an on-disk XLA compilation cache under `training/.jax_cache/`.
+
+## Common Prep (Any Machine)
+
+1. **Generate MJCF from URDF + robot profile (pure Python stdlib):**
    ```sh
    python3 training/convert_urdf_to_mjcf.py
    ```
@@ -15,21 +30,59 @@ Non-Isaac offline RL pipeline using **MuJoCo + MJX (JAX)** and **Brax PPO** on c
    # Analytic static lever-arm check (no MuJoCo required):
    python3 training/audit_torque.py --analytic
 
-   # Full rigid-body MuJoCo sweep (on Colab or local machine with mujoco):
+   # Full rigid-body MuJoCo sweep (once mujoco is installed):
    python3 training/audit_torque.py --caps 0.25 0.50 0.90 1.20
    ```
 
-3. **Train on a Cloud GPU (Colab / Kaggle / RunPod):**
-   Open `training/colab_train_rocky_mjx.ipynb`, select a GPU runtime (T4/L4/A100), and run cells 1–7 to execute Stage A (`supine`) and Stage B (`mixed` supine/prone/side + shoves).
+## Option A: Local Training on Fedora (NVIDIA RTX 3050)
 
-4. **Export weights to `rk-control` and verify parity:**
+1. **Verify your NVIDIA driver (`>= 525` recommended):**
    ```sh
-   python3 training/export_policy_to_rust.py \
-     --checkpoint training/checkpoints/rocky_standup_stage_b.pkl \
-     --out-rs crates/rk-control/src/residual_policy_weights.rs \
-     --parity-json training/parity_fixture.json
+   nvidia-smi
    ```
-   Then run `cargo test -p rk-control` to verify single-precision `f32` inference matches Python/JAX within `1e-5`.
+   If `nvidia-smi` is missing on Fedora, enable RPM Fusion nonfree and install the driver, then reboot:
+   ```sh
+   sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda
+   ```
+
+2. **Create a Python virtual environment and install CUDA JAX + MuJoCo:**
+   ```sh
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -U pip
+   pip install -U "jax[cuda12]" -r training/requirements.txt
+   ```
+
+3. **Run the GPU preflight check and dry-run:**
+   ```sh
+   python3 training/train_mjx_standup.py --check-gpu
+   python3 training/train_mjx_standup.py --preset auto --dry-run
+   ```
+
+4. **Train locally (outputs saved under `training/checkpoints/local/`):**
+   ```sh
+   # Stage A: supine -> stand + upright hold
+   python3 training/train_mjx_standup.py --preset auto --stage supine --torque-nm 0.90
+
+   # Stage B: mixed supine / prone / side + shoves
+   python3 training/train_mjx_standup.py --preset auto --stage mixed --torque-nm 0.90
+   ```
+   Use `--preset local-3050-4gb` if your RTX 3050 has 4 GB VRAM or if you hit an OOM error. Expect roughly 2–4x slower throughput on an RTX 3050 than on a cloud T4 (so local runs are great for fast checks, reward tuning, and Stage A; cloud GPUs excel at long Stage B sweeps).
+
+## Option B: Cloud GPU Training (Colab / Kaggle / RunPod)
+
+Open `training/colab_train_rocky_mjx.ipynb`, select a GPU runtime (T4/L4/A100), and run cells 1–7. Stage A and Stage B use `--preset cloud-t4` (switch to `cloud-a100` on L4/A100) and write independently to `training/checkpoints/cloud/`.
+
+## Exporting Weights to Firmware
+
+Export either a local or cloud checkpoint into `rk-control` and verify single-precision parity:
+```sh
+python3 training/export_policy_to_rust.py \
+  --checkpoint training/checkpoints/local/rocky_standup_stage_b.pkl \
+  --out-rs crates/rk-control/src/residual_policy_weights.rs \
+  --parity-json training/parity_fixture.json
+```
+Replace `local` with `cloud` for cloud-trained checkpoints, then run `cargo test -p rk-control` to verify Python/Rust `f32` parity within `1e-5`.
 
 ## Hardware Contract (1:1 Firmware Parity)
 - **Control tick**: 200 Hz (`5 ms`); **policy inference**: 50 Hz (every 4th tick, linear hold)
