@@ -219,7 +219,7 @@ impl RockyStudioApp {
             theme::section_heading(ui, "Virtual Robot Hand-Posing (Teach Mode)");
             theme::muted_caption(
                 ui,
-                "Move simulated physical limbs while Torque is OFF to verify Robot → GUI mirroring.",
+                "Move simulated physical limbs while Torque is OFF to verify Robot -> GUI mirroring.",
             );
 
             if let Some(faults) = self.transport.sim_faults_mut() {

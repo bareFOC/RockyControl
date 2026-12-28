@@ -26,6 +26,7 @@ fn android_main(app: AndroidApp) {
     let base_dir = app.internal_data_path();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
+        depth_buffer: 24,
         android_app: Some(app),
         ..Default::default()
     };

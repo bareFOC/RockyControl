@@ -15,7 +15,7 @@
 //!   (`Joints | Moves | Tune | Tele | Setup`) and overflow-safe responsive layout.
 
 use egui::{
-    Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    Align, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
     UiBuilder, Vec2, pos2, vec2,
 };
 use egui_plot::{Legend, Line, Plot, PlotPoints};
@@ -679,7 +679,12 @@ impl RockyStudioApp {
                             } else {
                                 theme::accent_primary()
                             },
-                            ["▲", "▼", "◄", "►"],
+                            [
+                                JoystickAxisIcon::Up,
+                                JoystickAxisIcon::Down,
+                                JoystickAxisIcon::Left,
+                                JoystickAxisIcon::Right,
+                            ],
                         );
                     });
 
@@ -789,7 +794,12 @@ impl RockyStudioApp {
                                 self.model.walk_cmd.vx,
                                 stick_resp.dragged() || drive_active,
                                 theme::accent_primary(),
-                                ["▲", "▼", "↺", "↻"],
+                                [
+                                    JoystickAxisIcon::Up,
+                                    JoystickAxisIcon::Down,
+                                    JoystickAxisIcon::RotateCcw,
+                                    JoystickAxisIcon::RotateCw,
+                                ],
                             );
                         });
 
@@ -1061,17 +1071,19 @@ impl RockyStudioApp {
                         .color(theme::ink_primary()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close_btn = egui::Button::new(
-                        RichText::new("✕")
-                            .strong()
-                            .size(13.5)
-                            .color(theme::ink_secondary()),
-                    )
-                    .fill(theme::bg_subtle())
-                    .stroke(Stroke::new(1.0, theme::border_hairline()))
-                    .min_size(Vec2::new(34.0, 32.0))
-                    .corner_radius(CornerRadius::same(7));
-                    if ui.add(close_btn).on_hover_text("Close Tools Drawer").clicked() {
+                    let close_btn = egui::Button::new("")
+                        .fill(theme::bg_subtle())
+                        .stroke(Stroke::new(1.0, theme::border_hairline()))
+                        .min_size(Vec2::new(34.0, 32.0))
+                        .corner_radius(CornerRadius::same(7));
+                    let close_resp = ui.add(close_btn).on_hover_text("Close Tools Drawer");
+                    theme::paint_close_x(
+                        ui.painter(),
+                        close_resp.rect.center(),
+                        12.0,
+                        theme::ink_secondary(),
+                    );
+                    if close_resp.clicked() {
                         self.active_tool = None;
                     }
                 });
@@ -1641,7 +1653,7 @@ impl RockyStudioApp {
             };
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("φ {phase_deg:5.0}°  ({phase_frac:.2})"))
+                    RichText::new(format!("Phase {phase_deg:5.0}°  ({phase_frac:.2})"))
                         .monospace()
                         .size(12.0)
                         .color(theme::ink_primary()),
@@ -1753,7 +1765,7 @@ impl RockyStudioApp {
             let cmd_vx = self.model.walk_cmd.vx;
             ui.label(
                 RichText::new(format!(
-                    "Cmd vx {:+.2} ({:+.2} m/s) → Ach {} m/s",
+                    "Cmd vx {:+.2} ({:+.2} m/s) -> Ach {} m/s",
                     cmd_vx,
                     cmd_vx * rk_proto::WALK_SPEED_SCALE_M_S,
                     world_ms(bal.world_vel_m_s[2]),
@@ -2167,6 +2179,16 @@ impl RockyStudioApp {
 ///
 /// `stick_x` (`-1..+1`) shifts the knob horizontally (`+1` = right);
 /// `stick_y` (`-1..+1`) shifts the knob vertically (`+1` = up).
+#[derive(Clone, Copy)]
+enum JoystickAxisIcon {
+    Up,
+    Down,
+    Left,
+    Right,
+    RotateCcw,
+    RotateCw,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_game_joystick(
     p: &egui::Painter,
@@ -2176,7 +2198,7 @@ fn paint_game_joystick(
     stick_y: f32,
     active: bool,
     accent: Color32,
-    axis_glyphs: [&str; 4],
+    axis_icons: [JoystickAxisIcon; 4],
 ) {
     // Outer bezel & recessed dish
     p.circle_filled(center, radius, theme::bg_subtle());
@@ -2215,19 +2237,34 @@ fn paint_game_joystick(
     );
     // Directional axis markers around perimeter: [top, bottom, left, right]
     let chev_r = radius - 9.0;
-    for (dir, sym) in [
-        (vec2(0.0, -chev_r), axis_glyphs[0]),
-        (vec2(0.0, chev_r), axis_glyphs[1]),
-        (vec2(-chev_r, 0.0), axis_glyphs[2]),
-        (vec2(chev_r, 0.0), axis_glyphs[3]),
+    for (dir, icon) in [
+        (vec2(0.0, -chev_r), axis_icons[0]),
+        (vec2(0.0, chev_r), axis_icons[1]),
+        (vec2(-chev_r, 0.0), axis_icons[2]),
+        (vec2(chev_r, 0.0), axis_icons[3]),
     ] {
-        p.text(
-            center + dir,
-            egui::Align2::CENTER_CENTER,
-            sym,
-            FontId::proportional(10.0),
-            theme::ink_muted(),
-        );
+        let icon_pos = center + dir;
+        let col = theme::ink_muted();
+        match icon {
+            JoystickAxisIcon::Up => {
+                theme::paint_triangle_arrow(p, icon_pos, 4.2, -std::f32::consts::FRAC_PI_2, col);
+            }
+            JoystickAxisIcon::Down => {
+                theme::paint_triangle_arrow(p, icon_pos, 4.2, std::f32::consts::FRAC_PI_2, col);
+            }
+            JoystickAxisIcon::Left => {
+                theme::paint_triangle_arrow(p, icon_pos, 4.2, std::f32::consts::PI, col);
+            }
+            JoystickAxisIcon::Right => {
+                theme::paint_triangle_arrow(p, icon_pos, 4.2, 0.0, col);
+            }
+            JoystickAxisIcon::RotateCcw => {
+                theme::paint_rotate_arrow(p, icon_pos, 4.6, false, col);
+            }
+            JoystickAxisIcon::RotateCw => {
+                theme::paint_rotate_arrow(p, icon_pos, 4.6, true, col);
+            }
+        }
     }
 
     let knob_pos = pos2(

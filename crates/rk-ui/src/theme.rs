@@ -435,3 +435,348 @@ pub fn segmented_button<'a>(
     .min_size(min_size)
     .corner_radius(CornerRadius::same(8))
 }
+
+// ---------------------------------------------------------------------------
+// Vector icon helpers (guaranteed crisp rendering with zero font dependency)
+// ---------------------------------------------------------------------------
+
+/// Draws a filled or hollow status dot centered at `center`.
+pub fn paint_dot(painter: &egui::Painter, center: egui::Pos2, radius: f32, filled: bool, color: Color32) {
+    if filled {
+        painter.circle_filled(center, radius, color);
+    } else {
+        painter.circle_stroke(center, radius, Stroke::new(1.4, color));
+    }
+}
+
+/// Draws a crisp checkmark centered at `center` within a square of side `size`.
+pub fn paint_check(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let s = size * 0.45;
+    let stroke = Stroke::new((size * 0.17).clamp(1.4, 2.4), color);
+    let p0 = egui::pos2(center.x - s * 0.85, center.y + s * 0.05);
+    let p1 = egui::pos2(center.x - s * 0.18, center.y + s * 0.72);
+    let p2 = egui::pos2(center.x + s * 0.90, center.y - s * 0.65);
+    painter.line_segment([p0, p1], stroke);
+    painter.line_segment([p1, p2], stroke);
+}
+
+/// Draws a crisp right-pointing arrow centered at `center` within width `size`.
+pub fn paint_arrow_right(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let half = size * 0.44;
+    let head = size * 0.28;
+    let stroke = Stroke::new((size * 0.14).clamp(1.2, 2.0), color);
+    let left = egui::pos2(center.x - half, center.y);
+    let right = egui::pos2(center.x + half, center.y);
+    painter.line_segment([left, right], stroke);
+    painter.line_segment([right, egui::pos2(right.x - head, center.y - head)], stroke);
+    painter.line_segment([right, egui::pos2(right.x - head, center.y + head)], stroke);
+}
+
+/// Draws a crisp close (`X`) icon centered at `center` within a square of side `size`.
+pub fn paint_close_x(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.36;
+    let stroke = Stroke::new((size * 0.15).clamp(1.3, 2.2), color);
+    painter.line_segment(
+        [egui::pos2(center.x - r, center.y - r), egui::pos2(center.x + r, center.y + r)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(center.x + r, center.y - r), egui::pos2(center.x - r, center.y + r)],
+        stroke,
+    );
+}
+
+/// Draws a solid directional triangle centered at `center`, pointing along `angle_rad`
+/// (`0` = right, `PI/2` = down, `PI` = left, `-PI/2` = up).
+pub fn paint_triangle_arrow(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    angle_rad: f32,
+    color: Color32,
+) {
+    let cos = angle_rad.cos();
+    let sin = angle_rad.sin();
+    let tip = egui::pos2(center.x + cos * radius, center.y + sin * radius);
+    let back_x = center.x - cos * radius * 0.72;
+    let back_y = center.y - sin * radius * 0.72;
+    let perp_x = -sin * radius * 0.76;
+    let perp_y = cos * radius * 0.76;
+    let bl = egui::pos2(back_x + perp_x, back_y + perp_y);
+    let br = egui::pos2(back_x - perp_x, back_y - perp_y);
+    painter.add(egui::Shape::convex_polygon(vec![tip, bl, br], color, Stroke::NONE));
+}
+
+/// Draws a compact circular rotation arrow (`cw = true` for clockwise, `false` for counter-clockwise).
+pub fn paint_rotate_arrow(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    cw: bool,
+    color: Color32,
+) {
+    let segments = 12usize;
+    let start = if cw { -std::f32::consts::FRAC_PI_2 - 0.5 } else { -std::f32::consts::FRAC_PI_2 + 0.5 };
+    let sweep = if cw { 4.3 } else { -4.3 };
+    let stroke = Stroke::new((radius * 0.28).clamp(1.2, 1.8), color);
+    let pts: Vec<egui::Pos2> = (0..=segments)
+        .map(|i| {
+            let t = i as f32 / segments as f32;
+            let a = start + sweep * t;
+            egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts.clone(), stroke));
+    if let Some(&tip) = pts.last() {
+        let end_angle = start + sweep;
+        let tangent = if cw {
+            end_angle + std::f32::consts::FRAC_PI_2
+        } else {
+            end_angle - std::f32::consts::FRAC_PI_2
+        };
+        paint_triangle_arrow(painter, tip, radius * 0.52, tangent, color);
+    }
+}
+
+/// Allocates a small square widget slot and lets `paint` draw a vector icon inside it.
+pub fn inline_icon(ui: &mut egui::Ui, size: f32, paint: impl FnOnce(&egui::Painter, egui::Pos2)) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    paint(ui.painter(), rect.center());
+}
+
+/// Draws a crisp vector icon representing `ThemePreference`:
+/// - `System`: half-filled circle (auto day/night contrast)
+/// - `Dark`: crescent moon (using `bg_cutout` to carve the inner arc)
+/// - `Light`: sun with 8 rays
+pub fn paint_theme_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    pref: ThemePreference,
+    color: Color32,
+    bg_cutout: Color32,
+) {
+    let r = size * 0.34;
+    match pref {
+        ThemePreference::System => {
+            let stroke = Stroke::new((size * 0.10).clamp(1.2, 1.8), color);
+            let segments = 16usize;
+            let pts: Vec<egui::Pos2> = (0..=segments)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::PI * (i as f32 / segments as f32);
+                    egui::pos2(center.x + a.cos() * r, center.y + a.sin() * r)
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            painter.circle_stroke(center, r, stroke);
+        }
+        ThemePreference::Dark => {
+            let moon_r = r * 1.05;
+            painter.circle_filled(center, moon_r, color);
+            painter.circle_filled(
+                egui::pos2(center.x + moon_r * 0.48, center.y - moon_r * 0.32),
+                moon_r * 0.86,
+                bg_cutout,
+            );
+        }
+        ThemePreference::Light => {
+            let core_r = r * 0.56;
+            painter.circle_filled(center, core_r, color);
+            let inner = r * 0.88;
+            let outer = r * 1.32;
+            let stroke = Stroke::new((size * 0.095).clamp(1.2, 1.7), color);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([center + dir * inner, center + dir * outer], stroke);
+            }
+        }
+    }
+}
+
+/// Draws a crisp fullscreen enter/exit icon using 4 corner brackets.
+pub fn paint_fullscreen_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    is_fullscreen: bool,
+    color: Color32,
+) {
+    let r = size * 0.36;
+    let arm = r * 0.62;
+    let stroke = Stroke::new((size * 0.10).clamp(1.3, 1.8), color);
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        if !is_fullscreen {
+            let corner = egui::pos2(center.x + sx * r, center.y + sy * r);
+            painter.line_segment([corner, egui::pos2(corner.x - sx * arm, corner.y)], stroke);
+            painter.line_segment([corner, egui::pos2(corner.x, corner.y - sy * arm)], stroke);
+        } else {
+            let inner = egui::pos2(center.x + sx * r * 0.42, center.y + sy * r * 0.42);
+            painter.line_segment([inner, egui::pos2(inner.x + sx * arm * 0.9, inner.y)], stroke);
+            painter.line_segment([inner, egui::pos2(inner.x, inner.y + sy * arm * 0.9)], stroke);
+        }
+    }
+}
+
+/// Draws a crisp house icon for Home navigation.
+pub fn paint_home_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.40;
+    let stroke = Stroke::new((size * 0.105).clamp(1.2, 1.7), color);
+    let apex = egui::pos2(center.x, center.y - r * 0.88);
+    let roof_l = egui::pos2(center.x - r, center.y - r * 0.04);
+    let roof_r = egui::pos2(center.x + r, center.y - r * 0.04);
+    painter.line_segment([roof_l, apex], stroke);
+    painter.line_segment([apex, roof_r], stroke);
+    let wall_l = egui::pos2(center.x - r * 0.72, center.y - r * 0.16);
+    let wall_r = egui::pos2(center.x + r * 0.72, center.y - r * 0.16);
+    let base_l = egui::pos2(center.x - r * 0.72, center.y + r * 0.85);
+    let base_r = egui::pos2(center.x + r * 0.72, center.y + r * 0.85);
+    painter.line_segment([wall_l, base_l], stroke);
+    painter.line_segment([wall_r, base_r], stroke);
+    painter.line_segment([base_l, base_r], stroke);
+}
+
+/// Draws a crisp training/trend-line chart icon for Train navigation.
+pub fn paint_train_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.40;
+    let stroke = Stroke::new((size * 0.11).clamp(1.2, 1.8), color);
+    let pts = vec![
+        egui::pos2(center.x - r, center.y + r * 0.55),
+        egui::pos2(center.x - r * 0.30, center.y - r * 0.05),
+        egui::pos2(center.x + r * 0.18, center.y + r * 0.25),
+        egui::pos2(center.x + r, center.y - r * 0.62),
+    ];
+    painter.add(egui::Shape::line(pts, stroke));
+    // Small tip dot at peak
+    painter.circle_filled(egui::pos2(center.x + r, center.y - r * 0.62), (size * 0.11).max(1.4), color);
+}
+
+/// Draws a crisp dual-slider icon representing Teach / hand-posing control.
+pub fn paint_teach_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.40;
+    let stroke = Stroke::new((size * 0.10).clamp(1.2, 1.6), color);
+    let y_top = center.y - r * 0.44;
+    let y_bot = center.y + r * 0.44;
+    painter.line_segment([egui::pos2(center.x - r, y_top), egui::pos2(center.x + r, y_top)], stroke);
+    painter.line_segment([egui::pos2(center.x - r, y_bot), egui::pos2(center.x + r, y_bot)], stroke);
+    painter.circle_filled(egui::pos2(center.x - r * 0.25, y_top), (size * 0.16).max(2.0), color);
+    painter.circle_filled(egui::pos2(center.x + r * 0.32, y_bot), (size * 0.16).max(2.0), color);
+}
+
+/// Draws a crisp forward play-triangle icon representing Drive mode.
+pub fn paint_drive_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    paint_triangle_arrow(painter, egui::pos2(center.x + size * 0.04, center.y), size * 0.40, 0.0, color);
+}
+
+/// Draws a crisp 3-bar/settings icon representing Tools drawer.
+pub fn paint_tools_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.38;
+    let stroke = Stroke::new((size * 0.115).clamp(1.2, 1.8), color);
+    for dy in [-r * 0.65, 0.0, r * 0.65] {
+        painter.line_segment([egui::pos2(center.x - r, center.y + dy), egui::pos2(center.x + r, center.y + dy)], stroke);
+    }
+}
+
+/// Draws a crisp eye icon representing Follow Agent observation mode.
+pub fn paint_eye_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let rx = size * 0.44;
+    let ry = size * 0.28;
+    let stroke = Stroke::new((size * 0.10).clamp(1.2, 1.7), color);
+    let top: Vec<egui::Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let x = -rx + 2.0 * rx * t;
+            let y = -ry * (std::f32::consts::PI * t).sin();
+            egui::pos2(center.x + x, center.y + y)
+        })
+        .collect();
+    let bot: Vec<egui::Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let x = -rx + 2.0 * rx * t;
+            let y = ry * (std::f32::consts::PI * t).sin();
+            egui::pos2(center.x + x, center.y + y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(top, stroke));
+    painter.add(egui::Shape::line(bot, stroke));
+    painter.circle_filled(center, (size * 0.15).max(1.8), color);
+}
+
+/// Draws a crisp connected-nodes icon representing MCP Agent link.
+pub fn paint_mcp_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.36;
+    let stroke = Stroke::new((size * 0.095).clamp(1.1, 1.6), color);
+    let p_top = egui::pos2(center.x, center.y - r * 0.85);
+    let p_bl = egui::pos2(center.x - r * 0.85, center.y + r * 0.65);
+    let p_br = egui::pos2(center.x + r * 0.85, center.y + r * 0.65);
+    painter.line_segment([p_top, p_bl], stroke);
+    painter.line_segment([p_top, p_br], stroke);
+    painter.line_segment([p_bl, p_br], stroke);
+    let nr = (size * 0.14).max(1.8);
+    painter.circle_filled(p_top, nr, color);
+    painter.circle_filled(p_bl, nr, color);
+    painter.circle_filled(p_br, nr, color);
+}
+
+/// Draws a crisp solid stop square icon for E-STOP.
+pub fn paint_stop_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.34;
+    painter.rect_filled(
+        egui::Rect::from_center_size(center, Vec2::splat(r * 2.0)),
+        CornerRadius::same(2),
+        color,
+    );
+}
+
+/// Draws a button with a crisp left-aligned vector icon and label text, sized cleanly
+/// so the icon and text never overlap at any DPI or width.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    text_color: Color32,
+    fill: Color32,
+    stroke: Stroke,
+    min_size: Vec2,
+    corner_radius: CornerRadius,
+    font_size: f32,
+    icon_size: f32,
+    paint_icon: impl FnOnce(&egui::Painter, egui::Pos2, f32, Color32),
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(font_size),
+        text_color,
+    );
+    let gap = 5.0;
+    let pad_x = 10.0;
+    let content_w = icon_size + gap + galley.size().x;
+    let desired = Vec2::new((content_w + pad_x * 2.0).max(min_size.x), min_size.y);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let mut draw_fill = fill;
+        if resp.hovered() && ui.is_enabled() {
+            if fill == Color32::TRANSPARENT {
+                draw_fill = bg_recessed();
+            } else {
+                draw_fill = fill.gamma_multiply(1.06);
+            }
+        }
+        ui.painter().rect(rect, corner_radius, draw_fill, stroke, egui::StrokeKind::Inside);
+
+        let start_x = rect.center().x - content_w * 0.5;
+        let icon_center = egui::pos2(start_x + icon_size * 0.5, rect.center().y);
+        paint_icon(ui.painter(), icon_center, icon_size, text_color);
+
+        let text_pos = egui::pos2(
+            start_x + icon_size + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    resp
+}

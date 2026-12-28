@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2};
-use egui_plot::{Line, Plot, PlotPoints};
+use egui_plot::{Legend, Line, Plot, PlotPoints};
 use rk_proto::ControlMode;
 use serde_json::{Value, json};
 
@@ -136,24 +136,24 @@ pub enum BridgeConnState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrainBackend {
     #[default]
-    Local,
     Colab,
+    Local,
 }
 
 impl TrainBackend {
-    pub const ALL: [Self; 2] = [Self::Local, Self::Colab];
+    pub const ALL: [Self; 2] = [Self::Colab, Self::Local];
 
     pub const fn wire_name(self) -> &'static str {
         match self {
-            Self::Local => "local",
             Self::Colab => "colab",
+            Self::Local => "local",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Local => "Local",
             Self::Colab => "Colab",
+            Self::Local => "Local Fedora GPU (Fallback)",
         }
     }
 }
@@ -237,6 +237,8 @@ pub struct TrainMetricPoint {
     pub success: f32,
     pub steps_per_sec: f32,
     pub elapsed_s: f32,
+    pub com_z: Option<f32>,
+    pub upright: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -280,7 +282,7 @@ pub struct TrainConfigForm {
 impl Default for TrainConfigForm {
     fn default() -> Self {
         Self {
-            backend: TrainBackend::Local,
+            backend: TrainBackend::Colab,
             colab_session: "rocky-train".to_string(),
             colab_accelerator: ColabAccelerator::T4,
             preset: TrainPreset::Auto,
@@ -310,6 +312,7 @@ pub struct BridgeStatusUpdate {
     pub exit_code: Option<i64>,
     pub error_message: Option<String>,
     pub active_preset: Option<String>,
+    pub active_stage: Option<String>,
     pub active_out_path: Option<String>,
     pub metrics: Vec<TrainMetricPoint>,
     pub logs: Vec<String>,
@@ -327,6 +330,7 @@ pub struct TrainUiState {
     pub exit_code: Option<i64>,
     pub error_message: Option<String>,
     pub active_preset: Option<String>,
+    pub active_stage: Option<String>,
     pub active_out_path: Option<String>,
     pub metrics: Vec<TrainMetricPoint>,
     pub logs: VecDeque<String>,
@@ -362,6 +366,7 @@ impl Default for TrainUiState {
             exit_code: None,
             error_message: None,
             active_preset: None,
+            active_stage: None,
             active_out_path: None,
             metrics: Vec::with_capacity(MAX_UI_METRICS),
             logs: VecDeque::with_capacity(MAX_UI_LOGS),
@@ -720,6 +725,12 @@ pub fn parse_bridge_status(raw: &str) -> Result<BridgeStatusUpdate, String> {
                         steps_per_sec: m.get("steps_per_sec").and_then(Value::as_f64).unwrap_or(0.0)
                             as f32,
                         elapsed_s: m.get("elapsed_s").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                        com_z: m.get("com_z").and_then(Value::as_f64).map(|x| x as f32),
+                        upright: m
+                            .get("upright")
+                            .or_else(|| m.get("up"))
+                            .and_then(Value::as_f64)
+                            .map(|x| x as f32),
                     })
                 })
                 .collect()
@@ -752,6 +763,10 @@ pub fn parse_bridge_status(raw: &str) -> Result<BridgeStatusUpdate, String> {
             .and_then(|c| c.get("preset"))
             .and_then(Value::as_str)
             .map(ToString::to_string),
+        active_stage: cfg
+            .and_then(|c| c.get("stage"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
         active_out_path: cfg
             .and_then(|c| c.get("out_path"))
             .and_then(Value::as_str)
@@ -764,6 +779,15 @@ pub fn parse_bridge_status(raw: &str) -> Result<BridgeStatusUpdate, String> {
             .unwrap_or(false),
         audit_report: v.get("audit_report").and_then(parse_audit_value),
     })
+}
+
+#[cfg(test)]
+fn parse_optional_metric_field(line: &str, key: &str) -> Option<f32> {
+    let raw = line.split(key).nth(1)?.split('|').next()?.trim();
+    if raw.eq_ignore_ascii_case("nan") {
+        return None;
+    }
+    raw.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 /// Parses a single stdout progress line emitted by `training/train_mjx_standup.py`.
@@ -791,13 +815,104 @@ pub fn parse_progress_line(line: &str) -> Option<TrainMetricPoint> {
         .and_then(|prefix| prefix.rsplit('|').next())
         .and_then(|tok| tok.trim().parse::<f32>().ok())
         .unwrap_or(0.0);
+    let com_z = parse_optional_metric_field(line, "com_z=");
+    let upright = parse_optional_metric_field(line, "up=")
+        .or_else(|| parse_optional_metric_field(line, "upright="));
     Some(TrainMetricPoint {
         step,
         reward,
         success,
         steps_per_sec: sps,
         elapsed_s: 0.0,
+        com_z,
+        upright,
     })
+}
+
+const CURRICULUM_STAGES: [&str; 4] = ["Squat", "Seated (-45°)", "Supine (-90°)", "Mixed + Shoves"];
+
+pub(crate) fn curriculum_stage_index(active_stage: Option<&str>, fallback: TrainStage) -> usize {
+    if let Some(raw) = active_stage {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.contains("squat") {
+            return 0;
+        } else if norm.contains("seat") || norm.contains("45") {
+            return 1;
+        } else if norm.contains("supine") || norm.contains("90") {
+            return 2;
+        } else if norm.contains("mix") || norm.contains("shove") {
+            return 3;
+        }
+    }
+    match fallback {
+        TrainStage::Supine => 2,
+        TrainStage::Mixed => 3,
+    }
+}
+
+fn format_elapsed(seconds: f32) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn format_step_compact(step: u64) -> String {
+    if step >= 1_000_000 {
+        format!("{:.2}M", step as f64 / 1_000_000.0)
+    } else if step >= 1_000 {
+        format!("{:.1}k", step as f64 / 1_000.0)
+    } else {
+        step.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogLineKind {
+    Error,
+    Checkpoint,
+    Metric,
+    Normal,
+}
+
+pub(crate) fn classify_log_line(line: &str) -> LogLineKind {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("traceback")
+        || lower.contains("exception")
+        || lower.contains("error:")
+        || lower.contains("fatal")
+        || lower.contains("[error]")
+        || lower.contains("failed")
+    {
+        LogLineKind::Error
+    } else if line.contains("Saved checkpoint") || line.contains("Downloaded") {
+        LogLineKind::Checkpoint
+    } else if line.contains("step=") {
+        LogLineKind::Metric
+    } else {
+        LogLineKind::Normal
+    }
+}
+
+fn first_active_colab_stop_target(health: Option<&BridgeHealth>) -> Option<String> {
+    let cs = health?.colab.as_ref()?;
+    let session = cs.sessions.first()?;
+    let id = if session.orphaned {
+        session.endpoint.clone()
+    } else {
+        session
+            .name
+            .clone()
+            .unwrap_or_else(|| session.endpoint.clone())
+    };
+    if id.is_empty() { None } else { Some(id) }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1195,6 +1310,7 @@ impl RockyStudioApp {
                 self.train.exit_code = st.exit_code;
                 self.train.error_message = st.error_message;
                 self.train.active_preset = st.active_preset;
+                self.train.active_stage = st.active_stage;
                 self.train.active_out_path = st.active_out_path;
                 self.train.metrics = st.metrics;
                 self.train.logs.clear();
@@ -1570,8 +1686,8 @@ impl RockyStudioApp {
     }
 
     pub(crate) fn render_train_screen(&mut self, ui: &mut egui::Ui) {
-        let wide = ui.available_width() >= 920.0;
-        let pad = if wide { 18.0 } else { 10.0 };
+        let wide = ui.available_width() >= 900.0;
+        let pad = if wide { 16.0 } else { 10.0 };
         ScrollArea::vertical()
             .id_salt("train_screen_scroll")
             .auto_shrink([false, false])
@@ -1579,171 +1695,712 @@ impl RockyStudioApp {
                 egui::Frame::new()
                     .inner_margin(Margin::same(pad as i8))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 12.0;
-                        self.render_train_header(ui);
+                        ui.spacing_mut().item_spacing.y = 10.0;
 
-                        if wide {
-                            ui.columns(2, |cols| {
-                                cols[0].spacing_mut().item_spacing.y = 12.0;
-                                cols[1].spacing_mut().item_spacing.y = 12.0;
-                                self.render_train_config_card(&mut cols[0]);
-                                self.render_torque_audit_card(&mut cols[0]);
-                                self.render_cli_commands_card(&mut cols[0]);
-
-                                self.render_live_progress_card(&mut cols[1]);
-                                self.render_runtime_policy_card(&mut cols[1]);
-                            });
-                        } else {
-                            self.render_runtime_policy_card(ui);
-                            self.render_train_config_card(ui);
-                            self.render_live_progress_card(ui);
-                            self.render_torque_audit_card(ui);
-                            self.render_cli_commands_card(ui);
-                        }
+                        self.render_status_safety_bar(ui);
+                        self.render_curriculum_stepper(ui);
+                        self.render_kpi_and_hero_plots(ui, wide);
+                        self.render_log_tail_card(ui);
+                        self.render_advanced_manual_fallback(ui, wide);
                     });
             });
     }
 
-    fn render_train_header(&mut self, ui: &mut egui::Ui) {
+    fn render_status_safety_bar(&mut self, ui: &mut egui::Ui) {
+        let bridge_ok = self.train.conn_state == BridgeConnState::Connected;
+        let is_running = self.train.job_state == "running";
+        let colab_status = self.train.health.as_ref().and_then(|h| h.colab.clone());
+        let active_colab_stop = first_active_colab_stop_target(self.train.health.as_ref());
+        let has_orphan = colab_status
+            .as_ref()
+            .is_some_and(|cs| cs.sessions.iter().any(|s| s.orphaned));
+        let colab_hw = colab_status
+            .as_ref()
+            .and_then(|cs| cs.sessions.first())
+            .map(|s| s.hardware.as_str())
+            .unwrap_or_else(|| self.train.config.colab_accelerator.wire_name());
+        let colab_has_session = active_colab_stop.is_some();
+
+        let mut stop_run_clicked = false;
+        let mut stop_colab_target: Option<String> = None;
+        let mut refresh_clicked = false;
+
         theme::card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label(
-                    RichText::new("TRAINING WORKBENCH")
-                        .strong()
-                        .size(15.0)
-                        .color(theme::ink_primary()),
-                );
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
-                let (conn_txt, conn_fg, conn_bg) = match self.train.conn_state {
-                    BridgeConnState::Connected => (
-                        "BRIDGE CONNECTED",
+                // Colab GPU pill
+                let (gpu_label, gpu_fg, gpu_bg) = if !bridge_ok {
+                    if self.train.conn_state == BridgeConnState::Connecting {
+                        (
+                            "Colab · Connecting".to_string(),
+                            theme::accent_drive_ink(),
+                            theme::accent_drive_soft(),
+                        )
+                    } else {
+                        (
+                            "Colab · Offline".to_string(),
+                            theme::ink_secondary(),
+                            theme::bg_subtle(),
+                        )
+                    }
+                } else if is_running && self.train.config.backend == TrainBackend::Colab {
+                    (
+                        format!("Colab · {colab_hw} · Running"),
+                        theme::accent_combo(),
+                        theme::accent_combo_soft(),
+                    )
+                } else if colab_has_session {
+                    (
+                        format!("Colab · {colab_hw} · Idle"),
                         theme::accent_nominal(),
                         theme::accent_nominal_soft(),
-                    ),
-                    BridgeConnState::Connecting => (
-                        "CONNECTING",
-                        theme::accent_drive_ink(),
-                        theme::accent_drive_soft(),
-                    ),
-                    BridgeConnState::Offline => (
-                        "BRIDGE OFFLINE",
+                    )
+                } else if self.train.config.backend == TrainBackend::Local {
+                    (
+                        "Local Fedora GPU (Fallback)".to_string(),
+                        theme::accent_primary(),
+                        theme::accent_primary_soft(),
+                    )
+                } else {
+                    (
+                        "Colab · No Active Session".to_string(),
                         theme::ink_secondary(),
                         theme::bg_subtle(),
-                    ),
+                    )
                 };
-                egui::Frame::new()
-                    .fill(conn_bg)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(conn_txt).monospace().strong().size(11.0).color(conn_fg));
-                    });
+                Self::render_status_pill(ui, &gpu_label, gpu_fg, gpu_bg);
 
-                let (job_txt, job_col) = match self.train.job_state.as_str() {
-                    "running" => ("RUNNING", theme::accent_drive()),
-                    "succeeded" => ("DONE", theme::accent_nominal()),
-                    "failed" => ("FAILED", theme::accent_danger()),
-                    "stopped" => ("STOPPED", theme::ink_secondary()),
-                    _ => ("IDLE", theme::ink_muted()),
+                if let Some(cs) = &colab_status {
+                    if let Some(email) = &cs.auth_email {
+                        ui.label(
+                            RichText::new(email)
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::ink_muted()),
+                        );
+                    }
+                    if let Some(u) = &cs.usage {
+                        if u.rate_per_hr > 0.0 || u.balance > 0.0 {
+                            ui.label(
+                                RichText::new(format!("{:.1} CU · {:.2}/hr", u.balance, u.rate_per_hr))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::ink_muted()),
+                            );
+                        }
+                    }
+                }
+
+                if has_orphan {
+                    Self::render_status_pill(
+                        ui,
+                        "ORPHAN GPU",
+                        theme::accent_drive_ink(),
+                        theme::accent_drive_soft(),
+                    );
+                }
+
+                // Job state pill + elapsed time
+                let (job_label, job_fg, job_bg) = match self.train.job_state.as_str() {
+                    "running" => ("Running", theme::accent_drive_ink(), theme::accent_drive_soft()),
+                    "succeeded" => ("Succeeded", theme::accent_nominal(), theme::accent_nominal_soft()),
+                    "failed" => ("Failed", theme::accent_danger_ink(), theme::accent_danger_soft()),
+                    "stopped" => ("Stopped", theme::ink_secondary(), theme::bg_subtle()),
+                    _ => ("Idle", theme::ink_muted(), theme::bg_subtle()),
                 };
-                ui.label(
-                    RichText::new(format!("JOB: {job_txt}"))
-                        .monospace()
-                        .strong()
-                        .size(11.5)
-                        .color(job_col),
-                );
+                Self::render_status_pill(ui, job_label, job_fg, job_bg);
 
+                if self.train.elapsed_s > 0.0 || is_running {
+                    ui.label(
+                        RichText::new(format_elapsed(self.train.elapsed_s))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::ink_secondary()),
+                    );
+                }
+
+                // Following agent badge
+                if self.mcp.follow_agent {
+                    Self::render_status_pill(
+                        ui,
+                        "Following agent",
+                        theme::accent_combo(),
+                        theme::accent_combo_soft(),
+                    );
+                }
+
+                // Operator safety buttons (right-aligned)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn_lbl = if self.train.conn_state == BridgeConnState::Connected {
-                        "Refresh"
-                    } else {
-                        "Connect Bridge"
-                    };
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(btn_lbl).strong().size(12.0).color(Color32::WHITE),
-                            )
-                            .fill(theme::accent_combo())
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(112.0, 28.0)),
+                            egui::Button::new(RichText::new("Refresh").strong().size(11.5))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(72.0, 26.0)),
                         )
                         .clicked()
                     {
-                        self.trigger_bridge_connect(ui.ctx());
+                        refresh_clicked = true;
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.train.bridge_url)
-                            .desired_width(205.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
+
+                    if let Some(target) = &active_colab_stop {
+                        if ui
+                            .add_enabled(
+                                bridge_ok,
+                                egui::Button::new(
+                                    RichText::new("Stop Colab GPU")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::accent_danger_ink()),
+                                )
+                                .fill(theme::accent_danger_soft())
+                                .stroke(Stroke::new(1.0, theme::accent_danger()))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(112.0, 26.0)),
+                            )
+                            .on_hover_text(format!("Terminate Colab runtime '{target}' to stop GPU billing"))
+                            .clicked()
+                        {
+                            stop_colab_target = Some(target.clone());
+                        }
+                    }
+
+                    if is_running {
+                        if ui
+                            .add_enabled(
+                                bridge_ok,
+                                egui::Button::new(
+                                    RichText::new("Stop Run")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme::accent_danger())
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(82.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            stop_run_clicked = true;
+                        }
+                    }
                 });
             });
-
-            ui.add_space(4.0);
-            if let Some(h) = &self.train.health {
-                let gpu_txt = match &h.gpu {
-                    Some(g) => format!(
-                        "{} · {} MB VRAM · Driver {}",
-                        g.name, g.vram_mb, g.driver_version
-                    ),
-                    None => "No NVIDIA GPU detected (CPU fallback)".to_string(),
-                };
-                let jax_txt = if !h.jax_installed {
-                    "JAX not installed".to_string()
-                } else {
-                    match h.jax_backend.as_deref() {
-                        Some("gpu") => "CUDA OK".to_string(),
-                        Some(other) => format!("JAX: {other}"),
-                        None => "JAX unknown".to_string(),
-                    }
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{}  ·  {}  ·  {}  ·  Recommended: {}",
-                        h.os, gpu_txt, jax_txt, h.recommended_preset
-                    ))
-                    .monospace()
-                    .size(11.5)
-                    .color(theme::ink_secondary()),
-                );
-            } else {
-                theme::muted_caption(
-                    ui,
-                    "Offline mode active: live analytic torque audit, presets, CLI commands, and runtime policy gate work without a bridge. Run `training/training_bridge.py` on Fedora for live GPU launch & charts.",
-                );
-            }
 
             if self.mcp.follow_agent {
                 if let Some(action) = &self.mcp.last_agent_action {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("Following agent: {action}"))
+                        RichText::new(format!("Agent: {action}"))
                             .monospace()
                             .size(11.0)
                             .color(theme::accent_combo()),
                     );
                 }
             }
+
             if let Some(err) = &self.train.last_error {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(err)
                         .monospace()
-                        .size(11.5)
+                        .size(11.0)
                         .color(theme::accent_danger()),
                 );
             } else if let Some(msg) = &self.train.notice_text {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(msg)
-                        .size(11.5)
+                        .size(11.0)
                         .color(theme::accent_nominal()),
                 );
             }
+        });
+
+        if refresh_clicked {
+            self.trigger_bridge_connect(ui.ctx());
+        }
+        if stop_run_clicked {
+            self.trigger_stop_training(ui.ctx());
+        }
+        if let Some(target) = stop_colab_target {
+            self.trigger_colab_session_stop(target, ui.ctx());
+        }
+    }
+
+    fn render_status_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
+        egui::Frame::new()
+            .fill(bg)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(label)
+                        .monospace()
+                        .strong()
+                        .size(11.0)
+                        .color(fg),
+                );
+            });
+    }
+
+    fn render_curriculum_stepper(&self, ui: &mut egui::Ui) {
+        let active_idx =
+            curriculum_stage_index(self.train.active_stage.as_deref(), self.train.config.stage);
+        let stage_source = self
+            .train
+            .active_stage
+            .as_deref()
+            .map(|s| format!("active: {s}"))
+            .unwrap_or_else(|| "configured".to_string());
+
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new("CURRICULUM")
+                        .strong()
+                        .size(10.5)
+                        .color(theme::ink_muted()),
+                );
+                ui.add_space(4.0);
+                for (idx, name) in CURRICULUM_STAGES.iter().enumerate() {
+                    let (fg, bg, border) = if idx < active_idx {
+                        (
+                            theme::accent_nominal(),
+                            theme::accent_nominal_soft(),
+                            Stroke::new(1.0, theme::accent_nominal()),
+                        )
+                    } else if idx == active_idx {
+                        (
+                            Color32::WHITE,
+                            theme::accent_combo(),
+                            Stroke::NONE,
+                        )
+                    } else {
+                        (
+                            theme::ink_muted(),
+                            theme::bg_subtle(),
+                            Stroke::new(1.0, theme::border_hairline()),
+                        )
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(border)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if idx < active_idx {
+                                    theme::inline_icon(ui, 11.0, |p, c| {
+                                        theme::paint_check(p, c, 10.0, fg);
+                                    });
+                                } else if idx == active_idx {
+                                    theme::inline_icon(ui, 10.0, |p, c| {
+                                        theme::paint_dot(p, c, 3.2, true, fg);
+                                    });
+                                }
+                                ui.label(
+                                    RichText::new(*name)
+                                        .strong()
+                                        .size(11.5)
+                                        .color(fg),
+                                );
+                            });
+                        });
+                    if idx + 1 < CURRICULUM_STAGES.len() {
+                        let arrow_col = if idx < active_idx {
+                            theme::accent_nominal()
+                        } else {
+                            theme::ink_muted()
+                        };
+                        theme::inline_icon(ui, 14.0, |p, c| {
+                            theme::paint_arrow_right(p, c, 12.0, arrow_col);
+                        });
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(stage_source)
+                            .monospace()
+                            .size(10.5)
+                            .color(theme::ink_muted()),
+                    );
+                });
+            });
+        });
+    }
+
+    fn render_kpi_and_hero_plots(&self, ui: &mut egui::Ui, wide: bool) {
+        let latest = self.train.metrics.last();
+        let step_str = latest
+            .map(|m| format_step_compact(m.step))
+            .unwrap_or_else(|| "0".to_string());
+        let step_exact = latest
+            .map(|m| format!("{} steps", m.step))
+            .unwrap_or_else(|| "waiting".to_string());
+        let reward_str = latest
+            .map(|m| format!("{:.2}", m.reward))
+            .unwrap_or_else(|| "--".to_string());
+        let succ_str = latest
+            .map(|m| format!("{:.1}%", m.success * 100.0))
+            .unwrap_or_else(|| "--".to_string());
+        let com_z_str = latest
+            .and_then(|m| m.com_z)
+            .map(|v| format!("{v:.3} m"))
+            .unwrap_or_else(|| "--".to_string());
+        let up_str = latest
+            .and_then(|m| m.upright)
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or_else(|| "--".to_string());
+        let sps_str = latest
+            .map(|m| format!("{:.0}", m.steps_per_sec))
+            .unwrap_or_else(|| "--".to_string());
+
+        let plot_height = (ui.ctx().content_rect().height() * 0.36).clamp(190.0, 320.0);
+
+        theme::card_frame().show(ui, |ui| {
+            // Compact KPI tile row
+            let kpis = [
+                ("STEP", step_str, step_exact, theme::ink_primary()),
+                ("REWARD", reward_str, "latest mean".to_string(), theme::accent_combo()),
+                ("SUCCESS", succ_str, "stand-up rate".to_string(), theme::accent_nominal()),
+                ("CoM (com_z)", com_z_str, "center of mass z".to_string(), theme::accent_primary()),
+                ("UPRIGHT (up)", up_str, "torso alignment".to_string(), theme::accent_drive_ink()),
+                ("SPEED", sps_str, "steps/s".to_string(), theme::ink_primary()),
+            ];
+            let tile_w = ((ui.available_width() - 5.0 * 8.0) / 6.0).max(96.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                for (lbl, val, sub, val_col) in kpis {
+                    egui::Frame::new()
+                        .fill(theme::bg_subtle())
+                        .stroke(Stroke::new(1.0, theme::border_hairline()))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(tile_w - 20.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(lbl)
+                                        .strong()
+                                        .size(10.0)
+                                        .color(theme::ink_muted()),
+                                );
+                                ui.label(
+                                    RichText::new(val)
+                                        .monospace()
+                                        .strong()
+                                        .size(17.0)
+                                        .color(val_col),
+                                );
+                                ui.label(
+                                    RichText::new(sub)
+                                        .size(10.0)
+                                        .color(theme::ink_muted()),
+                                );
+                            });
+                        });
+                }
+            });
+
+            if let Some(p) = &self.train.active_out_path {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Checkpoint target: {p}"))
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::ink_muted()),
+                );
+            }
+            if let Some(err) = &self.train.error_message {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Last error: {err}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::accent_danger()),
+                );
+            }
+
+            ui.add_space(8.0);
+
+            if wide {
+                ui.columns(2, |cols| {
+                    self.render_reward_plot(&mut cols[0], plot_height);
+                    self.render_outcome_plot(&mut cols[1], plot_height);
+                });
+            } else {
+                let stacked_h = plot_height.min(220.0);
+                self.render_reward_plot(ui, stacked_h);
+                ui.add_space(8.0);
+                self.render_outcome_plot(ui, stacked_h);
+            }
+        });
+    }
+
+    fn render_reward_plot(&self, ui: &mut egui::Ui, height: f32) {
+        ui.label(
+            RichText::new("Reward")
+                .strong()
+                .size(12.0)
+                .color(theme::ink_secondary()),
+        );
+        let reward_pts: PlotPoints<'_> = self
+            .train
+            .metrics
+            .iter()
+            .map(|m| [m.step as f64, m.reward as f64])
+            .collect();
+        Plot::new("train_reward_plot")
+            .height(height)
+            .show_axes([true, true])
+            .allow_drag(false)
+            .allow_zoom(false)
+            .y_axis_label("Reward")
+            .show(ui, |plot_ui| {
+                plot_ui.line(
+                    Line::new("Reward", reward_pts)
+                        .color(theme::accent_combo())
+                        .width(2.2),
+                );
+            });
+    }
+
+    fn render_outcome_plot(&self, ui: &mut egui::Ui, height: f32) {
+        ui.label(
+            RichText::new("Success / Upright / CoM")
+                .strong()
+                .size(12.0)
+                .color(theme::ink_secondary()),
+        );
+        let succ_pts: PlotPoints<'_> = self
+            .train
+            .metrics
+            .iter()
+            .map(|m| [m.step as f64, (m.success * 100.0) as f64])
+            .collect();
+        let upright_pts: Vec<[f64; 2]> = self
+            .train
+            .metrics
+            .iter()
+            .filter_map(|m| m.upright.map(|up| [m.step as f64, (up * 100.0) as f64]))
+            .collect();
+        let com_pts: Vec<[f64; 2]> = self
+            .train
+            .metrics
+            .iter()
+            .filter_map(|m| m.com_z.map(|z| [m.step as f64, (z * 100.0) as f64]))
+            .collect();
+
+        Plot::new("train_outcome_plot")
+            .height(height)
+            .include_y(0.0)
+            .include_y(100.0)
+            .legend(Legend::default())
+            .show_axes([true, true])
+            .allow_drag(false)
+            .allow_zoom(false)
+            .y_axis_label("% / cm")
+            .show(ui, |plot_ui| {
+                plot_ui.line(
+                    Line::new("Success %", succ_pts)
+                        .color(theme::accent_nominal())
+                        .width(2.2),
+                );
+                if !upright_pts.is_empty() {
+                    plot_ui.line(
+                        Line::new("Upright %", PlotPoints::from(upright_pts))
+                            .color(theme::accent_drive())
+                            .width(1.8),
+                    );
+                }
+                if !com_pts.is_empty() {
+                    plot_ui.line(
+                        Line::new("CoM (cm)", PlotPoints::from(com_pts))
+                            .color(theme::accent_primary())
+                            .width(1.8),
+                    );
+                }
+            });
+    }
+
+    fn render_log_tail_card(&self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Live Log Tail")
+                        .strong()
+                        .size(12.0)
+                        .color(theme::ink_secondary()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let count_txt = format!("{} lines", self.train.logs.len());
+                    ui.label(
+                        RichText::new(count_txt)
+                            .monospace()
+                            .size(10.5)
+                            .color(theme::ink_muted()),
+                    );
+                    if self.mcp.follow_agent {
+                        ui.label(
+                            RichText::new("auto-scroll")
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::accent_combo()),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(theme::bg_code())
+                .stroke(Stroke::new(1.0, theme::border_hairline()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("train_log_tail")
+                        .max_height(148.0)
+                        .stick_to_bottom(self.mcp.follow_agent)
+                        .show(ui, |ui| {
+                            if self.train.logs.is_empty() {
+                                ui.label(
+                                    RichText::new("No logs yet. Live output will stream here while training runs.")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::ink_muted()),
+                                );
+                            } else {
+                                for line in &self.train.logs {
+                                    let col = match classify_log_line(line) {
+                                        LogLineKind::Error => theme::accent_danger(),
+                                        LogLineKind::Checkpoint => theme::accent_nominal(),
+                                        LogLineKind::Metric => theme::accent_primary(),
+                                        LogLineKind::Normal => theme::ink_primary(),
+                                    };
+                                    ui.label(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(col),
+                                    );
+                                }
+                            }
+                        });
+                });
+        });
+    }
+
+    fn render_advanced_manual_fallback(&mut self, ui: &mut egui::Ui, wide: bool) {
+        theme::card_frame().show(ui, |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new("Advanced / Manual Fallback")
+                    .strong()
+                    .size(13.0)
+                    .color(theme::ink_primary()),
+            )
+            .id_salt("train_advanced_manual_fallback")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                // Bridge URL + Connect Bridge
+                egui::Frame::new()
+                    .fill(theme::bg_subtle())
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Training Bridge URL")
+                                    .size(11.5)
+                                    .color(theme::ink_secondary()),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.train.bridge_url)
+                                    .desired_width(220.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            let btn_lbl = if self.train.conn_state == BridgeConnState::Connected {
+                                "Reconnect Bridge"
+                            } else {
+                                "Connect Bridge"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(btn_lbl)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::accent_combo())
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(118.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                self.trigger_bridge_connect(ui.ctx());
+                            }
+                        });
+                        if let Some(h) = &self.train.health {
+                            let gpu_txt = match &h.gpu {
+                                Some(g) => format!(
+                                    "{} · {} MB VRAM · Driver {}",
+                                    g.name, g.vram_mb, g.driver_version
+                                ),
+                                None => "No NVIDIA GPU detected (CPU fallback)".to_string(),
+                            };
+                            let jax_txt = if !h.jax_installed {
+                                "JAX not installed".to_string()
+                            } else {
+                                match h.jax_backend.as_deref() {
+                                    Some("gpu") => "CUDA OK".to_string(),
+                                    Some(other) => format!("JAX: {other}"),
+                                    None => "JAX unknown".to_string(),
+                                }
+                            };
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  {}  ·  {}  ·  Recommended: {}",
+                                    h.os, gpu_txt, jax_txt, h.recommended_preset
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::ink_muted()),
+                            );
+                        }
+                    });
+
+                ui.add_space(10.0);
+                if wide {
+                    ui.columns(2, |cols| {
+                        cols[0].spacing_mut().item_spacing.y = 10.0;
+                        cols[1].spacing_mut().item_spacing.y = 10.0;
+                        self.render_train_config_card(&mut cols[0]);
+                        self.render_runtime_policy_card(&mut cols[0]);
+
+                        self.render_torque_audit_card(&mut cols[1]);
+                        self.render_cli_commands_card(&mut cols[1]);
+                    });
+                } else {
+                    self.render_train_config_card(ui);
+                    ui.add_space(8.0);
+                    self.render_runtime_policy_card(ui);
+                    ui.add_space(8.0);
+                    self.render_torque_audit_card(ui);
+                    ui.add_space(8.0);
+                    self.render_cli_commands_card(ui);
+                }
+            });
         });
     }
 
@@ -1757,16 +2414,20 @@ impl RockyStudioApp {
             theme::section_heading(ui, "Run Configuration & Hardware Presets");
             ui.add_space(6.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Execution Backend").size(12.0).color(theme::ink_secondary()));
                 for backend in TrainBackend::ALL {
                     let active = self.train.config.backend == backend;
+                    let width = match backend {
+                        TrainBackend::Colab => 72.0,
+                        TrainBackend::Local => 196.0,
+                    };
                     if ui
                         .add(theme::segmented_button(
                             backend.label(),
                             active,
                             theme::accent_combo(),
-                            Vec2::new(76.0, 26.0),
+                            Vec2::new(width, 26.0),
                         ))
                         .clicked()
                     {
@@ -2055,7 +2716,7 @@ impl RockyStudioApp {
                     .add_enabled(
                         start_enabled,
                         egui::Button::new(
-                            RichText::new("Start Training")
+                            RichText::new("Start Run")
                                 .strong()
                                 .size(12.5)
                                 .color(Color32::WHITE),
@@ -2284,146 +2945,6 @@ impl RockyStudioApp {
         });
     }
 
-    fn render_live_progress_card(&mut self, ui: &mut egui::Ui) {
-        theme::card_frame().show(ui, |ui| {
-            theme::section_heading(ui, "Live Training Progress");
-            ui.add_space(6.0);
-
-            let latest = self.train.metrics.last();
-            let step_str = latest
-                .map(|m| format!("{}", m.step))
-                .unwrap_or_else(|| "0".to_string());
-            let reward_str = latest
-                .map(|m| format!("{:.2}", m.reward))
-                .unwrap_or_else(|| "--".to_string());
-            let succ_str = latest
-                .map(|m| format!("{:.1}%", m.success * 100.0))
-                .unwrap_or_else(|| "--".to_string());
-            let sps_str = latest
-                .map(|m| format!("{:.0}", m.steps_per_sec))
-                .unwrap_or_else(|| "--".to_string());
-            let elapsed_str = format!("{:.0}s", self.train.elapsed_s);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.0;
-                for (lbl, val) in [
-                    ("STEP", step_str),
-                    ("REWARD", reward_str),
-                    ("SUCCESS", succ_str),
-                    ("STEPS/S", sps_str),
-                    ("ELAPSED", elapsed_str),
-                ] {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(lbl).size(10.0).color(theme::ink_muted()));
-                        ui.label(
-                            RichText::new(val)
-                                .monospace()
-                                .strong()
-                                .size(15.0)
-                                .color(theme::ink_primary()),
-                        );
-                    });
-                }
-            });
-
-            if let Some(p) = &self.train.active_out_path {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("Target checkpoint: {p}"))
-                        .monospace()
-                        .size(11.0)
-                        .color(theme::ink_muted()),
-                );
-            }
-            if let Some(err) = &self.train.error_message {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("Last error: {err}"))
-                        .monospace()
-                        .size(11.5)
-                        .color(theme::accent_danger()),
-                );
-            }
-
-            ui.add_space(8.0);
-            let reward_pts: PlotPoints<'_> = self
-                .train
-                .metrics
-                .iter()
-                .map(|m| [m.step as f64, m.reward as f64])
-                .collect();
-            Plot::new("train_reward_plot")
-                .height(130.0)
-                .show_axes([true, true])
-                .allow_drag(false)
-                .allow_zoom(false)
-                .y_axis_label("Reward")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new("Reward", reward_pts)
-                            .color(theme::accent_combo())
-                            .width(2.0),
-                    );
-                });
-
-            ui.add_space(6.0);
-            let succ_pts: PlotPoints<'_> = self
-                .train
-                .metrics
-                .iter()
-                .map(|m| [m.step as f64, (m.success * 100.0) as f64])
-                .collect();
-            Plot::new("train_success_plot")
-                .height(115.0)
-                .include_y(0.0)
-                .include_y(100.0)
-                .show_axes([true, true])
-                .allow_drag(false)
-                .allow_zoom(false)
-                .y_axis_label("Success %")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new("Success %", succ_pts)
-                            .color(theme::accent_nominal())
-                            .width(2.0),
-                    );
-                });
-
-            ui.add_space(8.0);
-            ui.label(RichText::new("Console Log Tail").size(12.0).color(theme::ink_secondary()));
-            egui::Frame::new()
-                .fill(theme::bg_code())
-                .stroke(Stroke::new(1.0, theme::border_hairline()))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("train_log_tail")
-                        .max_height(155.0)
-                        .stick_to_bottom(self.mcp.follow_agent)
-                        .show(ui, |ui| {
-                            if self.train.logs.is_empty() {
-                                ui.label(
-                                    RichText::new("No logs yet. Start a training run via the bridge to stream progress here.")
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(theme::ink_muted()),
-                                );
-                            } else {
-                                for line in &self.train.logs {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(theme::ink_primary()),
-                                    );
-                                }
-                            }
-                        });
-                });
-        });
-    }
-
     fn render_runtime_policy_card(&mut self, ui: &mut egui::Ui) {
         theme::card_frame().show(ui, |ui| {
             theme::section_heading(ui, "Runtime Residual Policy Gate");
@@ -2513,6 +3034,14 @@ mod tests {
     }
 
     #[test]
+    fn default_backend_is_colab_first_class() {
+        assert_eq!(TrainBackend::default(), TrainBackend::Colab);
+        assert_eq!(TrainBackend::ALL, [TrainBackend::Colab, TrainBackend::Local]);
+        assert_eq!(TrainBackend::Local.label(), "Local Fedora GPU (Fallback)");
+        assert_eq!(TrainConfigForm::default().backend, TrainBackend::Colab);
+    }
+
+    #[test]
     fn progress_line_parser_matches_trainer_output() {
         let line = "step=  2048000 | reward=  182.45 | success=0.812 |    34210 steps/s";
         let pt = parse_progress_line(line).expect("should parse progress line");
@@ -2520,6 +3049,36 @@ mod tests {
         assert!((pt.reward - 182.45).abs() < 1e-3);
         assert!((pt.success - 0.812).abs() < 1e-3);
         assert!((pt.steps_per_sec - 34210.0).abs() < 1e-1);
+        assert_eq!(pt.com_z, None);
+        assert_eq!(pt.upright, None);
+
+        let full = "step=  4096000 | reward=  210.50 | success=0.925 |    41200 steps/s | com_z=0.312 | up=0.964";
+        let pt2 = parse_progress_line(full).expect("should parse progress line with com_z and up");
+        assert_eq!(pt2.step, 4_096_000);
+        assert!((pt2.com_z.unwrap() - 0.312).abs() < 1e-3);
+        assert!((pt2.upright.unwrap() - 0.964).abs() < 1e-3);
+
+        let with_nan = "step=100 | reward=nan | success=0.0 | 120 steps/s | com_z=nan | up=0.50";
+        let pt3 = parse_progress_line(with_nan).expect("should handle nan");
+        assert_eq!(pt3.com_z, None);
+        assert!((pt3.upright.unwrap() - 0.50).abs() < 1e-3);
+    }
+
+    #[test]
+    fn curriculum_stage_and_log_classification_work() {
+        assert_eq!(curriculum_stage_index(Some("squat"), TrainStage::Supine), 0);
+        assert_eq!(curriculum_stage_index(Some("seated-45"), TrainStage::Supine), 1);
+        assert_eq!(curriculum_stage_index(Some("supine"), TrainStage::Mixed), 2);
+        assert_eq!(curriculum_stage_index(Some("mixed"), TrainStage::Supine), 3);
+        assert_eq!(curriculum_stage_index(None, TrainStage::Supine), 2);
+        assert_eq!(curriculum_stage_index(None, TrainStage::Mixed), 3);
+
+        assert_eq!(classify_log_line("step=100 | reward=12.0 | success=0.2"), LogLineKind::Metric);
+        assert_eq!(classify_log_line("Saved checkpoint to out.npz"), LogLineKind::Checkpoint);
+        assert_eq!(classify_log_line("Downloaded rocky_standup.npz"), LogLineKind::Checkpoint);
+        assert_eq!(classify_log_line("Traceback (most recent call last):"), LogLineKind::Error);
+        assert_eq!(classify_log_line("RuntimeError: OOM"), LogLineKind::Error);
+        assert_eq!(classify_log_line("Initializing MJX env..."), LogLineKind::Normal);
     }
 
     #[test]
@@ -2553,12 +3112,24 @@ mod tests {
         assert_eq!(cs.usage.as_ref().map(|u| u.active_assignments), Some(2));
 
         let st = parse_bridge_status(
-            r#"{"job_state":"running","elapsed_s":12.5,"metrics":[{"step":1000,"reward":15.2,"success":0.25,"steps_per_sec":800.0,"elapsed_s":12.5}],"logs":["ok"],"audit_running":false}"#,
+            r#"{"job_state":"running","elapsed_s":12.5,"active_config":{"preset":"cloud-t4","stage":"seated-45","out_path":"training/checkpoints/cloud/latest.npz"},"metrics":[{"step":1000,"reward":15.2,"success":0.25,"steps_per_sec":800.0,"elapsed_s":12.5,"com_z":0.285,"upright":0.89}],"logs":["ok"],"audit_running":false}"#,
         )
         .expect("status json");
         assert_eq!(st.job_state, "running");
+        assert_eq!(st.active_preset.as_deref(), Some("cloud-t4"));
+        assert_eq!(st.active_stage.as_deref(), Some("seated-45"));
         assert_eq!(st.metrics.len(), 1);
+        assert!((st.metrics[0].com_z.unwrap() - 0.285).abs() < 1e-3);
+        assert!((st.metrics[0].upright.unwrap() - 0.89).abs() < 1e-3);
         assert_eq!(st.logs, vec!["ok".to_string()]);
+
+        let st_legacy = parse_bridge_status(
+            r#"{"job_state":"idle","elapsed_s":0.0,"metrics":[{"step":500,"reward":1.0,"success":0.1}],"logs":[],"audit_running":false}"#,
+        )
+        .expect("legacy status json");
+        assert_eq!(st_legacy.active_stage, None);
+        assert_eq!(st_legacy.metrics[0].com_z, None);
+        assert_eq!(st_legacy.metrics[0].upright, None);
     }
 
     #[test]

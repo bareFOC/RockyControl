@@ -18,6 +18,7 @@ pub mod estimator;
 pub mod impact;
 pub mod obs_history;
 pub mod residual_policy;
+pub mod self_collision;
 pub mod skill_runtime;
 pub mod slip;
 pub mod uvc;
@@ -48,6 +49,11 @@ pub use residual_policy::{
     POLICY_DECIMATION_TICKS, RESIDUAL_ACT_DIM, RESIDUAL_HIDDEN_DIM, RESIDUAL_HOLD_MAX_RAD,
     RESIDUAL_OBS_DIM, RESIDUAL_STANDUP_MAX_RAD, ResidualPolicyMode, ResidualPolicyState,
     ResidualPolicyWeights,
+};
+pub use self_collision::{
+    PAIR_L_ARM_THIGH, PAIR_L_ARM_TORSO, PAIR_L_FOOT_R_FOOT, PAIR_L_FOOT_R_SHIN,
+    PAIR_L_SHIN_R_SHIN, PAIR_R_ARM_THIGH, PAIR_R_ARM_TORSO, PAIR_R_FOOT_L_SHIN,
+    SelfCollisionConfig, SelfCollisionReport, SelfCollisionShield,
 };
 pub use skill_runtime::{
     MAX_SKILL_ACT_DIM, MAX_SKILL_GRU_HIDDEN_DIM, MAX_SKILL_HIDDEN_DIM, MAX_SKILL_OBS_DIM,
@@ -310,6 +316,8 @@ pub struct DirectServoKernel {
     impact: ImpactDetector,
     /// Opt-in 50 Hz-decimated hybrid RL residual policy (`BaselineOnly` by default).
     residual_policy: ResidualPolicyState,
+    /// Capsule-vs-capsule `#![no_std]` self-collision shield (arms, thighs, torso, shins, feet).
+    self_collision: SelfCollisionShield,
     /// Generalized `.rkskill` v1 policy runtime (defaults to `SKILL_SLOT_BASELINE`).
     skill_runtime: SkillRuntime,
 }
@@ -374,6 +382,7 @@ impl DirectServoKernel {
             )),
             impact: ImpactDetector::new(ImpactConfig::default()),
             residual_policy: ResidualPolicyState::new(),
+            self_collision: SelfCollisionShield::default(),
             skill_runtime: SkillRuntime::new(),
         }
     }
@@ -791,6 +800,7 @@ impl DirectServoKernel {
                     self.slip.reset();
                     self.impact.reset();
                     self.residual_policy.reset();
+            self.self_collision.reset();
                     self.fall_orientation = fall_orientation::UNKNOWN;
                     cleared_faults_this_tick = true;
                 }
@@ -818,6 +828,7 @@ impl DirectServoKernel {
                 self.active_mode = ControlMode::EStop;
                 self.park_squat_pending = false;
                 self.residual_policy.reset();
+            self.self_collision.reset();
                 self.latched_faults.insert(FaultFlags::ESTOP_ACTIVE);
             } else if !cleared_faults_this_tick && self.active_mode != ControlMode::EStop {
                 let ji_mode = &self.profile.joint_indices;
@@ -834,6 +845,7 @@ impl DirectServoKernel {
                     self.park_squat_pending = false;
                     self.impact.reset();
                     self.residual_policy.reset();
+            self.self_collision.reset();
                     self.active_mode = ControlMode::Drive;
                 } else if cmd.mode == ControlMode::Drive && self.park_squat_pending {
                     // Operator re-engaged Drive mid-park: resume upright balance smoothly.
@@ -855,6 +867,7 @@ impl DirectServoKernel {
                     } else {
                         self.park_squat_pending = false;
                         self.residual_policy.reset();
+            self.self_collision.reset();
                         self.active_mode = ControlMode::Teach;
                     }
                 } else {
@@ -1057,6 +1070,7 @@ impl DirectServoKernel {
                     self.uvc.reset();
                     self.uvc_blend = 0.0;
                     self.residual_policy.reset();
+            self.self_collision.reset();
                     self.applied_target_rad = measured_rad;
                 } else {
                     let target_blend = 1.0_f32;
@@ -1130,6 +1144,17 @@ impl DirectServoKernel {
                         &measured_vel_rad_s,
                         &mut desired_rad,
                     );
+
+                    // 5b-iii. Capsule-vs-capsule self-collision shield (arms/thighs/torso/shins/feet).
+                    // Strictly upstream of step-6 soft limits, slew clamp, torque ceiling, and E-Stop.
+                    self.self_collision.step_and_apply(
+                        self.profile,
+                        self.joint_count,
+                        uvc_out.phase,
+                        uvc_out.support_foot,
+                        dt,
+                        &mut desired_rad,
+                    );
                 }
 
                 balance_telem = BalanceTelemetry {
@@ -1173,6 +1198,7 @@ impl DirectServoKernel {
             self.uvc_blend = 0.0;
             self.slip.reset();
             self.residual_policy.reset();
+            self.self_collision.reset();
             balance_telem.uvc_phase = uvc_phase::IDLE;
         }
 

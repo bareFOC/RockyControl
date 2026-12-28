@@ -554,7 +554,7 @@ impl RockyStudioApp {
                         )
                     };
                     let text = format!(
-                        "#{:02} {} ({}) : {} → {} {}",
+                        "#{:02} {} ({}) : {} -> {} {}",
                         j.index, j.name, j.kind.label(), j.parent_link, j.child_link, unit_range
                     );
                     let col = if is_sel {

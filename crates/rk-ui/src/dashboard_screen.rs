@@ -121,7 +121,7 @@ impl RockyStudioApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let resume_btn = egui::Button::new(
-                            RichText::new("Resume Control →")
+                            RichText::new("Resume Control ->")
                                 .strong()
                                 .size(14.0)
                                 .color(Color32::WHITE),

@@ -788,7 +788,7 @@ impl RockyStudioApp {
                             );
                             if toast.allow_reset {
                                 let reset_btn = egui::Button::new(
-                                    RichText::new("Reset Upright → Teach")
+                                    RichText::new("Reset Upright -> Teach")
                                         .strong()
                                         .size(12.5)
                                         .color(theme::ink_primary()),

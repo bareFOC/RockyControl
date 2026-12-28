@@ -438,6 +438,143 @@ pub fn compute_com(profile: &RobotProfile, angles: &[f32; MAX_JOINTS]) -> [f32; 
     compute_state(profile, angles, &[0.0_f32; MAX_JOINTS]).com
 }
 
+/// Position-only body landmarks in the pelvis frame used for capsule self-collision checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CapsulePoints {
+    pub left_foot: [f32; 3],
+    pub right_foot: [f32; 3],
+    pub left_toe: Option<[f32; 3]>,
+    pub right_toe: Option<[f32; 3]>,
+    pub left_knee: Option<[f32; 3]>,
+    pub right_knee: Option<[f32; 3]>,
+    pub left_hand: Option<[f32; 3]>,
+    pub right_hand: Option<[f32; 3]>,
+    pub left_elbow: Option<[f32; 3]>,
+    pub right_elbow: Option<[f32; 3]>,
+    pub left_hip: Option<[f32; 3]>,
+    pub right_hip: Option<[f32; 3]>,
+    pub chest: Option<[f32; 3]>,
+}
+
+#[inline]
+fn link_point_pos(rot: [[f32; 3]; 3], pos: [f32; 3], local: [f32; 3]) -> [f32; 3] {
+    let r = mat_vec(rot, local);
+    [pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]
+}
+
+/// Lightweight position-only FK traversal for capsule self-collision checks.
+///
+/// Skips angular/linear velocities, CoM accumulation, inertia tensors, and IMU rotation.
+pub fn compute_capsule_points(
+    profile: &RobotProfile,
+    angles: &[f32; MAX_JOINTS],
+) -> CapsulePoints {
+    let identity = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut rots = [identity; MAX_PROFILE_LINKS];
+    let mut poss = [[0.0_f32; 3]; MAX_PROFILE_LINKS];
+
+    let link_count = profile.links.len().min(profile.joint_kin.len()).min(MAX_PROFILE_LINKS);
+
+    let mut left_knee: Option<[f32; 3]> = None;
+    let mut right_knee: Option<[f32; 3]> = None;
+    let mut left_hand: Option<[f32; 3]> = None;
+    let mut right_hand: Option<[f32; 3]> = None;
+    let mut left_elbow: Option<[f32; 3]> = None;
+    let mut right_elbow: Option<[f32; 3]> = None;
+    let mut left_hip: Option<[f32; 3]> = None;
+    let mut right_hip: Option<[f32; 3]> = None;
+    let mut chest: Option<[f32; 3]> = None;
+
+    for i in 0..link_count {
+        let link = &profile.links[i];
+        let kin = profile.joint_kin[i];
+        let parent_idx = (link.parent as usize).min(link_count.saturating_sub(1));
+
+        let (rot, pos) = if i == profile.pelvis_index {
+            (identity, [0.0_f32; 3])
+        } else {
+            let p_rot = rots[parent_idx];
+            let p_pos = poss[parent_idx];
+            let angle = match kin.actuator_index {
+                Some(a) if (a as usize) < MAX_JOINTS => angles[a as usize] * kin.mimic_scale,
+                _ => 0.0_f32,
+            };
+            let t = mat_vec(p_rot, kin.origin);
+            let pos = [p_pos[0] + t[0], p_pos[1] + t[1], p_pos[2] + t[2]];
+            let rot = compose_rotation(p_rot, kin.axis, angle);
+            (rot, pos)
+        };
+        rots[i] = rot;
+        poss[i] = pos;
+
+        match link.name {
+            "Knee_Left_1" => {
+                left_knee = Some(link_point_pos(rot, pos, [0.012_f32, 0.0_f32, -0.010_f32]));
+            }
+            "Knee_Right_1" => {
+                right_knee = Some(link_point_pos(rot, pos, [0.012_f32, 0.0_f32, -0.010_f32]));
+            }
+            "Hand_Left_1" => {
+                left_hand = Some(link_point_pos(rot, pos, [0.0_f32, 0.0_f32, -0.022_f32]));
+            }
+            "Hand_Right_1" => {
+                right_hand = Some(link_point_pos(rot, pos, [0.0_f32, 0.0_f32, -0.022_f32]));
+            }
+            "Elbow_Left_1" => {
+                left_elbow = Some(link_point_pos(rot, pos, [-0.005_f32, 0.0_f32, -0.008_f32]));
+            }
+            "Elbow_Right_1" => {
+                right_elbow = Some(link_point_pos(rot, pos, [-0.005_f32, 0.0_f32, -0.008_f32]));
+            }
+            "Hip_Left_1" => {
+                left_hip = Some(pos);
+            }
+            "Hip_Right_1" => {
+                right_hip = Some(pos);
+            }
+            "Chest_1" => {
+                chest = Some(link_point_pos(rot, pos, link.com));
+            }
+            _ => {}
+        }
+    }
+
+    let left_foot = profile
+        .left_foot_index
+        .filter(|&idx| idx < link_count)
+        .map(|idx| poss[idx])
+        .unwrap_or([0.0; 3]);
+    let right_foot = profile
+        .right_foot_index
+        .filter(|&idx| idx < link_count)
+        .map(|idx| poss[idx])
+        .unwrap_or([0.0; 3]);
+    let left_toe = profile
+        .left_toe_index
+        .filter(|&idx| idx < link_count)
+        .map(|idx| poss[idx]);
+    let right_toe = profile
+        .right_toe_index
+        .filter(|&idx| idx < link_count)
+        .map(|idx| poss[idx]);
+
+    CapsulePoints {
+        left_foot,
+        right_foot,
+        left_toe,
+        right_toe,
+        left_knee,
+        right_knee,
+        left_hand,
+        right_hand,
+        left_elbow,
+        right_elbow,
+        left_hip,
+        right_hip,
+        chest,
+    }
+}
+
 /// Mass-weighted CoM velocity in the pelvis frame from measured joint rates.
 pub fn com_velocity(
     profile: &RobotProfile,

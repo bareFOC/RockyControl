@@ -45,8 +45,8 @@ const MAX_TURN_STEP_HALF_RAD: f32 = 0.28_f32;
 const STANDING_STEP_EXCESS_RAD: f32 = 0.048_f32;
 /// Completely straight, relaxed resting elbow angle (`0.0 rad`) when standing upright.
 const REST_ELBOW_FLEX_RAD: f32 = 0.0_f32;
-/// Minimal resting shoulder abduction clearance (~1.7 deg) so stretched arms hang straight down.
-const REST_SHOULDER_CLEAR_RAD: f32 = 0.03_f32;
+/// Resting shoulder abduction clearance (~6.3 deg) so hands sit outside thigh capsule margin.
+const REST_SHOULDER_CLEAR_RAD: f32 = 0.11_f32;
 /// Tilt deadband (~5 deg) below which reflexive balance arm flare remains quiet.
 const ARM_BALANCE_DEADBAND_RAD: f32 = 0.087_f32;
 /// Controlled 3-stage transition duration (seconds) between upright stance and prone low crawl:
@@ -4681,9 +4681,9 @@ mod tests {
             out.r_shoulder_pitch_delta
         );
         assert!(
-            (out.l_shoulder_roll_delta - 0.03_f32).abs() < 0.01_f32
-                && (out.r_shoulder_roll_delta + 0.03_f32).abs() < 0.01_f32,
-            "standing shoulders must stay relaxed close to sides"
+            (out.l_shoulder_roll_delta - 0.11_f32).abs() < 0.01_f32
+                && (out.r_shoulder_roll_delta + 0.11_f32).abs() < 0.01_f32,
+            "standing shoulders must maintain resting clearance from thighs"
         );
     }
 
