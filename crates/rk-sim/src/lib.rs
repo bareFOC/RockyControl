@@ -3971,6 +3971,158 @@ impl WalkQualityRecorder {
 /// path and the synchronous compatibility path. The public [`CopperSimRunner`]
 /// dereferences to it, so existing field access (`runner.plant`, ...) and methods
 /// keep working unchanged.
+#[derive(Clone, Debug, Default)]
+struct SkillStagingBuffer {
+    slot: u8,
+    expected_bytes: usize,
+    expected_crc32: u32,
+    bytes: Vec<u8>,
+}
+
+/// In-memory 8-slot `.rkskill` store for the desktop/web simulator.
+///
+/// Mirrors MCU flash upload semantics:
+/// - Rejects uploads unless the controller is in `Teach` mode (`UploadRejectedDriveMode`).
+/// - Validates header, payload length, and CRC-32 via `SkillHeader::validate_blob` on `Commit`.
+#[derive(Clone, Debug)]
+struct SimSkillStore {
+    slots: [Option<Vec<u8>>; rk_proto::MAX_SKILL_SLOTS],
+    staging: Option<SkillStagingBuffer>,
+    last_fault: Option<rk_proto::SkillFaultCode>,
+}
+
+impl Default for SimSkillStore {
+    fn default() -> Self {
+        Self {
+            slots: core::array::from_fn(|_| None),
+            staging: None,
+            last_fault: None,
+        }
+    }
+}
+
+impl SimSkillStore {
+    fn slot_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (idx, entry) in self.slots.iter().enumerate() {
+            if entry.is_some() {
+                mask |= 1u8 << idx;
+            }
+        }
+        mask
+    }
+
+    fn slot_blob(&self, slot: u8) -> Option<&[u8]> {
+        self.slots
+            .get(slot as usize)
+            .and_then(|s| s.as_deref())
+    }
+
+    fn handle_config_cmd(
+        &mut self,
+        cmd: &rk_proto::ConfigCmd,
+        active_mode: rk_proto::ControlMode,
+    ) -> Option<rk_proto::SkillFaultCode> {
+        use rk_proto::{ConfigCmd, ControlMode, MAX_SKILL_SLOTS, SkillFaultCode, SkillHeader};
+
+        match *cmd {
+            ConfigCmd::SkillUploadBegin {
+                slot,
+                total_bytes,
+                crc32,
+            } => {
+                if active_mode != ControlMode::Teach {
+                    self.staging = None;
+                    let f = SkillFaultCode::UploadRejectedDriveMode;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                if (slot as usize) >= MAX_SKILL_SLOTS || total_bytes == 0 {
+                    self.staging = None;
+                    let f = SkillFaultCode::InvalidHeader;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                self.staging = Some(SkillStagingBuffer {
+                    slot,
+                    expected_bytes: total_bytes as usize,
+                    expected_crc32: crc32,
+                    bytes: Vec::with_capacity(total_bytes as usize),
+                });
+                self.last_fault = Some(SkillFaultCode::None);
+                Some(SkillFaultCode::None)
+            }
+            ConfigCmd::SkillUploadChunk {
+                slot,
+                offset,
+                data,
+                len,
+            } => {
+                if active_mode != ControlMode::Teach {
+                    self.staging = None;
+                    let f = SkillFaultCode::UploadRejectedDriveMode;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                let Some(stage) = self.staging.as_mut() else {
+                    let f = SkillFaultCode::InvalidHeader;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                };
+                if stage.slot != slot || offset as usize != stage.bytes.len() {
+                    self.staging = None;
+                    let f = SkillFaultCode::InvalidHeader;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                let take = (len as usize).min(data.len());
+                if stage.bytes.len() + take > stage.expected_bytes {
+                    self.staging = None;
+                    let f = SkillFaultCode::InvalidHeader;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                stage.bytes.extend_from_slice(&data[..take]);
+                None
+            }
+            ConfigCmd::SkillUploadCommit { slot } => {
+                if active_mode != ControlMode::Teach {
+                    self.staging = None;
+                    let f = SkillFaultCode::UploadRejectedDriveMode;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                let Some(stage) = self.staging.take() else {
+                    let f = SkillFaultCode::InvalidHeader;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                };
+                if stage.slot != slot || stage.bytes.len() != stage.expected_bytes {
+                    let f = SkillFaultCode::InvalidHeader;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                let header = match SkillHeader::validate_blob(&stage.bytes) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.last_fault = Some(err);
+                        return Some(err);
+                    }
+                };
+                if header.crc32 != stage.expected_crc32 {
+                    let f = SkillFaultCode::BadCrc;
+                    self.last_fault = Some(f);
+                    return Some(f);
+                }
+                self.slots[slot as usize] = Some(stage.bytes);
+                self.last_fault = Some(SkillFaultCode::None);
+                Some(SkillFaultCode::None)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct SimRobotIo {
     pub task: ControlTask,
     /// Shared streaming COBS framer used for host -> MCU command decoding.
@@ -4023,6 +4175,14 @@ pub struct SimRobotIo {
     pub sim_led_on: bool,
     /// Number of `post_tick` invocations (diagnostic, not part of replay).
     pub post_tick_calls: u32,
+    /// In-memory 8-slot `.rkskill` store for live simulator skill uploads & inference.
+    skill_store: SimSkillStore,
+    /// Last command mode / feedback snapshot used to evaluate active `.rkskill` slots.
+    last_cmd_mode: rk_proto::ControlMode,
+    last_feedback_rad: [f32; MAX_JOINTS],
+    last_feedback_vel: [f32; MAX_JOINTS],
+    last_imu: rk_proto::ImuState,
+    pending_skill_fault: Option<rk_proto::SkillFaultCode>,
 }
 
 impl SimRobotIo {
@@ -4059,6 +4219,12 @@ impl SimRobotIo {
             walk_quality: WalkQualityRecorder::default(),
             sim_led_on: false,
             post_tick_calls: 0,
+            skill_store: SimSkillStore::default(),
+            last_cmd_mode: rk_proto::ControlMode::Teach,
+            last_feedback_rad: [0.0; MAX_JOINTS],
+            last_feedback_vel: [0.0; MAX_JOINTS],
+            last_imu: rk_proto::ImuState::default(),
+            pending_skill_fault: None,
         }
     }
 
@@ -4268,7 +4434,52 @@ impl SimRobotIo {
         step_control_tick(self, &mut task);
         self.task = task;
 
-        self.last_host_rx.take().unwrap_or_default()
+        // Run active `.rkskill` inference (50 Hz decimated) in Drive mode when a non-baseline
+        // slot is selected or cross-fading. BaselineOnly (255) is a strict no-op.
+        let mut telem = self.last_host_rx.take().unwrap_or_default();
+        self.task
+            .kernel_mut()
+            .skill_runtime_mut()
+            .set_slot_mask(self.skill_store.slot_mask());
+        if let Some(fault) = self.pending_skill_fault.take() {
+            self.task
+                .kernel_mut()
+                .skill_runtime_mut()
+                .set_fault_code(fault);
+        }
+        if self.last_cmd_mode == rk_proto::ControlMode::Drive {
+            let baseline = rk_proto::SKILL_SLOT_BASELINE;
+            let tgt = self.task.kernel().skill_runtime().target_slot();
+            let act = self.task.kernel().skill_runtime().active_slot();
+            let blob_slot = if tgt != baseline { tgt } else { act };
+            if blob_slot != baseline {
+                let blob = self.skill_store.slot_blob(blob_slot);
+                let mut desired = telem.applied_target_rad;
+                #[cfg(not(target_arch = "wasm32"))]
+                let t0 = std::time::Instant::now();
+                let res = self.task.kernel_mut().step_active_skill_blob(
+                    blob,
+                    &self.last_imu,
+                    &self.last_feedback_rad,
+                    &self.last_feedback_vel,
+                    dt,
+                    &mut desired,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let elapsed_us = t0.elapsed().as_micros().clamp(1, u16::MAX as u128) as u16;
+                    self.task
+                        .kernel_mut()
+                        .skill_runtime_mut()
+                        .set_last_inference_us(elapsed_us);
+                }
+                if res.is_ok() {
+                    telem.applied_target_rad = desired;
+                }
+            }
+        }
+        telem.skill = self.task.kernel().skill_telemetry();
+        telem
     }
 
     /// Injects a combat shove angular velocity impulse into the simulated torso.
@@ -4394,6 +4605,13 @@ impl RobotIo for SimRobotIo {
             .or_else(|| self.host_mailbox.take_rx_cmd())?;
         // The plant needs the streamed walk target (ground velocity) and the
         // running gate on the same tick the kernel sees them.
+        self.last_cmd_mode = cmd.mode;
+        if let Some(fault) = self
+            .skill_store
+            .handle_config_cmd(&cmd.config, cmd.mode)
+        {
+            self.pending_skill_fault = Some(fault);
+        }
         self.plant.set_walk_cmd(cmd.walk);
         self.plant.set_running_config(cmd.walk.running);
         Some(cmd)
@@ -4418,6 +4636,9 @@ impl RobotIo for SimRobotIo {
         ];
         feedback.contact_valid_mask =
             estimator_valid::CONTACT_SENSED | estimator_valid::GRF;
+        self.last_feedback_rad = feedback.raw_angle_rad;
+        self.last_feedback_vel = feedback.velocity_rad_s;
+        self.last_imu = feedback.imu;
         feedback
     }
 
@@ -8518,5 +8739,145 @@ mod tests {
                 snap.margin_m
             );
         }
+    }
+
+    #[test]
+    fn e2e_rkskill_upload_blend_and_fallback_to_uvc() {
+        use rk_proto::{
+            ConfigCmd, ControlMode, HostToMcu, SKILL_SLOT_BASELINE, SKILL_UPLOAD_CHUNK_BYTES,
+            SkillFaultCode, SkillHeader,
+        };
+
+        let blob: &[u8] = include_bytes!("../../../training/rkskill_mlp_fixture.rkskill");
+        let header = SkillHeader::validate_blob(blob).expect("fixture must be valid .rkskill");
+        let cal = [JointCalibration::default(); MAX_JOINTS];
+        let mut sim = SimRobotIo::new(28, &cal, [0.0; MAX_JOINTS]);
+        let dt = 0.005_f32;
+        let mut seq = 1u32;
+
+        let make_cmd = |seq: &mut u32, mode: ControlMode, config: ConfigCmd| -> HostToMcu {
+            *seq += 1;
+            HostToMcu {
+                seq: *seq,
+                mode,
+                speed_limit_pct: 100,
+                config,
+                ..Default::default()
+            }
+        };
+
+        // 1. Upload fixture into slot 0 while in Teach mode
+        let _ = sim.tick(
+            dt,
+            &make_cmd(
+                &mut seq,
+                ControlMode::Teach,
+                ConfigCmd::SkillUploadBegin {
+                    slot: 0,
+                    total_bytes: blob.len() as u32,
+                    crc32: header.crc32,
+                },
+            ),
+        );
+        let mut offset = 0usize;
+        for chunk in blob.chunks(SKILL_UPLOAD_CHUNK_BYTES) {
+            let mut data = [0u8; SKILL_UPLOAD_CHUNK_BYTES];
+            data[..chunk.len()].copy_from_slice(chunk);
+            let _ = sim.tick(
+                dt,
+                &make_cmd(
+                    &mut seq,
+                    ControlMode::Teach,
+                    ConfigCmd::SkillUploadChunk {
+                        slot: 0,
+                        offset: offset as u32,
+                        data,
+                        len: chunk.len() as u16,
+                    },
+                ),
+            );
+            offset += chunk.len();
+        }
+        let committed = sim.tick(
+            dt,
+            &make_cmd(
+                &mut seq,
+                ControlMode::Teach,
+                ConfigCmd::SkillUploadCommit { slot: 0 },
+            ),
+        );
+        assert_eq!(committed.skill.slot_mask & 1, 1, "slot 0 must be occupied");
+        assert_eq!(committed.skill.fault_code, SkillFaultCode::None);
+        assert_eq!(committed.skill.active_slot, SKILL_SLOT_BASELINE);
+
+        // 2. Verify upload attempt during Drive mode is rejected
+        let rejected = sim.tick(
+            dt,
+            &make_cmd(
+                &mut seq,
+                ControlMode::Drive,
+                ConfigCmd::SkillUploadBegin {
+                    slot: 1,
+                    total_bytes: blob.len() as u32,
+                    crc32: header.crc32,
+                },
+            ),
+        );
+        assert_eq!(
+            rejected.skill.fault_code,
+            SkillFaultCode::UploadRejectedDriveMode
+        );
+        assert_eq!(rejected.skill.slot_mask & (1 << 1), 0, "slot 1 must remain empty");
+
+        // 3. Activate slot 0 with 150 ms cross-fade blend in Drive mode
+        let start = sim.tick(
+            dt,
+            &make_cmd(
+                &mut seq,
+                ControlMode::Drive,
+                ConfigCmd::SelectSkill {
+                    slot: 0,
+                    blend_ms: 150,
+                },
+            ),
+        );
+        assert_eq!(start.skill.target_slot, 0);
+        assert_eq!(start.skill.fault_code, SkillFaultCode::None);
+
+        let mut saw_mid_blend = false;
+        let mut saw_nonzero_infer = false;
+        let mut last = start;
+        for _ in 0..45 {
+            last = sim.tick(dt, &make_cmd(&mut seq, ControlMode::Drive, ConfigCmd::None));
+            if last.skill.blend_progress_pct > 0 && last.skill.blend_progress_pct < 100 {
+                saw_mid_blend = true;
+            }
+            if last.skill.last_inference_us > 0 {
+                saw_nonzero_infer = true;
+            }
+        }
+        assert!(saw_mid_blend, "expected smooth cross-fade blend progress");
+        assert!(saw_nonzero_infer, "expected nonzero inference latency telemetry");
+        assert_eq!(last.skill.active_slot, 0, "slot 0 must become active");
+        assert_eq!(last.skill.fault_code, SkillFaultCode::None);
+
+        // 4. Fallback to BaselineOnly (UVC, slot 255) over 150 ms
+        let _ = sim.tick(
+            dt,
+            &make_cmd(
+                &mut seq,
+                ControlMode::Drive,
+                ConfigCmd::SelectSkill {
+                    slot: SKILL_SLOT_BASELINE,
+                    blend_ms: 150,
+                },
+            ),
+        );
+        for _ in 0..45 {
+            last = sim.tick(dt, &make_cmd(&mut seq, ControlMode::Drive, ConfigCmd::None));
+        }
+        assert_eq!(last.skill.active_slot, SKILL_SLOT_BASELINE);
+        assert_eq!(last.skill.target_slot, SKILL_SLOT_BASELINE);
+        assert_eq!(last.skill.fault_code, SkillFaultCode::None);
     }
 }

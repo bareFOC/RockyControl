@@ -592,6 +592,118 @@ impl DirectServoKernel {
         self.skill_runtime.telemetry()
     }
 
+    /// Evaluates the active `.rkskill` blob (when `active_slot != SKILL_SLOT_BASELINE` or
+    /// `target_slot != SKILL_SLOT_BASELINE`) and applies its cross-faded actions into
+    /// `desired_rad`, strictly upstream of `self_collision`, soft limits, and slew clamp.
+    ///
+    /// When `SKILL_SLOT_BASELINE` (`255`) is active and targeted, this returns `Ok(false)`
+    /// immediately so output stays bit-for-bit identical to UVC.
+    pub fn step_active_skill_blob(
+        &mut self,
+        blob: Option<&[u8]>,
+        pelvis_imu: &ImuState,
+        measured_rad: &[f32; MAX_JOINTS],
+        measured_vel_rad_s: &[f32; MAX_JOINTS],
+        dt_sec: f32,
+        desired_rad: &mut [f32; MAX_JOINTS],
+    ) -> Result<bool, rk_proto::SkillFaultCode> {
+        let baseline = rk_proto::SKILL_SLOT_BASELINE;
+        if self.skill_runtime.active_slot() == baseline
+            && self.skill_runtime.target_slot() == baseline
+        {
+            return Ok(false);
+        }
+
+        let view = match blob {
+            Some(bytes) => Some(SkillSlotView::from_blob(bytes)?),
+            None => None,
+        };
+
+        let obs_dim = view
+            .as_ref()
+            .map(|v| (v.header().obs_dim as usize).min(MAX_SKILL_OBS_DIM))
+            .unwrap_or(RESIDUAL_OBS_DIM);
+        let act_dim = view
+            .as_ref()
+            .map(|v| (v.header().act_dim as usize).min(MAX_SKILL_ACT_DIM))
+            .unwrap_or(RESIDUAL_ACT_DIM);
+
+        let full_obs = residual_policy::build_observation(
+            self.profile,
+            pelvis_imu,
+            measured_rad,
+            measured_vel_rad_s,
+            &[0.0_f32; RESIDUAL_ACT_DIM],
+            self.uvc.standup_progress(),
+            self.active_mode == ControlMode::Drive,
+        );
+        let mut obs = [0.0_f32; MAX_SKILL_OBS_DIM];
+        let copy_n = obs_dim.min(RESIDUAL_OBS_DIM);
+        obs[..copy_n].copy_from_slice(&full_obs[..copy_n]);
+
+        let mut action = [0.0_f32; MAX_SKILL_ACT_DIM];
+        let mode = self.skill_runtime.step_active(
+            view.as_ref(),
+            &obs[..obs_dim],
+            dt_sec,
+            &mut action[..act_dim],
+        )?;
+
+        let active_joints = residual_policy::active_joint_indices(self.profile);
+        let max_act = view
+            .as_ref()
+            .map(|v| v.header().max_action_rad.max(0.0_f32))
+            .unwrap_or(RESIDUAL_HOLD_MAX_RAD);
+        let apply_n = act_dim.min(RESIDUAL_ACT_DIM);
+        let blend = self.skill_runtime.blend_progress().clamp(0.0_f32, 1.0_f32);
+        match mode {
+            rk_proto::SkillMode::ResidualOnUvc => {
+                for k in 0..apply_n {
+                    if let Some(j_idx) = active_joints[k] {
+                        let i = j_idx as usize;
+                        if i < self.joint_count {
+                            let delta = (action[k] * max_act).clamp(-max_act, max_act);
+                            desired_rad[i] += delta;
+                        }
+                    }
+                }
+            }
+            rk_proto::SkillMode::DirectPdTarget => {
+                for k in 0..apply_n {
+                    if let Some(j_idx) = active_joints[k] {
+                        let i = j_idx as usize;
+                        if i < self.joint_count {
+                            let target = action[k].clamp(
+                                self.calibration[i].min_rad,
+                                self.calibration[i].max_rad,
+                            );
+                            desired_rad[i] += (target - desired_rad[i]) * blend;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enforce self-collision shield and per-joint soft limits on the modified target.
+        let phase = self.uvc.phase();
+        self.self_collision.step_and_apply(
+            self.profile,
+            self.joint_count,
+            phase,
+            0,
+            dt_sec,
+            desired_rad,
+        );
+        for i in 0..self.joint_count {
+            desired_rad[i] = desired_rad[i].clamp(
+                self.calibration[i].min_rad,
+                self.calibration[i].max_rad,
+            );
+        }
+
+        Ok(true)
+    }
+
     /// Maps the wire `RunningConfig` (Group 2) onto the kernel's local
     /// `SlipConfig`. The running crate stays `rk-proto`-agnostic; only this
     /// integrator knows the wire layout. Invalid numeric fields force the
