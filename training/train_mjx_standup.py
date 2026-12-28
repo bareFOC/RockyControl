@@ -42,7 +42,7 @@ SIM_DT = 0.005
 ACTION_REPEAT = 4  # 50 Hz policy over 200 Hz servo loop
 CTRL_DT = SIM_DT * ACTION_REPEAT
 STANDUP_DURATION_S = 2.8
-RESIDUAL_STANDUP_RAD = 0.35
+RESIDUAL_STANDUP_RAD = 0.60
 RESIDUAL_HOLD_RAD = 0.15
 
 
@@ -625,12 +625,12 @@ def build_mjx_env(
             vel_xy = jp.linalg.norm(d.qvel[0:2])
             r_quiet = jp.where(phase_p >= 1.0, 0.8 * jp.exp(-4.0 * vel_xy), 0.0)
 
-            p_action_rate = 0.08 * jp.sum(jp.square(action - state.info["prev_act"]))
-            p_action_mag = 0.02 * jp.sum(jp.square(action))
-            p_torque = 0.015 * jp.sum(jp.square(d.actuator_force / max(torque_cap_nm, 0.1)))
-            p_angvel = 0.02 * jp.sum(jp.square(d.qvel[3:6]))
+            p_action_rate = 0.01 * jp.sum(jp.square(action - state.info["prev_act"]))
+            p_action_mag = 0.002 * jp.sum(jp.square(action))
+            p_torque = 0.005 * jp.sum(jp.square(d.actuator_force / max(torque_cap_nm, 0.1)))
+            p_angvel = 0.005 * jp.sum(jp.square(d.qvel[3:6]))
 
-            reward = 2.0 * r_height + 2.5 * r_upright + r_stand_bonus + r_quiet - p_action_rate - p_action_mag - p_torque - p_angvel
+            reward = 3.0 * r_height + 3.0 * r_upright + r_stand_bonus + r_quiet - p_action_rate - p_action_mag - p_torque - p_angvel
             success = ((com_z > 0.185) & (upright > 0.94)).astype(jp.float32)
 
             obs = self._make_obs(d, action, phase_p, k_obs)
@@ -692,7 +692,9 @@ def train(
         sps = num_steps / elapsed
         r = metrics.get("eval/episode_reward", float("nan"))
         s = metrics.get("eval/episode_success", float("nan"))
-        print(f"step={num_steps:9d} | reward={r:8.2f} | success={s:.3f} | {sps:8.0f} steps/s")
+        cz = metrics.get("eval/episode_com_z", float("nan"))
+        up = metrics.get("eval/episode_upright", float("nan"))
+        print(f"step={num_steps:9d} | reward={r:8.2f} | success={s:.3f} | {sps:8.0f} steps/s | com_z={cz:.3f} | up={up:.3f}")
 
     try:
         make_inference_fn, params, metrics = ppo.train(
@@ -707,7 +709,7 @@ def train(
             num_minibatches=args.num_minibatches,
             num_updates_per_batch=4,
             discounting=0.985,
-            learning_rate=3e-4,
+            learning_rate=1e-4,
             entropy_cost=1e-3,
             num_envs=args.num_envs,
             batch_size=args.batch_size,
