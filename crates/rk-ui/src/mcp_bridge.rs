@@ -573,6 +573,7 @@ impl McpHost for RockyStudioApp {
         match self.active_screen {
             AppScreen::Dashboard => "dashboard",
             AppScreen::Control => "control",
+            AppScreen::Train => "train",
         }
     }
 
@@ -580,6 +581,10 @@ impl McpHost for RockyStudioApp {
         let target = match screen {
             "dashboard" => AppScreen::Dashboard,
             "control" => AppScreen::Control,
+            "train" => {
+                self.open_train_screen();
+                return Ok(());
+            }
             other => return Err(format!("unknown screen `{other}`")),
         };
         if target != AppScreen::Dashboard && !self.connected {

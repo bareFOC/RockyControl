@@ -4862,6 +4862,26 @@ impl CopperSimRunner {
         unsafe { self.io.as_ref() }.last_walk_quality()
     }
 
+    /// Returns `(hybrid_enabled, has_weights, checksum)` for the live kernel's residual policy gate.
+    pub fn residual_policy_status(&self) -> (bool, bool, Option<u32>) {
+        let k = unsafe { self.io.as_ref() }.task.kernel();
+        (
+            k.residual_policy_mode() == rk_control::ResidualPolicyMode::HybridResidual,
+            k.has_residual_policy_weights(),
+            k.residual_policy_checksum(),
+        )
+    }
+
+    /// Switches the live kernel between `BaselineOnly` (`false`) and opt-in `HybridResidual` (`true`).
+    pub fn set_residual_policy_hybrid(&mut self, hybrid: bool) {
+        let mode = if hybrid {
+            rk_control::ResidualPolicyMode::HybridResidual
+        } else {
+            rk_control::ResidualPolicyMode::BaselineOnly
+        };
+        self.io_mut().task.kernel_mut().set_residual_policy_mode(mode);
+    }
+
     /// Reset the global deterministic clock. Only valid before the first tick
     /// has been stepped: once the task has registered its `Ticker`, resetting
     /// the clock strands an alarm in the process-global queue and the control

@@ -97,6 +97,14 @@ pub trait RobotTransport {
         None
     }
     fn inject_corrupted_frame(&mut self) {}
+    /// Returns `(hybrid_enabled, has_weights, checksum)` when the transport exposes a local kernel.
+    fn residual_policy_status(&self) -> Option<(bool, bool, Option<u32>)> {
+        None
+    }
+    /// Toggles `BaselineOnly` (`false`) vs. opt-in `HybridResidual` (`true`) on supported transports.
+    fn set_residual_policy_hybrid(&mut self, _hybrid: bool) -> bool {
+        false
+    }
     /// Status LED state from the firmware LED mode state machine (Sim mode only).
     /// Default false for wired transports that have no simulated LED side effect.
     /// Evaluated by `post_tick` outside the recorded kernel tick stream.
@@ -441,6 +449,15 @@ impl RobotTransport for SimTransport {
 
     fn inject_corrupted_frame(&mut self) {
         self.runner.inject_corrupted_frame();
+    }
+
+    fn residual_policy_status(&self) -> Option<(bool, bool, Option<u32>)> {
+        Some(self.runner.residual_policy_status())
+    }
+
+    fn set_residual_policy_hybrid(&mut self, hybrid: bool) -> bool {
+        self.runner.set_residual_policy_hybrid(hybrid);
+        true
     }
 
     fn sim_led_on(&self) -> bool {

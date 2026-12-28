@@ -17,6 +17,7 @@ mod responsive;
 mod sim_tab;
 mod theme;
 mod top_bar;
+mod train_screen;
 mod urdf_panel;
 
 use std::collections::VecDeque;
@@ -39,6 +40,7 @@ use rk_viewport::{HumanoidViewport, ViewportInteraction};
 pub use responsive::{FormFactor, UiMetrics};
 use responsive::apply_responsive_style;
 pub use theme::ThemePreference;
+pub use train_screen::{TrainPreset, TrainStage, TrainUiState};
 use urdf_panel::McuModelSyncState;
 use web_time::Instant;
 
@@ -114,6 +116,7 @@ thread_local! {
 pub enum AppScreen {
     Dashboard,
     Control,
+    Train,
 }
 
 /// Docked engineering workbenches toggled from the Control page Tool Rail / Thumb Bar.
@@ -329,6 +332,8 @@ pub struct RockyStudioApp {
     safety_toast: Option<SafetyToast>,
     /// Last (E-Stop, fault) pair used to detect state transitions for toasts.
     last_safety_signature: (bool, FaultFlags),
+    /// Dedicated `Train` tab UI and local Fedora training bridge state.
+    pub train: TrainUiState,
 }
 
 impl RockyStudioApp {
@@ -420,6 +425,7 @@ impl RockyStudioApp {
             saved_recovery_gains: None,
             safety_toast: None,
             last_safety_signature: (false, FaultFlags::empty()),
+            train: TrainUiState::default(),
         }
     }
 
@@ -996,7 +1002,9 @@ impl RockyStudioApp {
             self.sim_control_accum_sec = 0.0;
             self.sim_catchup_cap_hit = false;
             self.sim_time_sec += dt_sec as f64;
-            self.active_screen = AppScreen::Dashboard;
+            if self.active_screen == AppScreen::Control {
+                self.active_screen = AppScreen::Dashboard;
+            }
         }
         self.update_safety_toast();
 
@@ -1004,6 +1012,7 @@ impl RockyStudioApp {
         // from DesktopWrapper::logic so hidden windows still service requests.
         #[cfg(target_arch = "wasm32")]
         self.pump_mcp_bridge(&ctx);
+        self.pump_training_bridge(&ctx);
 
         // 4. Contextual Top Command Bar (Daylight paper-white with 1 px hairline divider)
         let top_h = self.ui_metrics.top_bar_height;
@@ -1061,6 +1070,7 @@ impl RockyStudioApp {
                                     Some(t) => t.label(),
                                     None => "Control",
                                 },
+                                AppScreen::Train => "Train",
                             };
                             ui.label(
                                 RichText::new(format!(
@@ -1085,6 +1095,7 @@ impl RockyStudioApp {
             .show(ui, |ui| match self.active_screen {
                 AppScreen::Dashboard => self.render_dashboard_screen(ui),
                 AppScreen::Control => self.render_control_screen(ui),
+                AppScreen::Train => self.render_train_screen(ui),
             });
 
         // Optional Calibration JSON import modal

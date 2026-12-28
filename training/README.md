@@ -69,6 +69,13 @@ Local presets automatically disable JAX's default 75% upfront VRAM grab (`XLA_PY
    ```
    Use `--preset local-3050-4gb` if your RTX 3050 has 4 GB VRAM or if you hit an OOM error. Expect roughly 2–4x slower throughput on an RTX 3050 than on a cloud T4 (so local runs are great for fast checks, reward tuning, and Stage A; cloud GPUs excel at long Stage B sweeps).
 
+5. **Optional — connect Rocky Studio's dedicated `Train` tab live:**
+   ```sh
+   source .venv/bin/activate
+   python3 training/training_bridge.py --port 7799
+   ```
+   Then open the **`Train`** tab in Rocky Studio's top bar (`Train | Teach | Drive`) and click **Connect Bridge** to view GPU status, start/stop runs, stream reward/success plots, and run torque audits live.
+
 ## Option B: Cloud GPU Training (Colab / Kaggle / RunPod)
 
 Open `training/colab_train_rocky_mjx.ipynb`, select a GPU runtime (T4/L4/A100), and run cells 1–7. Stage A and Stage B use `--preset cloud-t4` (switch to `cloud-a100` on L4/A100) and write independently to `training/checkpoints/cloud/`.

@@ -48,6 +48,7 @@ pub use residual_policy::{
 };
 pub use slip::{FlightDetector, SlipConfig, SlipController, SlipInputs, SlipOutput, SlipPhase};
 pub use uvc::{LegIkAngles, UvcController, UvcPhase, UvcStepOutput, solve_leg_ik};
+pub use rk_robot_profile::generated::humanoid::TOTAL_MASS_KG as HUMANOID_TOTAL_MASS_KG;
 
 pub const DEFAULT_BASE_SLEW_RAD_PER_SEC: f32 = 2.0;
 pub const BALANCE_SLEW_RAD_PER_SEC: f32 = 6.8;
@@ -539,6 +540,16 @@ impl DirectServoKernel {
     /// Clears installed residual policy weights and resets policy state.
     pub fn clear_residual_policy_weights(&mut self) {
         self.residual_policy.set_weights(None);
+    }
+
+    /// True when validated residual policy weights are installed.
+    pub const fn has_residual_policy_weights(&self) -> bool {
+        self.residual_policy.has_weights()
+    }
+
+    /// FNV-1a checksum of installed residual policy weights, if any.
+    pub const fn residual_policy_checksum(&self) -> Option<u32> {
+        self.residual_policy.weights_checksum()
     }
 
     /// Last applied normalized residual actions in `[-1.0, 1.0]`.

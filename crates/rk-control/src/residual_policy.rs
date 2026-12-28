@@ -336,6 +336,13 @@ impl ResidualPolicyState {
         self.weights.is_some()
     }
 
+    pub const fn weights_checksum(&self) -> Option<u32> {
+        match self.weights {
+            Some(w) => Some(w.checksum),
+            None => None,
+        }
+    }
+
     pub const fn last_action(&self) -> &[f32; RESIDUAL_ACT_DIM] {
         &self.last_applied_action
     }

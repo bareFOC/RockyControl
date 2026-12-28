@@ -23,7 +23,7 @@ impl RockyStudioApp {
             ui.spacing_mut().item_spacing.x = 8.0;
 
             // Left Zone: Navigation + Wordmark + Authority Toggle + Tabular Match Readout
-            if self.active_screen == AppScreen::Control {
+            if matches!(self.active_screen, AppScreen::Control | AppScreen::Train) {
                 let back_btn = egui::Button::new(
                     RichText::new("< Back")
                         .strong()
@@ -57,21 +57,51 @@ impl RockyStudioApp {
                 );
             }
 
-            if self.connected && self.active_screen == AppScreen::Control {
-                // Segmented Authority Toggle: Teach | Drive
+            if (self.connected && self.active_screen == AppScreen::Control)
+                || self.active_screen == AppScreen::Train
+            {
+                // Segmented Mode Toggle: Train | Teach | Drive
                 egui::Frame::new()
                     .fill(theme::bg_subtle())
                     .corner_radius(CornerRadius::same(9))
                     .inner_margin(Margin::same(3))
                     .stroke(Stroke::new(1.0, theme::border_hairline()))
                     .show(ui, |ui| {
-                        ui.add_enabled_ui(!estop, |ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            let is_teach = self.model.requested_mode == ControlMode::Teach;
-                            let is_drive = self.model.requested_mode == ControlMode::Drive;
-                            let seg_h = (m.authority_btn_height - 6.0).max(32.0);
-                            let seg_w = if is_portrait { 56.0 } else { 66.0 };
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let is_train = self.active_screen == AppScreen::Train;
+                        let is_teach = !is_train && self.model.requested_mode == ControlMode::Teach;
+                        let is_drive = !is_train && self.model.requested_mode == ControlMode::Drive;
+                        let seg_h = (m.authority_btn_height - 6.0).max(32.0);
+                        let seg_w = if is_portrait { 52.0 } else { 62.0 };
 
+                        let train_btn = egui::Button::new(
+                            RichText::new("Train")
+                                .strong()
+                                .size(12.5)
+                                .color(if is_train {
+                                    Color32::WHITE
+                                } else {
+                                    theme::ink_secondary()
+                                }),
+                        )
+                        .fill(if is_train {
+                            theme::accent_combo()
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(seg_w, seg_h))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui
+                            .add(train_btn)
+                            .on_hover_text("Open training workbench (torque audit, presets, live bridge, policy gate)")
+                            .clicked()
+                        {
+                            self.open_train_screen();
+                        }
+
+                        ui.add_enabled_ui(self.connected && !estop, |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             let teach_btn = egui::Button::new(
                                 RichText::new("Teach")
                                     .strong()
@@ -91,6 +121,7 @@ impl RockyStudioApp {
                             .min_size(Vec2::new(seg_w, seg_h))
                             .corner_radius(CornerRadius::same(6));
                             if ui.add(teach_btn).clicked() {
+                                self.active_screen = AppScreen::Control;
                                 self.model.set_authority_mode(ControlMode::Teach);
                             }
 
@@ -113,13 +144,14 @@ impl RockyStudioApp {
                             .min_size(Vec2::new(seg_w, seg_h))
                             .corner_radius(CornerRadius::same(6));
                             if ui.add(drive_btn).clicked() {
+                                self.active_screen = AppScreen::Control;
                                 self.model.set_authority_mode(ControlMode::Drive);
                             }
                         });
                     });
 
-                // Unboxed tabular live match status (Landscape)
-                if !is_portrait {
+                // Unboxed tabular live match status (Landscape, Control view only)
+                if !is_portrait && self.connected && self.active_screen == AppScreen::Control {
                     ui.separator();
 
                     let fallen = telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF);
@@ -324,6 +356,27 @@ impl RockyStudioApp {
                         } else {
                             self.active_tool = Some(self.last_tool);
                         }
+                    }
+                }
+
+                // Dashboard quick-entry button to the dedicated Train tab
+                if self.active_screen == AppScreen::Dashboard {
+                    let train_btn = egui::Button::new(
+                        RichText::new("Train")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::accent_combo()),
+                    )
+                    .fill(theme::accent_combo_soft())
+                    .stroke(Stroke::new(1.0, theme::accent_combo()))
+                    .min_size(Vec2::new(if is_portrait { 58.0 } else { 70.0 }, m.authority_btn_height))
+                    .corner_radius(CornerRadius::same(8));
+                    if ui
+                        .add(train_btn)
+                        .on_hover_text("Open dedicated Train tab (torque audit, presets, live Fedora bridge)")
+                        .clicked()
+                    {
+                        self.open_train_screen();
                     }
                 }
 
