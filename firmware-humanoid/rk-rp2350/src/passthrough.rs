@@ -1,19 +1,21 @@
-//! RP2350 BareFOC bus-passthrough server (`--features passthrough`).
+//! RP2350 bus-passthrough server (`--features passthrough`).
 //!
-//! Bridges `barefoc-passthrough` to `i3c_simplefoc`'s PIO I3C buses so
-//! `bareConfig` can scan, configure, and calibrate servos over the 2nd USB
-//! CDC-ACM port (`--features usb-cdc,passthrough`) or UDP `:7779`
+//! Bridges `bareboot-passthrough`'s v1.1 [`PassthroughServer`] to
+//! `i3c_simplefoc`'s PIO I3C buses so `bareConfig` can scan, configure, and
+//! calibrate servos over the 2nd USB CDC-ACM port
+//! (`--features usb-cdc,passthrough`) or UDP `:7779`
 //! (`--features usb-net,passthrough`) while Rocky is disarmed (`Teach`).
 
 #![cfg(feature = "passthrough")]
 
 use core::cell::RefCell;
 
-use critical_section::Mutex;
-use rk_multibus::passthrough::{
-    BUS_CAP_I2C, BUS_CAP_LOCAL, BusAccess, LocalControlTable, PassthroughServer, PioPassthroughBus,
+use bareboot_passthrough::{
+    BUS_CAP_I2C, BUS_CAP_LOCAL, BUS_LOCAL, BusAccess, LocalControlTable, PassthroughServer,
     StatusCode, MAX_FRAME_LEN,
 };
+use critical_section::Mutex;
+use rk_multibus::passthrough::PioPassthroughBus;
 
 use crate::i3c_simplefoc::{
     MAX_I3C_BUSES, bus_frequency_hz, is_fc_armed, set_bus_frequency_hz, set_passthrough_active,
@@ -92,7 +94,7 @@ impl BusAccess for RpPassthroughBus {
     }
 
     fn write(&mut self, bus: u8, node: u8, reg: u16, bytes: &[u8]) -> Result<(), StatusCode> {
-        if bus == rk_multibus::passthrough::BUS_LOCAL {
+        if bus == BUS_LOCAL {
             return self.local_write(reg, bytes);
         }
         with_passthrough_buses(|buses| {
@@ -112,7 +114,7 @@ impl BusAccess for RpPassthroughBus {
     }
 
     fn read(&mut self, bus: u8, node: u8, reg: u16, out: &mut [u8]) -> Result<(), StatusCode> {
-        if bus == rk_multibus::passthrough::BUS_LOCAL {
+        if bus == BUS_LOCAL {
             return self.local_read(reg, out);
         }
         with_passthrough_buses(|buses| {
@@ -128,6 +130,40 @@ impl BusAccess for RpPassthroughBus {
                 set_passthrough_active,
             );
             adapter.read(bus, node, reg, out)
+        })
+    }
+
+    fn raw_write(&mut self, bus: u8, node: u8, payload: &[u8]) -> Result<(), StatusCode> {
+        with_passthrough_buses(|buses| {
+            let mut adapter = PioPassthroughBus::<MAX_I3C_BUSES>::new(
+                FW_VERSION,
+                [
+                    buses[0].take(),
+                    buses[1].take(),
+                    buses[2].take(),
+                    buses[3].take(),
+                ],
+                is_fc_armed,
+                set_passthrough_active,
+            );
+            adapter.raw_write(bus, node, payload)
+        })
+    }
+
+    fn raw_read(&mut self, bus: u8, node: u8, out: &mut [u8]) -> Result<usize, StatusCode> {
+        with_passthrough_buses(|buses| {
+            let mut adapter = PioPassthroughBus::<MAX_I3C_BUSES>::new(
+                FW_VERSION,
+                [
+                    buses[0].take(),
+                    buses[1].take(),
+                    buses[2].take(),
+                    buses[3].take(),
+                ],
+                is_fc_armed,
+                set_passthrough_active,
+            );
+            adapter.raw_read(bus, node, out)
         })
     }
 

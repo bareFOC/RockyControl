@@ -48,6 +48,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bareboot-passthrough"
+version = "0.1.0"
+dependencies = [
+ "embedded-io 0.6.1",
+]
+
+[[package]]
 name = "barefoc-master"
 version = "0.1.0"
 source = "git+https://github.com/bareFOC/barefoc-master.git?rev=6c3d27634505b017e7a074738751edf55dffaf80#6c3d27634505b017e7a074738751edf55dffaf80"
@@ -56,16 +63,6 @@ dependencies = [
  "embedded-hal 1.0.0",
  "embedded-io 0.6.1",
  "heapless 0.8.0",
-]
-
-[[package]]
-name = "barefoc-passthrough"
-version = "0.1.0"
-source = "git+https://github.com/bareFOC/barefoc-comms.git?rev=fca26e446728311ee6e946c67eaf19afdcba6455#fca26e446728311ee6e946c67eaf19afdcba6455"
-dependencies = [
- "barefoc-master",
- "embedded-hal 1.0.0",
- "embedded-io 0.6.1",
 ]
 
 [[package]]
@@ -1344,8 +1341,8 @@ dependencies = [
 name = "rk-multibus"
 version = "0.1.0"
 dependencies = [
+ "bareboot-passthrough",
  "barefoc-master",
- "barefoc-passthrough",
  "embedded-hal 1.0.0",
  "rk-control",
  "rk-proto",
@@ -1379,6 +1376,7 @@ dependencies = [
 name = "rk-rp2350"
 version = "0.1.0"
 dependencies = [
+ "bareboot-passthrough",
  "cortex-m",
  "cortex-m-rt",
  "critical-section",

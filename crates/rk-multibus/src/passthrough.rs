@@ -1,18 +1,27 @@
-//! Shared BareFOC bus-passthrough adapter and stream framer (`--features passthrough`).
+//! Shared bus-passthrough adapter (`--features passthrough`).
 //!
-//! Bridges `barefoc_passthrough::PassthroughServer` to Rocky's [`PioI3c`] bus
-//! boundary so both RP2350 and ESP32-P4 expose the exact same safety-gated
-//! passthrough protocol (`OP_ENTER` requires `all_disarmed()`, watchdog/exit
+//! Bridges `bareboot-passthrough`'s v1.1 [`PassthroughServer`] to Rocky's
+//! [`PioI3c`] bus boundary so both RP2350 and ESP32-P4 expose the exact same
+//! safety-gated protocol (`OP_ENTER` requires `all_disarmed()`, watchdog/exit
 //! broadcasts `REG_TORQUE_ENABLE = 0` and restores normal 200 Hz control).
+//!
+//! Register transfers keep the two-byte big-endian pointer framing of
+//! [`I2cTransport`]. Raw transfers ([`OP_RAW_WRITE`] / [`OP_RAW_READ`]) carry
+//! the caller's bytes verbatim: no register prefix, no `0xFFFF` sentinel and
+//! no zero-filled read padding.
 
 use barefoc_master::{
-    bus_kind, BusKind, I2cTransport, Transport, TransportError, BROADCAST_ID,
-    BUS_I2C_BASE, PT_HEADER_LEN, PT_MAX_PAYLOAD,
-    PT_OVERHEAD, PT_SYNC, REG_TORQUE_ENABLE,
+    I2cTransport, Transport, TransportError, BROADCAST_ID, REG_TORQUE_ENABLE,
 };
-pub use barefoc_master::{BUS_CAP_I2C, BUS_CAP_LOCAL, BUS_LOCAL, MAX_FRAME_LEN, StatusCode};
-pub use barefoc_passthrough::{
-    BusAccess, LocalControlTable, Mode, PassthroughServer, ServerError, DEFAULT_WATCHDOG_MS,
+
+// The codec, safety FSM and wire framing have a single source of truth in
+// `bareboot-passthrough`; re-export the pieces used by firmware and tests.
+pub use bareboot_passthrough::{
+    bus_kind, encode_frame, BusAccess, BusKind, Frame, LocalControlTable, Mode,
+    PassthroughFramer, PassthroughServer, ServerError, StatusCode, BUS_CAP_I2C, BUS_CAP_LOCAL,
+    BUS_I2C_BASE, BUS_LOCAL, DEFAULT_WATCHDOG_MS, MAX_FRAME_LEN, OP_ENTER, OP_EXIT, OP_PING,
+    OP_RAW_READ, OP_RAW_WRITE, OP_WRITE, PROTOCOL_VERSION, PT_MAX_PAYLOAD, RESP_ENTER,
+    RESP_RAW_READ, RESP_RAW_WRITE,
 };
 
 use crate::transport::{PioError, PioI3c, PioI3cBus};
@@ -20,6 +29,16 @@ use crate::transport::{PioError, PioI3c, PioI3cBus};
 const PT_I2C_FRAME_CAP: usize = 2 + PT_MAX_PAYLOAD;
 const I2C_SCAN_START: u8 = 0x08;
 const I2C_SCAN_END: u8 = 0x77;
+
+/// Per-transaction deadline (ms) applied to every passthrough bus access.
+///
+/// 100 ms stays well below the 250 ms hardware watchdog (executor
+/// starvation is bounded to 100 ms per transaction, control path keeps
+/// its own 8 ms driver default) while exceeding legitimate slave-stretch
+/// windows — notably STM32H5 sector erase (~tens of ms) during Katapult
+/// flashes, which a 20 ms deadline aborts mid-frame (bench-verified
+/// 2026-12-08: deterministic desync at sector boundaries).
+pub const PASSTHROUGH_TRANSACTION_DEADLINE_MS: u32 = 100;
 
 /// Wrapper allowing `&mut dyn PioI3c` to be passed to [`PioI3cBus`].
 struct DynPioRef<'a>(&'a mut dyn PioI3c);
@@ -32,12 +51,24 @@ impl PioI3c for DynPioRef<'_> {
     fn probe(&mut self, address: u8) -> Result<(), PioError> {
         self.0.probe(address)
     }
+
+    fn set_transaction_deadline_ms(&mut self, deadline_ms: Option<u32>) {
+        self.0.set_transaction_deadline_ms(deadline_ms);
+    }
+
+    fn transaction_deadline_ms(&self) -> Option<u32> {
+        self.0.transaction_deadline_ms()
+    }
 }
 
-fn map_transport_err<E>(err: TransportError<E>) -> StatusCode {
+/// Map a register-path transport error to a wire status. The concrete bus
+/// error is `PioError`, so a driver deadline expiry (`PioError::Timeout`)
+/// maps to `BusTimeout` here just as it does on the raw path.
+fn map_transport_err(err: TransportError<PioError>) -> StatusCode {
     match err {
-        TransportError::NoAcknowledge => StatusCode::BusNak,
         TransportError::Timeout => StatusCode::BusTimeout,
+        TransportError::Bus(PioError::Timeout) => StatusCode::BusTimeout,
+        TransportError::NoAcknowledge => StatusCode::BusNak,
         TransportError::BufferTooSmall | TransportError::InvalidAddress(_) => {
             StatusCode::InvalidLength
         }
@@ -46,82 +77,17 @@ fn map_transport_err<E>(err: TransportError<E>) -> StatusCode {
     }
 }
 
-/// Incremental byte-stream framer for BareFOC passthrough packets.
-///
-/// Resynchronizes on [`PT_SYNC`] (`0xA5`), reads the 8-byte header to learn
-/// `payload_len`, and yields complete `[0xA5..crc16]` slices to `on_frame`.
-pub struct PassthroughFramer {
-    buf: [u8; MAX_FRAME_LEN],
-    len: usize,
-    expected_len: Option<usize>,
-}
-
-impl Default for PassthroughFramer {
-    fn default() -> Self {
-        Self::new()
+fn map_pio_err(err: PioError) -> StatusCode {
+    match err {
+        PioError::Timeout => StatusCode::BusTimeout,
+        PioError::NoAcknowledge => StatusCode::BusNak,
+        // Every other driver fault is a bus-level failure, aligned with the
+        // register path (`TransportError::Bus(_) => BusNak`).
+        PioError::Bus | PioError::ArbitrationLoss | PioError::Other => StatusCode::BusNak,
     }
 }
 
-impl PassthroughFramer {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0u8; MAX_FRAME_LEN],
-            len: 0,
-            expected_len: None,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.len = 0;
-        self.expected_len = None;
-    }
-
-    /// Push a single byte; when a complete frame is assembled, copies it into
-    /// `out` and returns its byte length.
-    pub fn push_byte(&mut self, b: u8, out: &mut [u8; MAX_FRAME_LEN]) -> Option<usize> {
-        if self.len == 0 && b != PT_SYNC {
-            return None;
-        }
-        if self.len < MAX_FRAME_LEN {
-            self.buf[self.len] = b;
-            self.len += 1;
-        } else {
-            self.reset();
-            return None;
-        }
-
-        if self.expected_len.is_none() && self.len == PT_HEADER_LEN {
-            let payload_len = self.buf[7] as usize;
-            if payload_len > PT_MAX_PAYLOAD {
-                self.reset();
-                return None;
-            }
-            self.expected_len = Some(PT_OVERHEAD + payload_len);
-        }
-
-        if let Some(total) = self.expected_len {
-            if self.len >= total {
-                out[..total].copy_from_slice(&self.buf[..total]);
-                self.reset();
-                return Some(total);
-            }
-        }
-        None
-    }
-
-    /// Push incoming bytes from a USB CDC-ACM stream and invoke `on_frame` for
-    /// each complete frame.
-    pub fn push_bytes(&mut self, bytes: &[u8], mut on_frame: impl FnMut(&[u8])) {
-        let mut scratch = [0u8; MAX_FRAME_LEN];
-        for &b in bytes {
-            if let Some(total) = self.push_byte(b, &mut scratch) {
-                on_frame(&scratch[..total]);
-            }
-        }
-    }
-}
-
-/// [`BusAccess`] implementation bridging `barefoc-passthrough` to `N` [`PioI3c`]
+/// [`BusAccess`] implementation bridging `bareboot-passthrough` to `N` [`PioI3c`]
 /// actuator buses and a [`LocalControlTable`] (`0xF0`).
 pub struct PioPassthroughBus<'a, const N: usize> {
     pub local: LocalControlTable,
@@ -185,10 +151,11 @@ impl<const N: usize> BusAccess for PioPassthroughBus<'_, N> {
             return self.local.write(reg, bytes);
         }
         let pio = self.i2c_bus(bus)?;
+        pio.set_transaction_deadline_ms(Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS));
         let mut i2c = PioI3cBus::new(DynPioRef(pio));
-        I2cTransport::<_, PT_I2C_FRAME_CAP>::new(&mut i2c)
-            .write(node, reg, bytes)
-            .map_err(map_transport_err)
+        let result = I2cTransport::<_, PT_I2C_FRAME_CAP>::new(&mut i2c).write(node, reg, bytes);
+        i2c.bus_mut().set_transaction_deadline_ms(None);
+        result.map_err(map_transport_err)
     }
 
     fn read(&mut self, bus: u8, node: u8, reg: u16, out: &mut [u8]) -> Result<(), StatusCode> {
@@ -196,16 +163,37 @@ impl<const N: usize> BusAccess for PioPassthroughBus<'_, N> {
             return self.local.read(reg, out);
         }
         let pio = self.i2c_bus(bus)?;
-        if reg == 0xFFFF {
-            return pio.transaction(node, &[0xFF, 0xFF], out).map_err(|err| match err {
-                PioError::NoAcknowledge => StatusCode::BusNak,
-                _ => StatusCode::BusTimeout,
-            });
-        }
+        pio.set_transaction_deadline_ms(Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS));
         let mut i2c = PioI3cBus::new(DynPioRef(pio));
-        I2cTransport::<_, PT_I2C_FRAME_CAP>::new(&mut i2c)
-            .read(node, reg, out)
-            .map_err(map_transport_err)
+        let result = I2cTransport::<_, PT_I2C_FRAME_CAP>::new(&mut i2c).read(node, reg, out);
+        i2c.bus_mut().set_transaction_deadline_ms(None);
+        result.map_err(map_transport_err)
+    }
+
+    fn raw_write(&mut self, bus: u8, node: u8, payload: &[u8]) -> Result<(), StatusCode> {
+        if bus_kind(bus) == BusKind::Local {
+            return Err(StatusCode::InvalidBus);
+        }
+        let pio = self.i2c_bus(bus)?;
+        pio.set_transaction_deadline_ms(Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS));
+        let result = pio.transaction(node, payload, &mut []);
+        pio.set_transaction_deadline_ms(None);
+        result.map_err(map_pio_err)
+    }
+
+    fn raw_read(&mut self, bus: u8, node: u8, out: &mut [u8]) -> Result<usize, StatusCode> {
+        if bus_kind(bus) == BusKind::Local {
+            return Err(StatusCode::InvalidBus);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let pio = self.i2c_bus(bus)?;
+        pio.set_transaction_deadline_ms(Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS));
+        let result = pio.transaction(node, &[], out);
+        pio.set_transaction_deadline_ms(None);
+        result.map_err(map_pio_err)?;
+        Ok(out.len())
     }
 
     fn send_packet(&mut self, _bus: u8, _packet: &[u8]) -> Result<(), StatusCode> {
@@ -215,6 +203,7 @@ impl<const N: usize> BusAccess for PioPassthroughBus<'_, N> {
     fn scan_i2c(&mut self, bus: u8, mask: &mut [u8; 16]) -> Result<(), StatusCode> {
         mask.fill(0);
         let pio = self.i2c_bus(bus)?;
+        pio.set_transaction_deadline_ms(Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS));
         for addr in I2C_SCAN_START..=I2C_SCAN_END {
             // In I3C mode skip the 1-bit-from-0x7E addresses that STM32H503
             // I3C2 treats as a corrupted broadcast header. Static I2C targets
@@ -227,18 +216,21 @@ impl<const N: usize> BusAccess for PioPassthroughBus<'_, N> {
                 mask[(addr >> 3) as usize] |= 1u8 << (addr & 0x07);
             }
         }
+        pio.set_transaction_deadline_ms(None);
         Ok(())
     }
 
     fn broadcast_disarm(&mut self) -> Result<(), StatusCode> {
         for slot in &mut self.buses {
             if let Some(pio) = slot.as_deref_mut() {
+                pio.set_transaction_deadline_ms(Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS));
                 let mut i2c = PioI3cBus::new(DynPioRef(pio));
                 let _ = I2cTransport::<_, PT_I2C_FRAME_CAP>::new(&mut i2c).write(
                     BROADCAST_ID,
                     REG_TORQUE_ENABLE,
                     &[0],
                 );
+                i2c.bus_mut().set_transaction_deadline_ms(None);
             }
         }
         Ok(())
@@ -259,10 +251,7 @@ impl<const N: usize> BusAccess for PioPassthroughBus<'_, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barefoc_master::{
-        encode_frame, Frame, OP_ENTER, OP_EXIT, OP_PING, OP_WRITE, PROTOCOL_VERSION, RESP_ENTER,
-    };
-    use barefoc_passthrough::PassthroughServer;
+    use std::{vec, vec::Vec};
 
     struct FakeServoBus {
         regs: [u8; 512],
@@ -289,6 +278,37 @@ mod tests {
         }
     }
 
+    /// Captures bare transactions so raw paths can be checked for the absence
+    /// of a register prefix, sentinel bytes and zero-filled read padding.
+    struct RawCaptureBus {
+        writes: Vec<(u8, Vec<u8>)>,
+        reads: Vec<(u8, usize)>,
+    }
+
+    impl RawCaptureBus {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                reads: Vec::new(),
+            }
+        }
+    }
+
+    impl PioI3c for RawCaptureBus {
+        fn transaction(&mut self, address: u8, tx: &[u8], rx: &mut [u8]) -> Result<(), PioError> {
+            if !tx.is_empty() {
+                self.writes.push((address, tx.to_vec()));
+            }
+            if !rx.is_empty() {
+                self.reads.push((address, rx.len()));
+                for (i, byte) in rx.iter_mut().enumerate() {
+                    *byte = 0x10 + i as u8;
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn req_frame(opcode: u8, bus: u8, node: u8, reg: u16, payload: &[u8], out: &mut [u8]) -> usize {
         let [hi, lo] = reg.to_be_bytes();
         encode_frame(
@@ -310,16 +330,23 @@ mod tests {
     fn framer_splits_chunked_frames_and_ignores_noise() {
         let mut raw = [0u8; MAX_FRAME_LEN];
         let n = req_frame(OP_PING, 0, 0x20, 0, &[], &mut raw);
+        let mut frame_buf = [0u8; MAX_FRAME_LEN];
         let mut framer = PassthroughFramer::new();
         let mut count = 0usize;
-        framer.push_bytes(&[0x00, 0x55], |_| count += 1);
-        assert_eq!(count, 0);
-        framer.push_bytes(&raw[..4], |_| count += 1);
-        assert_eq!(count, 0);
-        framer.push_bytes(&raw[4..n], |frame| {
-            assert_eq!(frame, &raw[..n]);
-            count += 1;
-        });
+        // Feed across chunk boundaries with one persistent assembly buffer, as
+        // the USB CDC and UDP tasks do.
+        for &byte in &[0x00, 0x55] {
+            assert!(framer.push_byte(byte, &mut frame_buf).is_none());
+        }
+        for &byte in &raw[..4] {
+            assert!(framer.push_byte(byte, &mut frame_buf).is_none());
+        }
+        for &byte in &raw[4..n] {
+            if let Some(len) = framer.push_byte(byte, &mut frame_buf) {
+                assert_eq!(&frame_buf[..len], &raw[..n]);
+                count += 1;
+            }
+        }
         assert_eq!(count, 1);
     }
 
@@ -354,5 +381,113 @@ mod tests {
             f32::from_le_bytes(bus0.regs[0x130..0x134].try_into().unwrap()),
             0.75_f32
         );
+    }
+
+    #[test]
+    fn raw_write_sends_single_byte_strobe_without_register_prefix() {
+        let mut bus0 = RawCaptureBus::new();
+        let access = PioPassthroughBus::new(0x0001_0000, [Some(&mut bus0), None], || false, |_| {});
+        let mut server = PassthroughServer::new((), (), access);
+
+        let mut req = [0u8; MAX_FRAME_LEN];
+        let mut resp = [0u8; MAX_FRAME_LEN];
+
+        let n = req_frame(OP_ENTER, 0xFF, BROADCAST_ID, 0, &[], &mut req);
+        let _ = server.handle_frame(&req[..n], 10, &mut resp).unwrap();
+        assert_eq!(resp[5], StatusCode::Ok as u8);
+
+        // I2C_CMD_ENTER_BOOTLOADER is a 1-byte strobe: no 0x0188/0xFFFF prefix.
+        let n = encode_frame(&Frame::raw_write(0x00, 0x20, &[0x01]), &mut req).unwrap();
+        let _ = server.handle_frame(&req[..n], 20, &mut resp).unwrap();
+        assert_eq!(resp[2], RESP_RAW_WRITE);
+        assert_eq!(resp[5], StatusCode::Ok as u8);
+
+        drop(server);
+        assert_eq!(bus0.writes, vec![(0x20, vec![0x01])]);
+        assert!(bus0.reads.is_empty());
+    }
+
+    #[test]
+    fn raw_read_performs_bare_n_byte_read() {
+        let mut bus0 = RawCaptureBus::new();
+        let access = PioPassthroughBus::new(0x0001_0000, [Some(&mut bus0), None], || false, |_| {});
+        let mut server = PassthroughServer::new((), (), access);
+
+        let mut req = [0u8; MAX_FRAME_LEN];
+        let mut resp = [0u8; MAX_FRAME_LEN];
+
+        let n = req_frame(OP_ENTER, 0xFF, BROADCAST_ID, 0, &[], &mut req);
+        let _ = server.handle_frame(&req[..n], 10, &mut resp).unwrap();
+        assert_eq!(resp[5], StatusCode::Ok as u8);
+
+        // The request carries `read_len` in the header and an empty payload.
+        let n = encode_frame(&Frame::raw_read(0x00, 0x20, 5), &mut req).unwrap();
+        let _ = server.handle_frame(&req[..n], 20, &mut resp).unwrap();
+        assert_eq!(resp[2], RESP_RAW_READ);
+        assert_eq!(resp[5], StatusCode::Ok as u8);
+        assert_eq!(resp[7], 5);
+        assert_eq!(&resp[8..13], &[0x10, 0x11, 0x12, 0x13, 0x14]);
+
+        drop(server);
+        assert_eq!(bus0.reads, vec![(0x20, 5)]);
+        assert!(bus0.writes.is_empty());
+    }
+
+    /// Bus whose every transaction deadline-expires; records the deadline
+    /// override in force during each transaction.
+    struct TimeoutBus {
+        active_deadline: Option<u32>,
+        seen_deadlines: Vec<Option<u32>>,
+    }
+
+    impl PioI3c for TimeoutBus {
+        fn transaction(
+            &mut self,
+            _address: u8,
+            _tx: &[u8],
+            _rx: &mut [u8],
+        ) -> Result<(), PioError> {
+            self.seen_deadlines.push(self.active_deadline);
+            Err(PioError::Timeout)
+        }
+
+        fn set_transaction_deadline_ms(&mut self, deadline_ms: Option<u32>) {
+            self.active_deadline = deadline_ms;
+        }
+
+        fn transaction_deadline_ms(&self) -> Option<u32> {
+            self.active_deadline
+        }
+    }
+
+    #[test]
+    fn timeout_maps_to_bus_timeout_on_all_paths_and_restores_deadline() {
+        let mut bus0 = TimeoutBus {
+            active_deadline: None,
+            seen_deadlines: Vec::new(),
+        };
+        let mut access =
+            PioPassthroughBus::new(0x0001_0000, [Some(&mut bus0), None], || false, |_| {});
+
+        // Register paths (write + the two transactions of a read) and the
+        // raw paths must all surface the driver timeout as `BusTimeout`.
+        assert_eq!(
+            access.write(0x00, 0x20, 0x130, &[1, 2, 3, 4]),
+            Err(StatusCode::BusTimeout)
+        );
+        let mut out = [0u8; 4];
+        assert_eq!(access.read(0x00, 0x20, 0x130, &mut out), Err(StatusCode::BusTimeout));
+        assert_eq!(access.raw_write(0x00, 0x20, &[0x01]), Err(StatusCode::BusTimeout));
+        assert_eq!(access.raw_read(0x00, 0x20, &mut out), Err(StatusCode::BusTimeout));
+
+        drop(access);
+        assert!(
+            bus0.seen_deadlines
+                .iter()
+                .all(|d| *d == Some(PASSTHROUGH_TRANSACTION_DEADLINE_MS)),
+            "every transaction ran under the passthrough deadline: {:?}",
+            bus0.seen_deadlines
+        );
+        assert_eq!(bus0.active_deadline, None, "control deadline restored");
     }
 }

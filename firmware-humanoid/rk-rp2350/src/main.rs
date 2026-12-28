@@ -247,6 +247,31 @@ async fn control_task(
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
 
+    // Boot reset-reason telemetry (before the hardware watchdog is started
+    // in `control_task`): distinguish a 250 ms watchdog timeout (`TIMER`)
+    // from a software-forced reset (`FORCE`) and from POWMAN-level causes
+    // (power-on/brown-out/run-pin/watchdog-through-powman) in bench logs.
+    {
+        let reason = embassy_rp::pac::WATCHDOG.reason().read();
+        let chip_reset = embassy_rp::pac::POWMAN.chip_reset().read();
+        info!(
+            "boot reset: watchdog_timer={} watchdog_force={} powman_chip_reset=0x{:08x} por={} bor={} run_low={} dp_reset_req={} rescue={} wd_powman_async={} wd_powman={} wd_swcore={} wd_rsm={} glitch={}",
+            reason.timer(),
+            reason.force(),
+            chip_reset.0,
+            chip_reset.had_por(),
+            chip_reset.had_bor(),
+            chip_reset.had_run_low(),
+            chip_reset.had_dp_reset_req(),
+            chip_reset.had_rescue(),
+            chip_reset.had_watchdog_reset_powman_async(),
+            chip_reset.had_watchdog_reset_powman(),
+            chip_reset.had_watchdog_reset_swcore(),
+            chip_reset.had_watchdog_reset_rsm(),
+            chip_reset.had_glitch_detect(),
+        );
+    }
+
     info!("Rocky Humanoid RP2350 Firmware booting (embassy-rp)");
 
     // 1. Status LED (Pico 2 onboard LED on GPIO25) owned by the control task.
@@ -309,31 +334,28 @@ async fn main(spawner: Spawner) {
     //   Bus 1 = Upper Body, I2C0 GPIO0/SDA + GPIO1/SCL.
     #[cfg(feature = "i2c-servo-bus")]
     {
-        use embassy_rp::i2c::{Config, I2c};
+        let frequency =
+            hardware_i2c::Rp2350I2cMaster::checked_frequency(hardware_i2c::SERVO_I2C_FREQ_HZ);
 
-        let frequency = hardware_i2c::Rp2350I2cMaster::<embassy_rp::peripherals::I2C1>::checked_frequency(
-            hardware_i2c::SERVO_I2C_FREQ_HZ,
-        );
-        let mut config = Config::default();
-        config.frequency = frequency;
-
-        static BUS0: static_cell::StaticCell<
-            hardware_i2c::Rp2350I2cMaster<embassy_rp::peripherals::I2C1>,
-        > = static_cell::StaticCell::new();
-        static BUS1: static_cell::StaticCell<
-            hardware_i2c::Rp2350I2cMaster<embassy_rp::peripherals::I2C0>,
-        > = static_cell::StaticCell::new();
+        static BUS0: static_cell::StaticCell<hardware_i2c::Rp2350I2cMaster> =
+            static_cell::StaticCell::new();
+        static BUS1: static_cell::StaticCell<hardware_i2c::Rp2350I2cMaster> =
+            static_cell::StaticCell::new();
 
         // I2C1 owns the physical lower-body bus (GPIO11 SCL / GPIO10 SDA).
-        let i2c_bus0 = I2c::new_blocking(p.I2C1, p.PIN_11, p.PIN_10, config);
-        let i2c_bus1 = I2c::new_blocking(p.I2C0, p.PIN_1, p.PIN_0, config);
+        // The masters drive the `DW_apb_i2c` PAC registers directly with a
+        // bounded synchronous deadline loop (see `hardware_i2c`).
         i3c_simplefoc::set_i3c_bus_transport(
             0,
-            BUS0.init(hardware_i2c::Rp2350I2cMaster::new(i2c_bus0, 11, 10)),
+            BUS0.init(hardware_i2c::Rp2350I2cMaster::new_i2c1(
+                p.I2C1, p.PIN_11, p.PIN_10, 11, 10, frequency,
+            )),
         );
         i3c_simplefoc::set_i3c_bus_transport(
             1,
-            BUS1.init(hardware_i2c::Rp2350I2cMaster::new(i2c_bus1, 1, 0)),
+            BUS1.init(hardware_i2c::Rp2350I2cMaster::new_i2c0(
+                p.I2C0, p.PIN_1, p.PIN_0, 1, 0, frequency,
+            )),
         );
         i3c_simplefoc::init_i3c_servo_bus();
         info!("Two-bus static I2C servo transport registered @ {} Hz", frequency);

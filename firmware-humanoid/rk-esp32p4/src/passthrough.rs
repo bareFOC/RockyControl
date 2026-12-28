@@ -1,18 +1,20 @@
-//! ESP32-P4 BareFOC bus-passthrough server (`--features passthrough`).
+//! ESP32-P4 bus-passthrough server (`--features passthrough`).
 //!
-//! Bridges `barefoc-passthrough` to `i3c_servo`'s actuator buses so `bareConfig`
-//! can scan, configure, and calibrate servos over the 2nd USB CDC-ACM port or
-//! UDP `:7779` once ESP32-P4 USB-OTG is brought up.
+//! Bridges `bareboot-passthrough`'s v1.1 [`PassthroughServer`] to `i3c_servo`'s
+//! actuator buses so `bareConfig` can scan, configure, and calibrate servos
+//! over the 2nd USB CDC-ACM port or UDP `:7779` once ESP32-P4 USB-OTG is
+//! brought up.
 
 #![cfg(feature = "passthrough")]
 
 use core::cell::RefCell;
 
-use critical_section::Mutex;
-use rk_multibus::passthrough::{
-    BUS_CAP_I2C, BUS_CAP_LOCAL, BusAccess, LocalControlTable, PassthroughServer, PioPassthroughBus,
-    StatusCode, MAX_FRAME_LEN,
+use bareboot_passthrough::{
+    BUS_CAP_I2C, BUS_CAP_LOCAL, BusAccess, LocalControlTable, PassthroughServer, StatusCode,
+    MAX_FRAME_LEN,
 };
+use critical_section::Mutex;
+use rk_multibus::passthrough::PioPassthroughBus;
 
 use crate::i3c_servo::{MAX_I3C_BUSES, is_fc_armed, set_passthrough_active, with_passthrough_buses};
 
@@ -79,6 +81,40 @@ impl BusAccess for EspPassthroughBus {
                 set_passthrough_active,
             );
             adapter.read(bus, node, reg, out)
+        })
+    }
+
+    fn raw_write(&mut self, bus: u8, node: u8, payload: &[u8]) -> Result<(), StatusCode> {
+        with_passthrough_buses(|buses| {
+            let mut adapter = PioPassthroughBus::<MAX_I3C_BUSES>::new(
+                FW_VERSION,
+                [
+                    buses[0].take(),
+                    buses[1].take(),
+                    buses[2].take(),
+                    buses[3].take(),
+                ],
+                is_fc_armed,
+                set_passthrough_active,
+            );
+            adapter.raw_write(bus, node, payload)
+        })
+    }
+
+    fn raw_read(&mut self, bus: u8, node: u8, out: &mut [u8]) -> Result<usize, StatusCode> {
+        with_passthrough_buses(|buses| {
+            let mut adapter = PioPassthroughBus::<MAX_I3C_BUSES>::new(
+                FW_VERSION,
+                [
+                    buses[0].take(),
+                    buses[1].take(),
+                    buses[2].take(),
+                    buses[3].take(),
+                ],
+                is_fc_armed,
+                set_passthrough_active,
+            );
+            adapter.raw_read(bus, node, out)
         })
     }
 

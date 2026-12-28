@@ -72,7 +72,8 @@ k = "0.32"
 # Pinned bareFOC organization crates (immutable commit SHA). Do NOT enable their
 # `defmt` feature: bareFOC uses defmt 0.3 while Rocky firmware uses defmt 1.0.
 barefoc-master = { git = "https://github.com/bareFOC/barefoc-master.git", rev = "6c3d27634505b017e7a074738751edf55dffaf80" }
-barefoc-passthrough = { git = "https://github.com/bareFOC/barefoc-comms.git", rev = "fca26e446728311ee6e946c67eaf19afdcba6455" }
+# Single source of truth for passthrough framing, server and v1.1 raw opcodes.
+bareboot-passthrough = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/crates/bareboot-passthrough", default-features = false }
 embedded-hal = "1.0"
 embedded-hal-mock = { version = "0.10", default-features = false, features = ["eh1"] }
 serde = { version = "1", default-features = false, features = ["derive"] }

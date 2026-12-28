@@ -46,9 +46,8 @@ impl PioI3c for Esp32I2cMaster {
             return Err(PioError::NoAcknowledge);
         }
 
-        // `[0xFF, 0xFF]` is the "no pointer" sentinel from barefoc passthrough
-        // reads; BareBoot's native I2C target expects a bare mailbox read.
-        let tx = if tx == [0xFF, 0xFF] { &[][..] } else { tx };
+        // Raw passthrough transfers arrive with an empty TX phase; register
+        // transfers carry their explicit pointer/payload. No sentinel bytes.
         let result = match (tx.is_empty(), rx.is_empty()) {
             (false, false) => HalI2c::transaction(
                 &mut self.0,

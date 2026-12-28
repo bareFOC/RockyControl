@@ -29,7 +29,7 @@ i3c-servo-bus = ["dep:rk-multibus"]
 i2c-servo-bus = ["dep:rk-multibus", "rk-multibus/static-i2c"]
 # Opt-in BareFOC bus-passthrough server (2nd USB CDC-ACM / UDP :7779) for
 # direct `bareConfig` servo access without interfering with `ControlTask`.
-passthrough = ["rk-multibus/passthrough"]
+passthrough = ["rk-multibus/passthrough", "dep:bareboot-passthrough"]
 
 [dependencies]
 rk-proto = { path = "../../crates/rk-proto", default-features = false }
@@ -38,6 +38,8 @@ rk-control = { path = "../../crates/rk-control", default-features = false }
 rk-fw-core = { path = "../rk-fw-core", default-features = false }
 rk-multibus = { path = "../../crates/rk-multibus", default-features = false, optional = true }
 rk-profile-humanoid = { path = "../rk-profile-humanoid" }
+# Shared v1.1 passthrough codec/server; single source of truth with rk-multibus.
+bareboot-passthrough = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/crates/bareboot-passthrough", default-features = false, optional = true }
 embedded-hal = "1.0"
 
 # Embassy async embedded stack for RP2350 (Cortex-M33F)

@@ -7,5 +7,5 @@
 - [x] 1.4 Pipeline per-bus writes before per-bus reads in `exchange_joints()` to sustain `200 Hz` across 14 nodes/bus.
 
 ## 2. Bench Verification
-- [ ] 2.1 Verify `rk-rp2350` hardware I2C communication with `0x20` (left upper leg) and `0x21` (left lower leg) running `BareBoot` + `BareFOC` (`bareboot-native-i2c-static-addressing`).
-- [ ] 2.2 Verify `BareBoot` I2C OTA updates to both `0x20` and `0x21`, brownout recovery, and `1000x` stress tests pass with zero lockouts.
+- [ ] 2.1 Verify `rk-rp2350` hardware I2C communication with the single bench board at `0x20` (left upper leg) running `BareBoot` + `BareFOC` (`bareboot-native-i2c-static-addressing`); the second board is excluded from this verification pass.
+- [ ] 2.2 Verify `BareBoot` I2C OTA update to the single bench board at `0x20`, brownout recovery, and `1000x` read-only stress tests pass with zero lockouts (no motor-drive writes).

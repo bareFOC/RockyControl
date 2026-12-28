@@ -784,7 +784,8 @@ impl PioI3c for Rp2350PioI3c {
         if address < 0x08 || (address ^ 0x7E).count_ones() <= 1 {
             return Err(PioError::NoAcknowledge);
         }
-        if !tx.is_empty() && tx != [0xFF, 0xFF] {
+        // Raw transfers pass their bytes through verbatim (including `0xFFFF`).
+        if !tx.is_empty() {
             let wire_tx = if tx == [0xF0, 0x00] && rx.is_empty() {
                 &[0xF0u8][..]
             } else {

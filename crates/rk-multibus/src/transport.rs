@@ -39,6 +39,17 @@ impl From<PioError> for ErrorKind {
     }
 }
 
+/// `PioError` is the concrete error type of [`PioI3cBus`]: it implements
+/// `embedded_hal::i2c::Error` (so generic `embedded-hal` callers still see an
+/// [`ErrorKind`]) without losing the `Timeout` distinction that `ErrorKind`
+/// cannot represent. The passthrough layer relies on this to map a deadline
+/// expiry to `StatusCode::BusTimeout` instead of a generic bus NAK.
+impl embedded_hal::i2c::Error for PioError {
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::from(*self)
+    }
+}
+
 /// Minimal boundary implemented by the external PIO I3C driver.
 ///
 /// `tx` is the register pointer (and, on writes, the little-endian payload);
@@ -66,6 +77,22 @@ pub trait PioI3c {
     /// Current bus clock frequency in Hz (`0` if fixed/unknown).
     fn frequency_hz(&self) -> u32 {
         0
+    }
+
+    /// Override the per-transaction deadline (in milliseconds) for the
+    /// transactions that follow; `None` restores the driver's default.
+    ///
+    /// The trait stays synchronous: a driver that can bound a transaction
+    /// against a monotonic deadline (the RP2350 `DW_apb_i2c` master) stores
+    /// the override and enforces it inside `transaction`. The 200 Hz control
+    /// path never sets an override and keeps the driver's control deadline;
+    /// the passthrough layer sets a longer deadline around its transactions.
+    /// Drivers without a deadline keep the default no-op.
+    fn set_transaction_deadline_ms(&mut self, _deadline_ms: Option<u32>) {}
+
+    /// The currently overridden transaction deadline, if any.
+    fn transaction_deadline_ms(&self) -> Option<u32> {
+        None
     }
 }
 
@@ -119,7 +146,11 @@ impl<P> PioI3cBus<P> {
 }
 
 impl<P> ErrorType for PioI3cBus<P> {
-    type Error = ErrorKind;
+    // The concrete `PioError` (not `ErrorKind`) so `PioError::Timeout`
+    // survives the `barefoc_master::I2cTransport` layer; `ErrorKind` has no
+    // timeout variant and collapsing to `Other` would misreport a deadline
+    // expiry as a bus NAK on the passthrough wire.
+    type Error = PioError;
 }
 
 impl<P: PioI3c> I2c for PioI3cBus<P> {
@@ -140,13 +171,11 @@ impl<P: PioI3c> I2c for PioI3cBus<P> {
     fn write(&mut self, address: u8, bytes: &[u8]) -> Result<(), Self::Error> {
         // Every BareFOC access starts with the two-byte big-endian pointer.
         if bytes.len() < 2 {
-            return Err(ErrorKind::Other);
+            return Err(PioError::Other);
         }
         self.latched = Some((address, [bytes[0], bytes[1]]));
         let mut no_reply = [];
-        self.pio
-            .transaction(address, bytes, &mut no_reply)
-            .map_err(ErrorKind::from)
+        self.pio.transaction(address, bytes, &mut no_reply)
     }
 
     fn read(&mut self, address: u8, buffer: &mut [u8]) -> Result<(), Self::Error> {
@@ -154,11 +183,9 @@ impl<P: PioI3c> I2c for PioI3cBus<P> {
             Some((node, pointer)) if node == address => pointer,
             // A burst read without a preceding pointer latch cannot address a
             // register; surface it as "other" so the caller can retry.
-            _ => return Err(ErrorKind::Other),
+            _ => return Err(PioError::Other),
         };
-        self.pio
-            .transaction(address, &pointer, buffer)
-            .map_err(ErrorKind::from)
+        self.pio.transaction(address, &pointer, buffer)
     }
 }
 
@@ -273,7 +300,7 @@ mod tests {
 
         // A read on a different node must not reuse another node's latch.
         let mut other = [0u8; 1];
-        assert_eq!(I2c::read(&mut bus, NODE + 1, &mut other), Err(ErrorKind::Other));
+        assert_eq!(I2c::read(&mut bus, NODE + 1, &mut other), Err(PioError::Other));
     }
 
     #[test]
@@ -300,11 +327,30 @@ mod tests {
         };
         assert_eq!(
             result,
-            Err(crate::ClientError::Transport(
-                crate::TransportError::Bus(ErrorKind::NoAcknowledge(
-                    NoAcknowledgeSource::Unknown
-                ))
-            ))
+            Err(crate::ClientError::Transport(crate::TransportError::Bus(
+                PioError::NoAcknowledge
+            )))
+        );
+    }
+
+    #[test]
+    fn timeout_survives_as_pio_error_through_register_transport() {
+        // `ErrorKind` has no timeout variant; the concrete `PioError` must
+        // reach `TransportError::Bus` intact so passthrough can report
+        // `BusTimeout` rather than `BusNak` on the register path.
+        let mut bus = PioI3cBus::new(FakePio {
+            fail: Some(PioError::Timeout),
+            ..FakePio::default()
+        });
+        let result = {
+            let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
+            client.read_f32(REG)
+        };
+        assert_eq!(
+            result,
+            Err(crate::ClientError::Transport(crate::TransportError::Bus(
+                PioError::Timeout
+            )))
         );
     }
 }

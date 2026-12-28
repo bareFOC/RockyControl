@@ -62,7 +62,7 @@ Live engineering log of hardware/protocol quirks, root causes, and verified fixe
   - `address == 0x7E, tx == [0x06] | [0x06, _]` -> `do_rstdaa`
   - `address == 0x7E, tx == [0x07, proposed]` -> `do_entdaa`
   - `address == 0x7E, tx == [0x08, base]` -> `do_entdaa_multi`
-  - `tx == [0xFF, 0xFF]` -> skip write phase (raw read for Katapult/BareBoot response reads)
+  - raw reads are bare transactions with an empty write phase (`tx == []`, via passthrough `OP_RAW_READ` v1.1; the old `[0xFF, 0xFF]` sentinel was removed)
   - `tx == [0xF0, 0x00]` with `rx.is_empty()` -> 1-byte `[0xF0]` bootloader-entry strobe
 
 ---
