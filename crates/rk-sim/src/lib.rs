@@ -8880,4 +8880,108 @@ mod tests {
         assert_eq!(last.skill.target_slot, SKILL_SLOT_BASELINE);
         assert_eq!(last.skill.fault_code, SkillFaultCode::None);
     }
+
+    #[test]
+    fn e2e_rkskill_large_direct_pd_history5_upload_commits_slot() {
+        use rk_proto::{
+            ConfigCmd, ControlMode, HostToMcu, SKILL_HEADER_BYTES, SKILL_MAGIC,
+            SKILL_SCHEMA_VERSION, SKILL_UPLOAD_CHUNK_BYTES, SkillArch, SkillFaultCode,
+            SkillHeader, SkillMode, crc32_header_and_payload,
+        };
+
+        // Load real rocky_crawl.rkskill if present on disk, otherwise synthesize an equivalent
+        // 275 KB DirectPdTarget (obs_dim=380, history_len=5, hidden_dim=128, act_dim=22) blob.
+        let crawl_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../training/checkpoints/cloud/rocky_crawl.rkskill");
+        let blob: Vec<u8> = if crawl_path.exists() {
+            std::fs::read(&crawl_path).expect("read rocky_crawl.rkskill")
+        } else {
+            let obs = 380usize;
+            let hid = 128usize;
+            let act = 22usize;
+            let payload_len = (obs + obs + hid * obs + hid + hid * hid + hid + act * hid + act) * 4;
+            let payload = vec![0u8; payload_len];
+            let mut hdr = SkillHeader {
+                magic: SKILL_MAGIC,
+                schema_version: SKILL_SCHEMA_VERSION,
+                skill_id: 12,
+                mode: SkillMode::DirectPdTarget,
+                arch: SkillArch::MlpF32,
+                obs_dim: obs as u16,
+                history_len: 5,
+                hidden_dim: hid as u16,
+                act_dim: act as u16,
+                decimation_ticks: 4,
+                max_action_rad: 1.05,
+                payload_len_bytes: payload_len as u32,
+                crc32: 0,
+                name: [0u8; 24],
+            };
+            let mut hdr_bytes = [0u8; SKILL_HEADER_BYTES];
+            hdr.encode(&mut hdr_bytes);
+            hdr.crc32 = crc32_header_and_payload(&hdr_bytes, &payload);
+            hdr.encode(&mut hdr_bytes);
+            let mut out = Vec::with_capacity(SKILL_HEADER_BYTES + payload_len);
+            out.extend_from_slice(&hdr_bytes);
+            out.extend_from_slice(&payload);
+            out
+        };
+
+        let header = SkillHeader::validate_blob(&blob).expect("large .rkskill must validate");
+        assert_eq!(header.mode, SkillMode::DirectPdTarget);
+        assert_eq!(header.history_len, 5);
+        assert_eq!(header.hidden_dim, 128);
+        assert_eq!(header.obs_dim, 380);
+
+        let cal = [JointCalibration::default(); MAX_JOINTS];
+        let mut sim = SimRobotIo::new(28, &cal, [0.0; MAX_JOINTS]);
+        let dt = 0.005_f32;
+        let mut seq = 1u32;
+        let make_cmd = |seq: &mut u32, config: ConfigCmd| -> HostToMcu {
+            *seq += 1;
+            HostToMcu {
+                seq: *seq,
+                mode: ControlMode::Teach,
+                speed_limit_pct: 100,
+                config,
+                ..Default::default()
+            }
+        };
+
+        let _ = sim.tick(
+            dt,
+            &make_cmd(
+                &mut seq,
+                ConfigCmd::SkillUploadBegin {
+                    slot: 0,
+                    total_bytes: blob.len() as u32,
+                    crc32: header.crc32,
+                },
+            ),
+        );
+        let mut offset = 0usize;
+        for chunk in blob.chunks(SKILL_UPLOAD_CHUNK_BYTES) {
+            let mut data = [0u8; SKILL_UPLOAD_CHUNK_BYTES];
+            data[..chunk.len()].copy_from_slice(chunk);
+            let _ = sim.tick(
+                dt,
+                &make_cmd(
+                    &mut seq,
+                    ConfigCmd::SkillUploadChunk {
+                        slot: 0,
+                        offset: offset as u32,
+                        data,
+                        len: chunk.len() as u16,
+                    },
+                ),
+            );
+            offset += chunk.len();
+        }
+        let committed = sim.tick(
+            dt,
+            &make_cmd(&mut seq, ConfigCmd::SkillUploadCommit { slot: 0 }),
+        );
+        assert_eq!(committed.skill.slot_mask & 1, 1, "slot 0 must be committed");
+        assert_eq!(committed.skill.fault_code, SkillFaultCode::None);
+    }
 }

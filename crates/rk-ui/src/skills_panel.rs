@@ -137,22 +137,22 @@ impl RockyStudioApp {
                     return;
                 }
             };
-            match rk_link::skill_upload::SkillUploadPlan::from_blob(&bytes, slot) {
-                Ok(plan) => {
-                    let chunk_count = plan.chunk_count();
-                    let total_bytes = plan.total_bytes();
-                    for cmd in plan.into_commands() {
-                        self.model.pending_config.push(cmd);
-                    }
-                    let msg = format!(
-                        "Queued {total_bytes} B ({chunk_count} chunks) -> Slot {slot}."
-                    );
+            match self.upload_rkskill_blob_now(&bytes, slot) {
+                Ok((total_bytes, chunk_count, _crc32, committed)) => {
+                    let msg = if committed {
+                        format!(
+                            "Uploaded {total_bytes} B ({chunk_count} chunks) -> Slot {slot}."
+                        )
+                    } else {
+                        format!(
+                            "Queued {total_bytes} B ({chunk_count} chunks) -> Slot {slot}."
+                        )
+                    };
                     self.skills_ui.upload_status = Some((true, msg.clone()));
                     self.model.status_message = msg;
                 }
                 Err(err) => {
-                    self.skills_ui.upload_status =
-                        Some((false, format!("Invalid .rkskill blob: {err:?}")));
+                    self.skills_ui.upload_status = Some((false, err));
                 }
             }
         }

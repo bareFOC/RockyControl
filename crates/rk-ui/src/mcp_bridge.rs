@@ -814,23 +814,24 @@ impl McpHost for RockyStudioApp {
         {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read `{path}`: {e}"))?;
-            let plan = rk_link::skill_upload::SkillUploadPlan::from_blob(&bytes, slot)
-                .map_err(|e| format!("Invalid .rkskill blob: {e:?}"))?;
-            let chunk_count = plan.chunk_count();
-            let total_bytes = plan.total_bytes();
-            let crc32 = plan.header().crc32;
-            for cmd in plan.into_commands() {
-                self.model.pending_config.push(cmd);
-            }
-            self.model.status_message =
-                format!("Queued {total_bytes} B ({chunk_count} chunks) -> Skill Slot {slot}.");
+            let (total_bytes, chunk_count, crc32, committed) =
+                self.upload_rkskill_blob_now(&bytes, slot)?;
+            let skill = self.model.latest_telemetry.skill;
+            self.model.status_message = if committed {
+                format!("Uploaded {total_bytes} B ({chunk_count} chunks) -> Skill Slot {slot}.")
+            } else {
+                format!("Queued {total_bytes} B ({chunk_count} chunks) -> Skill Slot {slot}.")
+            };
             Ok(serde_json::json!({
-                "queued": true,
+                "queued": !committed,
+                "committed": committed,
                 "slot": slot,
                 "path": path,
                 "total_bytes": total_bytes,
                 "chunks": chunk_count,
                 "crc32": format!("0x{crc32:08x}"),
+                "slot_mask": skill.slot_mask,
+                "fault_code": format!("{:?}", skill.fault_code),
             }))
         }
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
@@ -838,6 +839,60 @@ impl McpHost for RockyStudioApp {
             let _ = (path, slot);
             Err("File-path skill_upload is only supported on native desktop builds.".to_string())
         }
+    }
+}
+
+impl RockyStudioApp {
+    /// Validates a `.rkskill` blob and uploads it into `slot`.
+    ///
+    /// When connected to the in-process simulator (`TransportKind::SimKernel`), bursts
+    /// `Begin -> Chunk* -> Commit` immediately via `transport.step_exchange` so large
+    /// policies (e.g., 275 KB / 1,077 chunks) commit in milliseconds instead of stalling
+    /// at 1 chunk per UI frame in `pending_config`. On hardware transports, queues them
+    /// into `self.model.pending_config`.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) fn upload_rkskill_blob_now(
+        &mut self,
+        bytes: &[u8],
+        slot: u8,
+    ) -> Result<(usize, usize, u32, bool), String> {
+        let plan = rk_link::skill_upload::SkillUploadPlan::from_blob(bytes, slot)
+            .map_err(|e| format!("Invalid .rkskill blob: {e:?}"))?;
+        let chunk_count = plan.chunk_count();
+        let total_bytes = plan.total_bytes();
+        let crc32 = plan.header().crc32;
+
+        if self.connected && self.transport.kind() == rk_link::TransportKind::SimKernel {
+            let dt = rk_fw_core::config::CONTROL_DT_SEC;
+            let mut last_telem = None;
+            for cmd in plan.into_commands() {
+                self.model.tx_seq = self.model.tx_seq.wrapping_add(1);
+                let pkt = rk_proto::HostToMcu {
+                    protocol_version: rk_proto::PROTOCOL_VERSION,
+                    seq: self.model.tx_seq,
+                    mode: rk_proto::ControlMode::Teach,
+                    speed_limit_pct: 100,
+                    config: cmd,
+                    ..Default::default()
+                };
+                if let Some(t) = self.transport.step_exchange(dt, &pkt) {
+                    last_telem = Some(t);
+                }
+            }
+            if let Some(t) = last_telem {
+                let fault = t.skill.fault_code;
+                self.model.latest_telemetry = t;
+                if fault != rk_proto::SkillFaultCode::None {
+                    return Err(format!("Simulator rejected .rkskill upload: {fault:?}"));
+                }
+            }
+            return Ok((total_bytes, chunk_count, crc32, true));
+        }
+
+        for cmd in plan.into_commands() {
+            self.model.pending_config.push(cmd);
+        }
+        Ok((total_bytes, chunk_count, crc32, false))
     }
 }
 
