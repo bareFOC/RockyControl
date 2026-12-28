@@ -329,6 +329,120 @@ class TestTrainMjxLocomotion(unittest.TestCase):
             self.assertEqual(r["r_arm_swing"], 0.0)
             self.assertEqual(r["r_flight"], 0.0)
 
+    def test_phase1_presets_metadata_and_overrides(self) -> None:
+        expected_ids = {
+            "fight": 15,
+            "military_crawl": 16,
+            "walk_slippery": 17,
+            "sit": 18,
+            "squat_hold": 19,
+            "stairs_blind": 20,
+        }
+        base_terrain = loco.TerrainRandConfig()
+        for name, sid in expected_ids.items():
+            self.assertIn(name, loco.SKILL_PRESETS)
+            self.assertEqual(loco.SKILL_PRESETS[name].skill_id, sid)
+
+        fight = loco.SKILL_PRESETS["fight"]
+        self.assertEqual(fight.init_root_z_m, 0.175)
+        self.assertEqual(fight.cmd_target_height_range, (0.155, 0.19))
+        self.assertNotIn("stance_knee_straight", loco.skill_reward_weight_map(fight))
+        fight_t = loco.effective_terrain_for_skill(fight, base_terrain)
+        self.assertGreater(fight_t.push_max_vel_m_s, base_terrain.push_max_vel_m_s)
+
+        slip = loco.SKILL_PRESETS["walk_slippery"]
+        slip_t = loco.effective_terrain_for_skill(slip, base_terrain)
+        self.assertEqual(slip_t.friction_range, (0.15, 0.45))
+        self.assertEqual(slip.cmd_vx_range, (-0.20, 0.40))
+
+        sit = loco.SKILL_PRESETS["sit"]
+        self.assertEqual(sit.init_root_z_m, 0.12)
+        self.assertEqual(sit.cmd_vx_range, (0.0, 0.0))
+
+        squat = loco.SKILL_PRESETS["squat_hold"]
+        self.assertEqual(squat.init_root_z_m, 0.155)
+        self.assertEqual(squat.cmd_vx_range, (0.0, 0.0))
+
+        stairs = loco.SKILL_PRESETS["stairs_blind"]
+        self.assertEqual(stairs.cmd_target_height_range, (0.20, 0.24))
+        self.assertEqual(stairs.swing_clearance_target_m, 0.055)
+        stairs_w = loco.skill_reward_weight_map(stairs)
+        self.assertGreaterEqual(stairs_w["foot_clearance"], 2.0)
+        self.assertGreaterEqual(stairs_w["feet_air_time"], 2.0)
+
+    def test_phase1_dry_run_all_six(self) -> None:
+        script = TRAINING_DIR / "train_mjx_locomotion.py"
+        for name in ("fight", "military_crawl", "walk_slippery", "sit", "squat_hold", "stairs_blind"):
+            proc = subprocess.run(
+                [sys.executable, str(script), "--skill", name, "--preset", "local-3050-8gb", "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cfg = json.loads(proc.stdout.split("Dry run complete", 1)[0].strip())
+            self.assertEqual(cfg["skill"], name)
+            self.assertEqual(cfg["history_len"], 5)
+            self.assertEqual(cfg["stacked_obs_dim"], 380)
+            if name == "walk_slippery":
+                self.assertEqual(cfg["terrain_rand"]["friction_range"], [0.15, 0.45])
+
+    def test_military_crawl_alternating_motion_and_isolation(self) -> None:
+        zeros = [0.0] * loco.ACT_DIM
+        mc = loco.SKILL_PRESETS["military_crawl"]
+        alt_r = loco.compute_locomotion_reward_py(
+            skill=mc,
+            grav=(0.99, 0.0, -0.10),
+            com_z=0.065,
+            vx_body=0.12,
+            vy_body=0.0,
+            vyaw=0.0,
+            cmd=(0.12, 0.0, 0.0, 0.065),
+            action=zeros,
+            prev_action=zeros,
+            actuator_force=zeros,
+            shoulder_pitch=(-1.6, -0.9),
+            hip_pitch=(-0.8, -0.1),
+            feet_contact=(0.0, 0.0),
+            flight_time_s=0.08,
+        )
+        sym_r = loco.compute_locomotion_reward_py(
+            skill=mc,
+            grav=(0.99, 0.0, -0.10),
+            com_z=0.065,
+            vx_body=0.12,
+            vy_body=0.0,
+            vyaw=0.0,
+            cmd=(0.12, 0.0, 0.0, 0.065),
+            action=zeros,
+            prev_action=zeros,
+            actuator_force=zeros,
+            shoulder_pitch=(-1.2, -1.2),
+            hip_pitch=(-0.4, -0.4),
+        )
+        self.assertEqual(alt_r["success"], 1.0)
+        self.assertGreater(alt_r["r_alt_crawl"], sym_r["r_alt_crawl"])
+        self.assertEqual(alt_r["r_stance_knee"], 0.0)
+        self.assertEqual(alt_r["r_flight"], 0.0)
+
+        for name in ("fight", "sit", "squat_hold"):
+            r = loco.compute_locomotion_reward_py(
+                skill=loco.SKILL_PRESETS[name],
+                grav=(0.0, 0.0, -1.0),
+                com_z=loco.SKILL_PRESETS[name].init_root_z_m,
+                vx_body=0.0,
+                vy_body=0.0,
+                vyaw=0.0,
+                cmd=(0.0, 0.0, 0.0, loco.SKILL_PRESETS[name].init_root_z_m),
+                action=zeros,
+                prev_action=zeros,
+                actuator_force=zeros,
+                feet_contact=(0.0, 0.0),
+                flight_time_s=0.08,
+            )
+            self.assertEqual(r["r_stance_knee"], 0.0)
+            self.assertEqual(r["r_air_time"], 0.0)
+            self.assertEqual(r["r_flight"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

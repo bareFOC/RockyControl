@@ -53,8 +53,9 @@ ACT_DIM = 22
 DEFAULT_HIDDEN_DIM = 128
 DEFAULT_TORQUE_NM = 0.90
 CMD_RESAMPLE_STEPS = 250
-HUMAN_LIKE_GAIT_SKILLS = ("walk_rough", "jog", "run")
+HUMAN_LIKE_GAIT_SKILLS = ("walk_rough", "jog", "run", "stairs_blind", "walk_slippery")
 FLIGHT_GAIT_SKILLS = ("jog", "run")
+PRONE_CRAWL_SKILLS = ("crawl", "military_crawl")
 FOOT_CONTACT_THRESHOLD_M = 0.010
 FOOT_BOX_HALF_Z_M = 0.0124955
 TOE_BOX_HALF_Z_M = 0.006
@@ -113,6 +114,9 @@ class SkillPreset:
     swing_clearance_target_m: float = 0.030
     flight_time_target_s: float = 0.08
     knee_straight_limit_rad: float = 0.20
+    # Optional per-skill terrain/disturbance overrides.
+    push_scale: float = 1.0
+    friction_range_override: Optional[Tuple[float, float]] = None
     # Command conditioning ranges: [vx (m/s), vy (m/s), vyaw (rad/s), target_height (m)]
     cmd_vx_range: Tuple[float, float] = (-0.25, 0.55)
     cmd_vy_range: Tuple[float, float] = (-0.20, 0.20)
@@ -261,6 +265,146 @@ SKILL_PRESETS: Dict[str, SkillPreset] = {
             ("torque", -0.005),
         ),
     ),
+    "fight": SkillPreset(
+        name="fight",
+        skill_id=15,
+        description="Bent-knee athletic guard stance with high shove recovery and zero drift",
+        max_action_rad=0.95,
+        init_root_z_m=0.175,
+        init_pitch_rad=0.06,
+        push_scale=2.0,
+        cmd_vx_range=(0.0, 0.0),
+        cmd_vy_range=(0.0, 0.0),
+        cmd_vyaw_range=(0.0, 0.0),
+        cmd_target_height_range=(0.155, 0.19),
+        reward_weights=(
+            ("lin_vel_track", 3.0),
+            ("ang_vel_track", 1.5),
+            ("height_track", 2.2),
+            ("orientation", 2.8),
+            ("action_rate", -0.01),
+            ("action_mag", -0.002),
+            ("torque", -0.005),
+        ),
+    ),
+    "military_crawl": SkillPreset(
+        name="military_crawl",
+        skill_id=16,
+        description="Belly-down low-profile army crawl with alternating limb motion",
+        max_action_rad=1.05,
+        init_root_z_m=0.065,
+        init_pitch_rad=1.50,
+        cmd_vx_range=(-0.03, 0.18),
+        cmd_vy_range=(-0.06, 0.06),
+        cmd_vyaw_range=(-0.30, 0.30),
+        cmd_target_height_range=(0.05, 0.095),
+        reward_weights=(
+            ("lin_vel_track", 2.8),
+            ("ang_vel_track", 1.0),
+            ("height_track", 2.6),
+            ("orientation", 2.4),
+            ("alternating_crawl", 1.2),
+            ("action_rate", -0.01),
+            ("action_mag", -0.002),
+            ("torque", -0.005),
+        ),
+    ),
+    "walk_slippery": SkillPreset(
+        name="walk_slippery",
+        skill_id=17,
+        description="Low-friction upright walking with careful flat-foot balance",
+        max_action_rad=0.75,
+        init_root_z_m=0.205,
+        init_pitch_rad=0.0,
+        air_time_range_s=(0.25, 0.45),
+        swing_clearance_target_m=0.025,
+        friction_range_override=(0.15, 0.45),
+        cmd_vx_range=(-0.20, 0.40),
+        cmd_vy_range=(-0.15, 0.15),
+        cmd_vyaw_range=(-0.45, 0.45),
+        cmd_target_height_range=(0.19, 0.23),
+        reward_weights=(
+            ("lin_vel_track", 2.2),
+            ("ang_vel_track", 1.2),
+            ("height_track", 1.8),
+            ("orientation", 2.4),
+            ("feet_air_time", 1.0),
+            ("foot_clearance", 0.5),
+            ("action_rate", -0.015),
+            ("action_mag", -0.003),
+            ("torque", -0.006),
+        ),
+    ),
+    "sit": SkillPreset(
+        name="sit",
+        skill_id=18,
+        description="Low-CoM resting seated pose hold with energy-saving penalties",
+        max_action_rad=0.65,
+        init_root_z_m=0.12,
+        init_pitch_rad=-0.10,
+        cmd_vx_range=(0.0, 0.0),
+        cmd_vy_range=(0.0, 0.0),
+        cmd_vyaw_range=(0.0, 0.0),
+        cmd_target_height_range=(0.10, 0.14),
+        reward_weights=(
+            ("lin_vel_track", 1.5),
+            ("ang_vel_track", 1.0),
+            ("height_track", 2.6),
+            ("orientation", 2.0),
+            ("action_rate", -0.015),
+            ("action_mag", -0.004),
+            ("torque", -0.008),
+        ),
+    ),
+    "squat_hold": SkillPreset(
+        name="squat_hold",
+        skill_id=19,
+        description="Athletic deep-squat pose hold with strong balance and height tracking",
+        max_action_rad=0.75,
+        init_root_z_m=0.155,
+        init_pitch_rad=0.06,
+        cmd_vx_range=(0.0, 0.0),
+        cmd_vy_range=(0.0, 0.0),
+        cmd_vyaw_range=(0.0, 0.0),
+        cmd_target_height_range=(0.135, 0.175),
+        reward_weights=(
+            ("lin_vel_track", 1.8),
+            ("ang_vel_track", 1.2),
+            ("height_track", 2.6),
+            ("orientation", 2.4),
+            ("action_rate", -0.012),
+            ("action_mag", -0.003),
+            ("torque", -0.006),
+        ),
+    ),
+    "stairs_blind": SkillPreset(
+        name="stairs_blind",
+        skill_id=20,
+        description="Blind small-step stair climbing with strong foot clearance and airtime",
+        max_action_rad=0.95,
+        init_root_z_m=0.215,
+        init_pitch_rad=0.03,
+        air_time_range_s=(0.30, 0.52),
+        swing_clearance_target_m=0.055,
+        knee_straight_limit_rad=0.20,
+        cmd_vx_range=(0.05, 0.40),
+        cmd_vy_range=(-0.10, 0.10),
+        cmd_vyaw_range=(-0.40, 0.40),
+        cmd_target_height_range=(0.20, 0.24),
+        reward_weights=(
+            ("lin_vel_track", 2.4),
+            ("ang_vel_track", 1.2),
+            ("height_track", 1.6),
+            ("orientation", 1.8),
+            ("stance_knee_straight", 0.8),
+            ("feet_air_time", 2.4),
+            ("foot_clearance", 2.0),
+            ("arm_swing", 0.5),
+            ("action_rate", -0.01),
+            ("action_mag", -0.002),
+            ("torque", -0.005),
+        ),
+    ),
 }
 
 # Nominal actuator targets per skill (joint roles -> radians).
@@ -307,6 +451,62 @@ SKILL_NOMINAL_POSES: Dict[str, Tuple[Tuple[str, str, float], ...]] = {
         ("l_shoulder_roll", "r_shoulder_roll", 0.20),
         ("l_elbow_pitch", "r_elbow_pitch", -0.20),
     ),
+    # Bent-knee wide athletic guard stance.
+    "fight": (
+        ("l_hip_pitch", "r_hip_pitch", -0.55),
+        ("l_knee_pitch", "r_knee_pitch", 0.55),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.35),
+        ("l_hip_roll", "r_hip_roll", 0.14),
+        ("l_ankle_roll", "r_ankle_roll", -0.14),
+        ("l_shoulder_pitch", "r_shoulder_pitch", -0.75),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.20),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.65),
+    ),
+    # Belly-down low-profile army crawl.
+    "military_crawl": (
+        ("l_hip_pitch", "r_hip_pitch", -0.45),
+        ("l_knee_pitch", "r_knee_pitch", 0.45),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.20),
+        ("l_hip_roll", "r_hip_roll", 0.18),
+        ("l_shoulder_pitch", "r_shoulder_pitch", -1.35),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.28),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.55),
+    ),
+    "walk_slippery": (
+        ("l_hip_pitch", "r_hip_pitch", -0.18),
+        ("l_knee_pitch", "r_knee_pitch", 0.18),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.14),
+        ("l_hip_roll", "r_hip_roll", 0.08),
+        ("l_ankle_roll", "r_ankle_roll", -0.08),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.10),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.08),
+    ),
+    "sit": (
+        ("l_hip_pitch", "r_hip_pitch", -1.35),
+        ("l_knee_pitch", "r_knee_pitch", 0.95),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.30),
+        ("l_hip_roll", "r_hip_roll", 0.10),
+        ("l_shoulder_pitch", "r_shoulder_pitch", -0.25),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.14),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.25),
+    ),
+    "squat_hold": (
+        ("l_hip_pitch", "r_hip_pitch", -0.95),
+        ("l_knee_pitch", "r_knee_pitch", 0.90),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.60),
+        ("l_hip_roll", "r_hip_roll", 0.10),
+        ("l_ankle_roll", "r_ankle_roll", -0.10),
+        ("l_shoulder_pitch", "r_shoulder_pitch", -0.45),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.15),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.20),
+    ),
+    "stairs_blind": (
+        ("l_hip_pitch", "r_hip_pitch", -0.10),
+        ("l_knee_pitch", "r_knee_pitch", 0.12),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.08),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.08),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.10),
+    ),
 }
 
 SKILL_NOMINAL_SINGLE_JOINTS: Dict[str, Tuple[Tuple[str, float], ...]] = {
@@ -315,6 +515,12 @@ SKILL_NOMINAL_SINGLE_JOINTS: Dict[str, Tuple[Tuple[str, float], ...]] = {
     "run": (("waist_pitch", 0.08),),
     "crouch": (("waist_pitch", 0.25),),
     "crawl": (("waist_pitch", -0.15),),
+    "fight": (("waist_pitch", 0.12),),
+    "military_crawl": (("waist_pitch", -0.08),),
+    "walk_slippery": (("waist_pitch", 0.04),),
+    "sit": (("waist_pitch", -0.08),),
+    "squat_hold": (("waist_pitch", 0.22),),
+    "stairs_blind": (("waist_pitch", 0.04),),
 }
 
 # Target projected gravity [gx, gy, gz] in IMU body frame when in desired posture.
@@ -325,6 +531,12 @@ SKILL_TARGET_GRAVITY: Dict[str, Tuple[float, float, float]] = {
     "run": (0.08, 0.0, -0.996),
     "crouch": (0.08, 0.0, -0.996),
     "crawl": (0.96, 0.0, -0.26),
+    "fight": (0.06, 0.0, -0.998),
+    "military_crawl": (0.99, 0.0, -0.10),
+    "walk_slippery": (0.0, 0.0, -1.0),
+    "sit": (-0.10, 0.0, -0.995),
+    "squat_hold": (0.06, 0.0, -0.998),
+    "stairs_blind": (0.03, 0.0, -0.999),
 }
 
 
@@ -340,6 +552,29 @@ def build_command_vector(vx: float, vy: float, vyaw: float, target_height: float
 def skill_reward_weight_map(skill: SkillPreset) -> Dict[str, float]:
     """Return reward weights as a dict (positive weights for rewards, negative for penalties)."""
     return {k: float(v) for k, v in skill.reward_weights}
+
+
+def effective_terrain_for_skill(skill: SkillPreset, terrain: TerrainRandConfig) -> TerrainRandConfig:
+    """Apply per-skill friction or push-magnitude overrides to the terrain config."""
+    friction = skill.friction_range_override if skill.friction_range_override is not None else terrain.friction_range
+    push_max_vel = float(terrain.push_max_vel_m_s) * float(skill.push_scale)
+    return TerrainRandConfig(
+        hfield_enabled=terrain.hfield_enabled,
+        hfield_bump_min_m=terrain.hfield_bump_min_m,
+        hfield_bump_max_m=terrain.hfield_bump_max_m,
+        hfield_grid_size=terrain.hfield_grid_size,
+        hfield_patch_size_m=terrain.hfield_patch_size_m,
+        slope_deg_range=terrain.slope_deg_range,
+        friction_range=friction,
+        mass_scale_range=terrain.mass_scale_range,
+        com_offset_range_m=terrain.com_offset_range_m,
+        torque_scale_range=terrain.torque_scale_range,
+        control_latency_ms_range=terrain.control_latency_ms_range,
+        push_enabled=terrain.push_enabled,
+        push_interval_s=terrain.push_interval_s,
+        push_max_vel_m_s=push_max_vel,
+        push_duration_s=terrain.push_duration_s,
+    )
 
 
 def default_checkpoint_path(hw_preset: HardwarePreset, skill: SkillPreset) -> Path:
@@ -456,12 +691,22 @@ def compute_locomotion_reward_py(
     r_clearance = 0.0
     r_arm_swing = 0.0
     r_flight = 0.0
+    r_alt_crawl = 0.0
 
-    if skill.name == "crawl":
-        tgx, tgy, tgz = SKILL_TARGET_GRAVITY["crawl"]
-        # Favor level-forward prone torso and strongly penalize sideways rolling.
-        r_orient = math.exp(-((gx - tgx) ** 2 + 2.0 * (gy - tgy) ** 2 + (gz - tgz) ** 2) / 0.25)
-        success = float((0.07 <= com_z <= 0.18) and (gx > 0.5) and (abs(vx_body - cmd_vx) < 0.10))
+    if skill.name in PRONE_CRAWL_SKILLS:
+        tgx, tgy, tgz = SKILL_TARGET_GRAVITY[skill.name]
+        roll_pen = 2.5 if skill.name == "military_crawl" else 2.0
+        # Favor level-forward prone/belly torso and strongly penalize sideways rolling.
+        r_orient = math.exp(-((gx - tgx) ** 2 + roll_pen * (gy - tgy) ** 2 + (gz - tgz) ** 2) / 0.25)
+        if skill.name == "military_crawl":
+            moving = 1.0 if math.hypot(cmd_vx, cmd_vy) > 0.02 else 0.0
+            r_alt_crawl = moving * 0.5 * (
+                math.tanh(abs(float(shoulder_pitch[0]) - float(shoulder_pitch[1])))
+                + math.tanh(abs(float(hip_pitch[0]) - float(hip_pitch[1])))
+            )
+            success = float((0.04 <= com_z <= 0.11) and (gx > 0.6) and (abs(vx_body - cmd_vx) < 0.09))
+        else:
+            success = float((0.07 <= com_z <= 0.18) and (gx > 0.5) and (abs(vx_body - cmd_vx) < 0.10))
     else:
         upright = -gz
         r_orient = max(0.0, min(1.0, 0.5 * (upright + 1.0))) ** 2
@@ -509,6 +754,7 @@ def compute_locomotion_reward_py(
         + w.get("foot_clearance", 0.0) * r_clearance
         + w.get("arm_swing", 0.0) * r_arm_swing
         + w.get("flight_phase", 0.0) * r_flight
+        + w.get("alternating_crawl", 0.0) * r_alt_crawl
         - p_action_rate
         - p_action_mag
         - p_torque
@@ -524,6 +770,7 @@ def compute_locomotion_reward_py(
         "r_clearance": r_clearance,
         "r_arm_swing": r_arm_swing,
         "r_flight": r_flight,
+        "r_alt_crawl": r_alt_crawl,
         "p_action_rate": p_action_rate,
         "p_action_mag": p_action_mag,
         "p_torque": p_torque,
@@ -624,6 +871,10 @@ def build_locomotion_env(
             elif mj_model.geom_contype[g] != 0 or mj_model.geom_conaffinity[g] != 0:
                 mj_model.geom_contype[g] = 2
                 mj_model.geom_conaffinity[g] = 1
+        # Apply nominal midpoint friction when a skill overrides friction (e.g. walk_slippery).
+        if skill.friction_range_override is not None:
+            f_lo, f_hi = skill.friction_range_override
+            mj_model.geom_friction[floor_id, 0] = 0.5 * (f_lo + f_hi)
     mj_model.actuator_forcerange[:, 0] = -torque_cap_nm
     mj_model.actuator_forcerange[:, 1] = torque_cap_nm
     mjx_model = mjx.put_model(mj_model)
@@ -672,16 +923,19 @@ def build_locomotion_env(
     w_clr = float(w.get("foot_clearance", 0.0))
     w_arm = float(w.get("arm_swing", 0.0))
     w_flt = float(w.get("flight_phase", 0.0))
+    w_alt = float(w.get("alternating_crawl", 0.0))
     w_rate = abs(float(w.get("action_rate", -0.01)))
     w_mag = abs(float(w.get("action_mag", -0.002)))
     w_tau = abs(float(w.get("torque", -0.005)))
 
-    is_crawl = skill.name == "crawl"
+    is_crawl = skill.name in PRONE_CRAWL_SKILLS
+    is_military_crawl = skill.name == "military_crawl"
     is_human_gait = skill.name in HUMAN_LIKE_GAIT_SKILLS
     is_flight_gait = skill.name in FLIGHT_GAIT_SKILLS
     lin_sigma2 = 0.04 if is_crawl else (0.12 if is_flight_gait else 0.09)
-    h_sigma2 = 0.0025 if skill.name in ("crawl", "crouch") else 0.0036
+    h_sigma2 = 0.0025 if skill.name in ("crawl", "military_crawl", "crouch", "sit", "squat_hold") else 0.0036
     tgx, tgy, tgz = SKILL_TARGET_GRAVITY[skill.name]
+    roll_pen_crawl = 2.5 if is_military_crawl else 2.0
     air_t_min, air_t_max = float(skill.air_time_range_s[0]), float(skill.air_time_range_s[1])
     clr_target = float(skill.swing_clearance_target_m)
     flt_target = float(skill.flight_time_target_s)
@@ -911,22 +1165,37 @@ def build_locomotion_env(
             r_clearance = jp.array(0.0, dtype=jp.float32)
             r_arm_swing = jp.array(0.0, dtype=jp.float32)
             r_flight = jp.array(0.0, dtype=jp.float32)
+            r_alt_crawl = jp.array(0.0, dtype=jp.float32)
 
             if is_crawl:
                 r_orient = jp.exp(
                     -(
                         jp.square(grav_n[0] - tgx)
-                        + 2.0 * jp.square(grav_n[1] - tgy)
+                        + roll_pen_crawl * jp.square(grav_n[1] - tgy)
                         + jp.square(grav_n[2] - tgz)
                     )
                     / 0.25
                 )
-                success = (
-                    (com_z >= 0.07)
-                    & (com_z <= 0.18)
-                    & (grav_n[0] > 0.5)
-                    & (jp.abs(vx_body - cmd_vx) < 0.10)
-                ).astype(jp.float32)
+                if is_military_crawl:
+                    sens_q_c = d.sensordata[13 : 13 + 2 * num_act : 2]
+                    moving_c = (jp.hypot(cmd_vx, cmd_vy) > 0.02).astype(jp.float32)
+                    r_alt_crawl = moving_c * 0.5 * (
+                        jp.tanh(jp.abs(sens_q_c[l_sh_idx] - sens_q_c[r_sh_idx]))
+                        + jp.tanh(jp.abs(sens_q_c[l_hip_idx] - sens_q_c[r_hip_idx]))
+                    )
+                    success = (
+                        (com_z >= 0.04)
+                        & (com_z <= 0.11)
+                        & (grav_n[0] > 0.6)
+                        & (jp.abs(vx_body - cmd_vx) < 0.09)
+                    ).astype(jp.float32)
+                else:
+                    success = (
+                        (com_z >= 0.07)
+                        & (com_z <= 0.18)
+                        & (grav_n[0] > 0.5)
+                        & (jp.abs(vx_body - cmd_vx) < 0.10)
+                    ).astype(jp.float32)
             else:
                 r_orient = jp.square(jp.clip(0.5 * (upright + 1.0), 0.0, 1.0))
                 if is_human_gait:
@@ -987,6 +1256,7 @@ def build_locomotion_env(
                 + w_clr * r_clearance
                 + w_arm * r_arm_swing
                 + w_flt * r_flight
+                + w_alt * r_alt_crawl
                 - p_action_rate
                 - p_action_mag
                 - p_torque
@@ -1172,7 +1442,7 @@ def main() -> None:
     gpu = detect_nvidia_gpu()
     hw_preset = resolve_preset(args.preset, gpu)
     skill = SKILL_PRESETS[args.skill]
-    terrain = TerrainRandConfig()
+    terrain = effective_terrain_for_skill(skill, TerrainRandConfig())
 
     if args.timesteps is None:
         args.timesteps = hw_preset.default_timesteps_mixed
