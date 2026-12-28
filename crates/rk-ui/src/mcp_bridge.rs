@@ -784,6 +784,11 @@ impl McpHost for RockyStudioApp {
         if self.mcp.follow_agent {
             if is_training_mcp_method(&entry.method) && self.active_screen != AppScreen::Train {
                 self.open_train_screen();
+            } else if is_skill_mcp_method(&entry.method)
+                && self.connected
+                && self.active_screen != AppScreen::Control
+            {
+                self.active_screen = AppScreen::Control;
             }
             self.model.status_message = format!("Following agent: {summary_txt}");
         }
@@ -798,6 +803,51 @@ impl McpHost for RockyStudioApp {
             Err("No rendered 3D viewport frame available for screenshot.".to_string())
         })
     }
+
+    fn skill_upload(&mut self, path: &str, slot: u8) -> Result<serde_json::Value, String> {
+        let is_drive =
+            self.model.requested_mode == rk_proto::ControlMode::Drive && !self.model.is_estop_active();
+        if is_drive {
+            return Err("Upload rejected: switch to Teach mode before uploading a .rkskill file.".to_string());
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("Failed to read `{path}`: {e}"))?;
+            let plan = rk_link::skill_upload::SkillUploadPlan::from_blob(&bytes, slot)
+                .map_err(|e| format!("Invalid .rkskill blob: {e:?}"))?;
+            let chunk_count = plan.chunk_count();
+            let total_bytes = plan.total_bytes();
+            let crc32 = plan.header().crc32;
+            for cmd in plan.into_commands() {
+                self.model.pending_config.push(cmd);
+            }
+            self.model.status_message =
+                format!("Queued {total_bytes} B ({chunk_count} chunks) -> Skill Slot {slot}.");
+            Ok(serde_json::json!({
+                "queued": true,
+                "slot": slot,
+                "path": path,
+                "total_bytes": total_bytes,
+                "chunks": chunk_count,
+                "crc32": format!("0x{crc32:08x}"),
+            }))
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        {
+            let _ = (path, slot);
+            Err("File-path skill_upload is only supported on native desktop builds.".to_string())
+        }
+    }
+}
+
+/// Returns `true` for any onboard `.rkskill` MCP tool call that should
+/// auto-focus the `Control` screen (when connected) if `follow_agent` is enabled.
+pub fn is_skill_mcp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "skill_status" | "skill_upload" | "skill_select" | "skill_fallback"
+    )
 }
 
 /// Returns `true` for any offline RL training bridge MCP tool call that should
@@ -860,5 +910,21 @@ mod follow_agent_tests {
         app.record_activity(sample_entry(2, "training_start"));
         assert_eq!(app.active_screen, AppScreen::Train);
         assert!(app.model.status_message.contains("training_start"));
+
+        // skill_* routes to Control only when connected.
+        assert!(is_skill_mcp_method("skill_status"));
+        assert!(is_skill_mcp_method("skill_upload"));
+        assert!(is_skill_mcp_method("skill_select"));
+        assert!(is_skill_mcp_method("skill_fallback"));
+        assert!(!is_skill_mcp_method("training_status"));
+        app.record_activity(sample_entry(3, "skill_select"));
+        assert_eq!(app.active_screen, AppScreen::Train); // not connected yet
+        app.connected = true;
+        app.record_activity(sample_entry(4, "skill_select"));
+        assert_eq!(app.active_screen, AppScreen::Control);
+        assert_eq!(
+            app.mcp.last_agent_action.as_deref(),
+            Some("skill_select — ok")
+        );
     }
 }

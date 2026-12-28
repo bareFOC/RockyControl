@@ -2097,6 +2097,77 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                     "torque audit complete",
                 )
             }
+            "skill_status" => {
+                let status = self.host.skill_status();
+                self.ok_json(name, "skill status", status)
+            }
+            "skill_upload" => {
+                let path = match args.get("path").and_then(Value::as_str) {
+                    Some(p) if !p.trim().is_empty() => p.trim(),
+                    _ => return self.err_result(name, "missing path", "`path` is required"),
+                };
+                let slot_u64 = args.get("slot").and_then(Value::as_u64).unwrap_or(0);
+                if slot_u64 >= rk_proto::MAX_SKILL_SLOTS as u64 {
+                    return self.err_result(
+                        name,
+                        "invalid slot",
+                        format!("`slot` must be 0..{}", rk_proto::MAX_SKILL_SLOTS - 1),
+                    );
+                }
+                match self.host.skill_upload(path, slot_u64 as u8) {
+                    Ok(v) => self.ok_json(name, format!("uploaded slot {slot_u64}"), v),
+                    Err(e) => self.err_result(name, "upload failed", e),
+                }
+            }
+            "skill_select" => {
+                let Some(slot_u64) = args.get("slot").and_then(Value::as_u64) else {
+                    return self.err_result(name, "missing slot", "`slot` is required");
+                };
+                if slot_u64 != rk_proto::SKILL_SLOT_BASELINE as u64
+                    && slot_u64 >= rk_proto::MAX_SKILL_SLOTS as u64
+                {
+                    return self.err_result(
+                        name,
+                        "invalid slot",
+                        format!(
+                            "`slot` must be 0..{} or {} (baseline)",
+                            rk_proto::MAX_SKILL_SLOTS - 1,
+                            rk_proto::SKILL_SLOT_BASELINE
+                        ),
+                    );
+                }
+                let blend_ms = args
+                    .get("blend_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(150)
+                    .min(5000) as u16;
+                match self.host.skill_select(slot_u64 as u8, blend_ms) {
+                    Ok(v) => self.ok_json(
+                        name,
+                        format!("select slot {slot_u64} ({blend_ms} ms)"),
+                        v,
+                    ),
+                    Err(e) => self.err_result(name, "select failed", e),
+                }
+            }
+            "skill_fallback" => {
+                let blend_ms = args
+                    .get("blend_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(150)
+                    .min(5000) as u16;
+                match self
+                    .host
+                    .skill_select(rk_proto::SKILL_SLOT_BASELINE, blend_ms)
+                {
+                    Ok(v) => self.ok_json(
+                        name,
+                        format!("fallback to UVC ({blend_ms} ms)"),
+                        v,
+                    ),
+                    Err(e) => self.err_result(name, "fallback failed", e),
+                }
+            }
             _ => self.err_result(name, "unknown", format!("unknown tool `{name}`")),
         }
     }
@@ -3986,6 +4057,58 @@ mod tests {
             );
         }
         server.join().expect("mock bridge finished");
+    }
+
+    #[test]
+    fn skill_tools_listed_and_dispatch_correctly() {
+        let names: Vec<String> = crate::schema::tool_definitions()
+            .into_iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(ToString::to_string))
+            .collect();
+        for expected in ["skill_status", "skill_upload", "skill_select", "skill_fallback"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing schema for `{expected}`"
+            );
+        }
+
+        let mut host = crate::HeadlessHost::new(
+            crate::McpPolicy::default(),
+            crate::AutomationRoots::default(),
+        );
+
+        let status = dispatch_json_rpc(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "skill_status", "arguments": {}}}),
+        )
+        .expect("reply");
+        assert!(status["result"]["isError"].is_null(), "{status}");
+        let status_txt = status["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(status_txt.contains("active_slot"), "{status_txt}");
+        assert!(status_txt.contains("control_mode"), "{status_txt}");
+
+        let sel = dispatch_json_rpc(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "skill_select", "arguments": {"slot": 2, "blend_ms": 200}}}),
+        )
+        .expect("reply");
+        assert!(sel["result"]["isError"].is_null(), "{sel}");
+
+        let fb = dispatch_json_rpc(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "skill_fallback", "arguments": {"blend_ms": 120}}}),
+        )
+        .expect("reply");
+        assert!(fb["result"]["isError"].is_null(), "{fb}");
+        let fb_txt = fb["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(fb_txt.contains("255"), "{fb_txt}");
+
+        let bad_slot = dispatch_json_rpc(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "skill_select", "arguments": {"slot": 99}}}),
+        )
+        .expect("reply");
+        assert_eq!(bad_slot["result"]["isError"].as_bool(), Some(true));
     }
 }
 

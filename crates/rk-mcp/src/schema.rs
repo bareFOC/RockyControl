@@ -727,6 +727,52 @@ pub fn tool_definitions() -> Vec<Value> {
             ),
             Effect::ReadOnly,
         ),
+        // --- Onboard .rkskill Policy Switching ---
+        tool(
+            "skill_status",
+            "Get Onboard .rkskill Telemetry & Mode",
+            "Returns live SkillTelemetry (active_slot, target_slot, blend_progress_pct, last_inference_us, slot_mask, fault_code) and current control_mode (Teach/Drive/EStop).",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "skill_upload",
+            "Upload .rkskill Policy to Slot",
+            "Reads a local .rkskill file (native desktop), verifies Teach mode safety guard, validates header/CRC-32 via SkillUploadPlan, and queues Begin -> Chunk -> Commit into pending_config.",
+            object(
+                json!({
+                    "path": string("Path to the .rkskill binary file on the host"),
+                    "slot": integer("Target skill slot (0..7, default 0)")
+                }),
+                &["path"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "skill_select",
+            "Activate .rkskill Policy Slot",
+            "Queues ConfigCmd::SelectSkill { slot, blend_ms } to smoothly cross-fade into a loaded RL skill slot (or 255 for classical UVC baseline).",
+            object(
+                json!({
+                    "slot": integer("Target slot (0..7, or 255 for classical UVC baseline)"),
+                    "blend_ms": integer("Cross-fade blend duration in ms (0..5000, default 150)")
+                }),
+                &["slot"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "skill_fallback",
+            "Fallback to Classical UVC Controller",
+            "Queues ConfigCmd::SelectSkill { slot: 255, blend_ms } to smoothly cross-fade back to the compiled-in classical UVC baseline controller.",
+            object(
+                json!({
+                    "blend_ms": integer("Cross-fade blend duration in ms (0..5000, default 150)")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
     ]
 }
 

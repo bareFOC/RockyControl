@@ -211,4 +211,45 @@ pub trait McpHost {
     fn capture_viewport_screenshot(&mut self) -> Result<(u32, u32, Vec<u8>), String> {
         Err("Viewport screenshot requires a live 3D GUI window (unavailable in headless CLI mode).".to_string())
     }
+
+    /// Returns live onboard `.rkskill` telemetry and active control mode.
+    fn skill_status(&self) -> serde_json::Value {
+        let model = self.model();
+        let skill = model.latest_telemetry.skill;
+        let control_mode = if model.is_estop_active() {
+            "EStop"
+        } else {
+            match model.requested_mode {
+                rk_proto::ControlMode::Teach => "Teach",
+                rk_proto::ControlMode::Drive => "Drive",
+                rk_proto::ControlMode::EStop => "EStop",
+            }
+        };
+        serde_json::json!({
+            "active_slot": skill.active_slot,
+            "target_slot": skill.target_slot,
+            "blend_progress_pct": skill.blend_progress_pct,
+            "last_inference_us": skill.last_inference_us,
+            "slot_mask": skill.slot_mask,
+            "fault_code": format!("{:?}", skill.fault_code),
+            "control_mode": control_mode,
+        })
+    }
+
+    /// Reads, validates, and queues a chunked `.rkskill` upload into `slot` (Teach mode only).
+    fn skill_upload(&mut self, _path: &str, _slot: u8) -> Result<serde_json::Value, String> {
+        Err("skill_upload is only implemented on the live native GUI bridge.".to_string())
+    }
+
+    /// Queues `ConfigCmd::SelectSkill { slot, blend_ms }` (`slot = 255` falls back to UVC).
+    fn skill_select(&mut self, slot: u8, blend_ms: u16) -> Result<serde_json::Value, String> {
+        self.model_mut()
+            .pending_config
+            .push(ConfigCmd::SelectSkill { slot, blend_ms });
+        Ok(serde_json::json!({
+            "queued": true,
+            "slot": slot,
+            "blend_ms": blend_ms,
+        }))
+    }
 }
