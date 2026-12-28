@@ -341,6 +341,12 @@ pub struct TrainUiState {
     pub(crate) last_sim_time: f64,
     #[cfg(target_arch = "wasm32")]
     pub(crate) pending_replies: std::rc::Rc<std::cell::RefCell<VecDeque<BridgeReply>>>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) pending_replies: std::sync::Arc<std::sync::Mutex<VecDeque<BridgeReply>>>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) auto_probe_done: bool,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) auto_probe_in_flight: bool,
 }
 
 impl Default for TrainUiState {
@@ -370,6 +376,12 @@ impl Default for TrainUiState {
             last_sim_time: 0.0,
             #[cfg(target_arch = "wasm32")]
             pending_replies: std::rc::Rc::new(std::cell::RefCell::new(VecDeque::new())),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            pending_replies: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            auto_probe_done: false,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            auto_probe_in_flight: false,
         }
     }
 }
@@ -891,6 +903,247 @@ mod wasm_bridge {
     }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+mod native_bridge {
+    use super::{
+        BridgeReply, parse_audit_value, parse_bridge_health, parse_bridge_status,
+    };
+    use serde_json::Value;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+    pub(crate) const COLAB_NEW_TIMEOUT: Duration = Duration::from_secs(330);
+    pub(crate) const AUDIT_TIMEOUT: Duration = Duration::from_secs(130);
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_RESPONSE_BYTES: usize = 1_048_576;
+
+    /// Validates that `raw` is an `http://` URL pointing strictly to a loopback host
+    /// (`127.0.0.1`, `localhost`, or `[::1]`) with no extra path, query, or fragment.
+    pub(crate) fn validate_bridge_url(raw: &str) -> Result<(String, u16, SocketAddr), String> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        let rest = trimmed
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("Bridge URL must start with http:// (got `{raw}`)."))?;
+        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+            return Err(format!(
+                "Bridge URL must not include a path, query, or fragment (got `{raw}`)."
+            ));
+        }
+
+        let (host_str, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+            let (addr, after_close) = after_open
+                .split_once(']')
+                .ok_or_else(|| format!("Invalid IPv6 host in bridge URL `{raw}`."))?;
+            let port = after_close
+                .strip_prefix(':')
+                .ok_or_else(|| format!("Missing port in bridge URL `{raw}`."))?;
+            (addr, port)
+        } else if let Some((h, p)) = rest.rsplit_once(':') {
+            (h, p)
+        } else {
+            (rest, "7799")
+        };
+
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("Invalid port `{port_str}` in bridge URL `{raw}`."))?;
+        if port == 0 {
+            return Err("Bridge port must be between 1 and 65535.".to_string());
+        }
+
+        let ip = if host_str.eq_ignore_ascii_case("localhost") || host_str == "127.0.0.1" {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else if host_str == "::1" {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        } else {
+            return Err(format!(
+                "Bridge URL must target loopback only (127.0.0.1, localhost, or [::1]); got `{host_str}`."
+            ));
+        };
+
+        let host_header = if ip.is_ipv6() {
+            format!("[{host_str}]")
+        } else {
+            host_str.to_string()
+        };
+        Ok((host_header, port, SocketAddr::new(ip, port)))
+    }
+
+    fn split_http_response(raw: &[u8]) -> Result<(u16, Option<usize>, &[u8]), String> {
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "Malformed HTTP response from training bridge.".to_string())?;
+        let head = std::str::from_utf8(&raw[..sep])
+            .map_err(|_| "Non-UTF-8 HTTP headers from training bridge.".to_string())?;
+        let mut lines = head.lines();
+        let status_line = lines
+            .next()
+            .ok_or_else(|| "Empty HTTP status line from training bridge.".to_string())?;
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|tok| tok.parse().ok())
+            .ok_or_else(|| format!("Unparseable HTTP status line: `{status_line}`"))?;
+        let mut content_length = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse::<usize>().ok();
+                }
+            }
+        }
+        Ok((code, content_length, &raw[sep + 4..]))
+    }
+
+    pub(crate) fn fetch_text(
+        base: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let (host, port, addr) = validate_bridge_url(base)?;
+        let body_bytes = body.map(|s| s.as_bytes()).unwrap_or(&[]);
+
+        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
+            format!(
+                "Bridge unreachable at http://{host}:{port} ({e}). Start it with `python3 training/training_bridge.py --port {port}`."
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+        if !body_bytes.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        } else if method.eq_ignore_ascii_case("POST") {
+            req.push_str("Content-Length: 0\r\n");
+        }
+        req.push_str("\r\n");
+
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(body_bytes);
+
+        stream
+            .write_all(&wire)
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("Failed sending request to training bridge: {e}"))?;
+
+        let mut raw = Vec::new();
+        stream
+            .take(MAX_RESPONSE_BYTES as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Failed reading response from training bridge: {e}"))?;
+
+        let (status_code, content_length, body_slice) = split_http_response(&raw)?;
+        let body_slice = match content_length {
+            Some(len) if body_slice.len() >= len => &body_slice[..len],
+            Some(len) => {
+                return Err(format!(
+                    "Truncated HTTP response from training bridge (expected {len} bytes, got {}).",
+                    body_slice.len()
+                ));
+            }
+            None => body_slice,
+        };
+        let text = String::from_utf8(body_slice.to_vec())
+            .map_err(|_| "Non-UTF-8 response body from training bridge.".to_string())?;
+
+        if !(200..300).contains(&status_code) {
+            let err_msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| format!("HTTP {status_code}"));
+            return Err(format!("Bridge error (HTTP {status_code}): {err_msg}"));
+        }
+        Ok(text)
+    }
+
+    fn push_reply(
+        q: &Arc<Mutex<VecDeque<BridgeReply>>>,
+        ctx: &egui::Context,
+        reply: BridgeReply,
+    ) {
+        if let Ok(mut guard) = q.lock() {
+            guard.push_back(reply);
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn spawn_health(
+        base: String,
+        q: Arc<Mutex<VecDeque<BridgeReply>>>,
+        ctx: egui::Context,
+    ) {
+        thread::spawn(move || {
+            let res = fetch_text(&base, "GET", "/health", None, DEFAULT_TIMEOUT)
+                .and_then(|txt| parse_bridge_health(&txt));
+            push_reply(&q, &ctx, BridgeReply::Health(res));
+        });
+    }
+
+    pub(crate) fn spawn_status(
+        base: String,
+        q: Arc<Mutex<VecDeque<BridgeReply>>>,
+        ctx: egui::Context,
+    ) {
+        thread::spawn(move || {
+            let res = fetch_text(&base, "GET", "/status", None, DEFAULT_TIMEOUT)
+                .and_then(|txt| parse_bridge_status(&txt));
+            push_reply(&q, &ctx, BridgeReply::Status(res));
+        });
+    }
+
+    pub(crate) fn spawn_post(
+        base: String,
+        path: &'static str,
+        payload: String,
+        ok_label: &'static str,
+        timeout: Duration,
+        q: Arc<Mutex<VecDeque<BridgeReply>>>,
+        ctx: egui::Context,
+    ) {
+        thread::spawn(move || {
+            let res = fetch_text(&base, "POST", path, Some(&payload), timeout)
+                .map(|_| ok_label.to_string());
+            push_reply(&q, &ctx, BridgeReply::Action(res));
+        });
+    }
+
+    pub(crate) fn spawn_audit(
+        base: String,
+        analytic: bool,
+        q: Arc<Mutex<VecDeque<BridgeReply>>>,
+        ctx: egui::Context,
+    ) {
+        let body = serde_json::json!({ "analytic": analytic }).to_string();
+        thread::spawn(move || {
+            let res = fetch_text(&base, "POST", "/audit", Some(&body), AUDIT_TIMEOUT)
+                .and_then(|txt| {
+                    let v: Value =
+                        serde_json::from_str(&txt).map_err(|e| format!("Invalid JSON: {e}"))?;
+                    v.get("report")
+                        .and_then(parse_audit_value)
+                        .ok_or_else(|| "Audit response missing report.".to_string())
+                });
+            push_reply(&q, &ctx, BridgeReply::Audit(res));
+        });
+    }
+}
+
 impl RockyStudioApp {
     /// Navigates safely to the dedicated `Train` tab while keeping motor authority in `Teach`.
     pub(crate) fn open_train_screen(&mut self) {
@@ -905,65 +1158,85 @@ impl RockyStudioApp {
             "Training workbench open (robot authority kept safe in Teach).".to_string();
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn apply_bridge_reply(&mut self, reply: BridgeReply) {
+        self.train.poll_in_flight = false;
+        match reply {
+            BridgeReply::Health(Ok(h)) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.train.auto_probe_in_flight = false;
+                }
+                self.train.conn_state = BridgeConnState::Connected;
+                self.train.job_state = h.job_state.clone();
+                self.train.health = Some(h);
+                self.train.last_error = None;
+                self.train.next_poll_at = self.sim_time_sec + 0.3;
+            }
+            BridgeReply::Health(Err(err)) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let silent = {
+                    let was_auto = self.train.auto_probe_in_flight;
+                    self.train.auto_probe_in_flight = false;
+                    was_auto
+                };
+                #[cfg(target_arch = "wasm32")]
+                let silent = false;
+                self.train.conn_state = BridgeConnState::Offline;
+                self.train.health = None;
+                if !silent {
+                    self.train.last_error = Some(err);
+                }
+            }
+            BridgeReply::Status(Ok(st)) => {
+                self.train.conn_state = BridgeConnState::Connected;
+                self.train.job_state = st.job_state;
+                self.train.elapsed_s = st.elapsed_s;
+                self.train.exit_code = st.exit_code;
+                self.train.error_message = st.error_message;
+                self.train.active_preset = st.active_preset;
+                self.train.active_out_path = st.active_out_path;
+                self.train.metrics = st.metrics;
+                self.train.logs.clear();
+                for ln in st.logs.into_iter().rev().take(MAX_UI_LOGS).rev() {
+                    self.train.logs.push_back(ln);
+                }
+                self.train.audit_running = st.audit_running;
+                if let Some(r) = st.audit_report {
+                    self.train.audit_report = r;
+                }
+            }
+            BridgeReply::Status(Err(err)) => {
+                self.train.conn_state = BridgeConnState::Offline;
+                self.train.last_error = Some(err);
+            }
+            BridgeReply::Action(Ok(msg)) => {
+                self.train.notice_text = Some(msg);
+                self.train.next_poll_at = self.sim_time_sec + 0.15;
+            }
+            BridgeReply::Action(Err(err)) => {
+                self.train.last_error = Some(err);
+            }
+            BridgeReply::Audit(Ok(report)) => {
+                self.train.audit_running = false;
+                self.train.audit_report = report;
+                self.train.notice_text = Some("Torque audit updated.".to_string());
+            }
+            BridgeReply::Audit(Err(err)) => {
+                self.train.audit_running = false;
+                self.train.last_error = Some(err);
+            }
+        }
+    }
+
     pub(crate) fn pump_training_bridge(&mut self, ctx: &egui::Context) {
         self.train.last_sim_time = self.sim_time_sec;
         #[cfg(target_arch = "wasm32")]
         {
-            let replies: Vec<BridgeReply> = self.train.pending_replies.borrow_mut().drain(..).collect();
+            let replies: Vec<BridgeReply> =
+                self.train.pending_replies.borrow_mut().drain(..).collect();
             for reply in replies {
-                self.train.poll_in_flight = false;
-                match reply {
-                    BridgeReply::Health(Ok(h)) => {
-                        self.train.conn_state = BridgeConnState::Connected;
-                        self.train.job_state = h.job_state.clone();
-                        self.train.health = Some(h);
-                        self.train.last_error = None;
-                        self.train.next_poll_at = self.sim_time_sec + 0.3;
-                    }
-                    BridgeReply::Health(Err(err)) => {
-                        self.train.conn_state = BridgeConnState::Offline;
-                        self.train.health = None;
-                        self.train.last_error = Some(err);
-                    }
-                    BridgeReply::Status(Ok(st)) => {
-                        self.train.conn_state = BridgeConnState::Connected;
-                        self.train.job_state = st.job_state;
-                        self.train.elapsed_s = st.elapsed_s;
-                        self.train.exit_code = st.exit_code;
-                        self.train.error_message = st.error_message;
-                        self.train.active_preset = st.active_preset;
-                        self.train.active_out_path = st.active_out_path;
-                        self.train.metrics = st.metrics;
-                        self.train.logs.clear();
-                        for ln in st.logs.into_iter().rev().take(MAX_UI_LOGS).rev() {
-                            self.train.logs.push_back(ln);
-                        }
-                        self.train.audit_running = st.audit_running;
-                        if let Some(r) = st.audit_report {
-                            self.train.audit_report = r;
-                        }
-                    }
-                    BridgeReply::Status(Err(err)) => {
-                        self.train.conn_state = BridgeConnState::Offline;
-                        self.train.last_error = Some(err);
-                    }
-                    BridgeReply::Action(Ok(msg)) => {
-                        self.train.notice_text = Some(msg);
-                        self.train.next_poll_at = self.sim_time_sec + 0.15;
-                    }
-                    BridgeReply::Action(Err(err)) => {
-                        self.train.last_error = Some(err);
-                    }
-                    BridgeReply::Audit(Ok(report)) => {
-                        self.train.audit_running = false;
-                        self.train.audit_report = report;
-                        self.train.notice_text = Some("Torque audit updated.".to_string());
-                    }
-                    BridgeReply::Audit(Err(err)) => {
-                        self.train.audit_running = false;
-                        self.train.last_error = Some(err);
-                    }
-                }
+                self.apply_bridge_reply(reply);
             }
 
             if self.active_screen == AppScreen::Train
@@ -984,15 +1257,62 @@ impl RockyStudioApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            let replies: Vec<BridgeReply> = self
+                .train
+                .pending_replies
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for reply in replies {
+                self.apply_bridge_reply(reply);
+            }
+
+            if self.active_screen == AppScreen::Train
+                && self.train.conn_state == BridgeConnState::Offline
+                && !self.train.auto_probe_done
+                && !self.train.poll_in_flight
+            {
+                self.train.auto_probe_done = true;
+                self.train.auto_probe_in_flight = true;
+                self.train.conn_state = BridgeConnState::Connecting;
+                self.train.poll_in_flight = true;
+                native_bridge::spawn_health(
+                    self.train.bridge_url.clone(),
+                    self.train.pending_replies.clone(),
+                    ctx.clone(),
+                );
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            } else if self.active_screen == AppScreen::Train
+                && self.train.conn_state == BridgeConnState::Connected
+                && !self.train.poll_in_flight
+                && self.sim_time_sec >= self.train.next_poll_at
+            {
+                self.train.poll_in_flight = true;
+                self.train.next_poll_at = if self.train.job_state == "running" {
+                    self.sim_time_sec + 0.75
+                } else {
+                    self.sim_time_sec + 2.5
+                };
+                native_bridge::spawn_status(
+                    self.train.bridge_url.clone(),
+                    self.train.pending_replies.clone(),
+                    ctx.clone(),
+                );
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        #[cfg(target_os = "android")]
         {
             let _ = ctx;
         }
     }
 
-    fn trigger_bridge_connect(&mut self) {
+    fn trigger_bridge_connect(&mut self, ctx: &egui::Context) {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             self.train.conn_state = BridgeConnState::Connecting;
             self.train.last_error = None;
             self.train.poll_in_flight = true;
@@ -1001,16 +1321,35 @@ impl RockyStudioApp {
                 self.train.pending_replies.clone(),
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
+            if let Err(err) = native_bridge::validate_bridge_url(&self.train.bridge_url) {
+                self.train.conn_state = BridgeConnState::Offline;
+                self.train.last_error = Some(err);
+                return;
+            }
+            self.train.auto_probe_done = true;
+            self.train.auto_probe_in_flight = false;
+            self.train.conn_state = BridgeConnState::Connecting;
+            self.train.last_error = None;
+            self.train.poll_in_flight = true;
+            native_bridge::spawn_health(
+                self.train.bridge_url.clone(),
+                self.train.pending_replies.clone(),
+                ctx.clone(),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
             self.train.last_error = Some(
-                "Run `python3 training/training_bridge.py` and connect from the web UI."
+                "Run `python3 training/training_bridge.py` and connect from desktop or web UI."
                     .to_string(),
             );
         }
     }
 
-    fn trigger_colab_session_new(&mut self) {
+    fn trigger_colab_session_new(&mut self, ctx: &egui::Context) {
         let _payload = json!({
             "session": self.train.config.colab_session.trim(),
             "gpu": self.train.config.colab_accelerator.wire_name(),
@@ -1018,6 +1357,7 @@ impl RockyStudioApp {
         .to_string();
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             self.train.last_error = None;
             wasm_bridge::spawn_post(
                 self.train.bridge_url.clone(),
@@ -1027,19 +1367,34 @@ impl RockyStudioApp {
                 self.train.pending_replies.clone(),
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
+            self.train.last_error = None;
+            native_bridge::spawn_post(
+                self.train.bridge_url.clone(),
+                "/colab/session/new",
+                _payload,
+                "Colab session ready.",
+                native_bridge::COLAB_NEW_TIMEOUT,
+                self.train.pending_replies.clone(),
+                ctx.clone(),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
             self.train.notice_text = Some(
-                "Connect from the web UI to call POST /colab/session/new on the bridge."
+                "Connect from desktop or web UI to call POST /colab/session/new on the bridge."
                     .to_string(),
             );
         }
     }
 
-    fn trigger_colab_session_stop(&mut self, target: String) {
+    fn trigger_colab_session_stop(&mut self, target: String, ctx: &egui::Context) {
         let _payload = json!({ "session": target }).to_string();
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             self.train.last_error = None;
             wasm_bridge::spawn_post(
                 self.train.bridge_url.clone(),
@@ -1049,15 +1404,29 @@ impl RockyStudioApp {
                 self.train.pending_replies.clone(),
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
+            self.train.last_error = None;
+            native_bridge::spawn_post(
+                self.train.bridge_url.clone(),
+                "/colab/session/stop",
+                _payload,
+                "Colab session stopped.",
+                native_bridge::DEFAULT_TIMEOUT,
+                self.train.pending_replies.clone(),
+                ctx.clone(),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
             self.train.notice_text = Some(format!(
-                "Connect from the web UI to stop Colab session '{target}'."
+                "Connect from desktop or web UI to stop Colab session '{target}'."
             ));
         }
     }
 
-    fn trigger_start_training(&mut self) {
+    fn trigger_start_training(&mut self, ctx: &egui::Context) {
         let steps = if self.train.config.use_custom_steps {
             self.train.config.timesteps
         } else {
@@ -1095,6 +1464,7 @@ impl RockyStudioApp {
         let _payload = payload_obj.to_string();
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             self.train.last_error = None;
             self.train.job_state = "running".to_string();
             wasm_bridge::spawn_post(
@@ -1109,16 +1479,36 @@ impl RockyStudioApp {
                 self.train.pending_replies.clone(),
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
+            self.train.last_error = None;
+            self.train.job_state = "running".to_string();
+            native_bridge::spawn_post(
+                self.train.bridge_url.clone(),
+                "/train/start",
+                _payload,
+                if self.train.config.backend == TrainBackend::Colab {
+                    "Training job launched on Google Colab via bridge."
+                } else {
+                    "Training job launched on local bridge."
+                },
+                native_bridge::DEFAULT_TIMEOUT,
+                self.train.pending_replies.clone(),
+                ctx.clone(),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
             self.train.notice_text =
                 Some("Copy the local Fedora CLI command below to launch training.".to_string());
         }
     }
 
-    fn trigger_stop_training(&mut self) {
+    fn trigger_stop_training(&mut self, ctx: &egui::Context) {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             wasm_bridge::spawn_post(
                 self.train.bridge_url.clone(),
                 "/train/stop",
@@ -1127,11 +1517,28 @@ impl RockyStudioApp {
                 self.train.pending_replies.clone(),
             );
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            native_bridge::spawn_post(
+                self.train.bridge_url.clone(),
+                "/train/stop",
+                "{}".to_string(),
+                "Stop signal sent to training job.",
+                native_bridge::DEFAULT_TIMEOUT,
+                self.train.pending_replies.clone(),
+                ctx.clone(),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+        }
     }
 
-    fn trigger_bridge_audit(&mut self) {
+    fn trigger_bridge_audit(&mut self, ctx: &egui::Context) {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             self.train.audit_running = true;
             self.train.last_error = None;
             wasm_bridge::spawn_audit(
@@ -1140,8 +1547,20 @@ impl RockyStudioApp {
                 self.train.pending_replies.clone(),
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
+            self.train.audit_running = true;
+            self.train.last_error = None;
+            native_bridge::spawn_audit(
+                self.train.bridge_url.clone(),
+                false,
+                self.train.pending_replies.clone(),
+                ctx.clone(),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
             self.train.audit_report = compute_analytic_torque_audit(
                 rk_control::HUMANOID_TOTAL_MASS_KG,
                 &TORQUE_SWEEP_NM,
@@ -1254,7 +1673,7 @@ impl RockyStudioApp {
                         )
                         .clicked()
                     {
-                        self.trigger_bridge_connect();
+                        self.trigger_bridge_connect(ui.ctx());
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.train.bridge_url)
@@ -1652,7 +2071,7 @@ impl RockyStudioApp {
                     )
                     .clicked()
                 {
-                    self.trigger_start_training();
+                    self.trigger_start_training(ui.ctx());
                 }
 
                 let stop_enabled = bridge_ok && is_running;
@@ -1677,7 +2096,7 @@ impl RockyStudioApp {
                     )
                     .clicked()
                 {
-                    self.trigger_stop_training();
+                    self.trigger_stop_training(ui.ctx());
                 }
             });
             if !bridge_ok {
@@ -1688,10 +2107,10 @@ impl RockyStudioApp {
             }
         });
         if colab_new_clicked {
-            self.trigger_colab_session_new();
+            self.trigger_colab_session_new(ui.ctx());
         }
         if let Some(target) = colab_stop_target {
-            self.trigger_colab_session_stop(target);
+            self.trigger_colab_session_stop(target, ui.ctx());
         }
     }
 
@@ -1715,7 +2134,7 @@ impl RockyStudioApp {
                         )
                         .clicked()
                     {
-                        self.trigger_bridge_audit();
+                        self.trigger_bridge_audit(ui.ctx());
                     }
                     ui.label(
                         RichText::new(format!(
@@ -2151,5 +2570,84 @@ mod tests {
         cfg.preset = TrainPreset::CloudA100;
         let cloud_cmd = build_cli_command(&cfg, CliSnippetTab::CloudGpu);
         assert!(cloud_cmd.contains("--preset cloud-a100"));
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn native_bridge_validates_loopback_and_handles_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        assert!(native_bridge::validate_bridge_url("http://127.0.0.1:7799").is_ok());
+        assert!(native_bridge::validate_bridge_url("http://localhost:7799/").is_ok());
+        assert!(native_bridge::validate_bridge_url("http://[::1]:7799").is_ok());
+        assert!(native_bridge::validate_bridge_url("https://127.0.0.1:7799").is_err());
+        assert!(native_bridge::validate_bridge_url("http://example.com:7799").is_err());
+        assert!(native_bridge::validate_bridge_url("http://127.0.0.1:7799/extra").is_err());
+        assert!(native_bridge::validate_bridge_url("http://127.0.0.1:0").is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = match idx {
+                    0 => {
+                        assert!(req.starts_with("GET /health HTTP/1.1"), "{req}");
+                        (
+                            "200 OK",
+                            r#"{"os":"Linux","is_fedora":true,"python":"3.12","gpu":null,"recommended_preset":"auto","jax":{"installed":false,"backend":null},"job_state":"idle"}"#,
+                        )
+                    }
+                    1 => {
+                        assert!(req.starts_with("POST /train/start HTTP/1.1"), "{req}");
+                        assert!(req.contains(r#""backend":"colab""#), "{req}");
+                        ("202 Accepted", r#"{"ok":true}"#)
+                    }
+                    _ => (
+                        "409 Conflict",
+                        r#"{"error":"A training job is already running."}"#,
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}");
+        let h_txt =
+            native_bridge::fetch_text(&url, "GET", "/health", None, native_bridge::DEFAULT_TIMEOUT)
+                .expect("health ok");
+        let h = parse_bridge_health(&h_txt).expect("parse health");
+        assert_eq!(h.job_state, "idle");
+
+        let start = native_bridge::fetch_text(
+            &url,
+            "POST",
+            "/train/start",
+            Some(r#"{"backend":"colab"}"#),
+            native_bridge::DEFAULT_TIMEOUT,
+        )
+        .expect("start accepted");
+        assert!(start.contains("true"));
+
+        let err = native_bridge::fetch_text(
+            &url,
+            "POST",
+            "/train/start",
+            Some("{}"),
+            native_bridge::DEFAULT_TIMEOUT,
+        )
+        .expect_err("conflict should error");
+        assert!(err.contains("409") && err.contains("already running"), "{err}");
+
+        handle.join().expect("join mock server");
     }
 }
