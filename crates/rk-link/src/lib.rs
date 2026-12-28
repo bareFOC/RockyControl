@@ -1,5 +1,9 @@
 //! Layer 4 — `RobotTransport` trait & Stage 1 Sim / Stage 2 Serial backends (`rk-link`).
 
+pub mod skill_upload;
+
+pub use skill_upload::SkillUploadPlan;
+
 use rk_control::JointCalibration;
 use rk_proto::{
     ConfigCmd, HostToMcu, MAX_JOINTS, McuToHost, ModelFormat, ModelRequest, ModelResponse,

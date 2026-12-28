@@ -16,7 +16,9 @@ pub mod cbf;
 pub mod com_fk;
 pub mod estimator;
 pub mod impact;
+pub mod obs_history;
 pub mod residual_policy;
+pub mod skill_runtime;
 pub mod slip;
 pub mod uvc;
 
@@ -36,15 +38,21 @@ pub use impact::{
 };
 use rk_proto::{
     BalanceGains, BalanceTelemetry, ConfigCmd, ControlMode, FaultFlags, HostToMcu,
-    ImpactWireConfig, ImuState, JointCommandMode, LocomotionMode, MAX_JOINTS, McuToHost,
-    PROTOCOL_VERSION, RunningConfig, UvcGaitConfig, WATCHDOG_TIMEOUT_MS, WalkCmd, classify_fall,
-    estimator_valid, fall_orientation, uvc_phase,
+    ImpactWireConfig, ImuState, JointCommandMode, LocomotionMode, MAX_JOINTS, MAX_SKILL_SLOTS,
+    McuToHost, PROTOCOL_VERSION, RunningConfig, SkillTelemetry, UvcGaitConfig, WATCHDOG_TIMEOUT_MS,
+    WalkCmd, classify_fall, estimator_valid, fall_orientation, uvc_phase,
 };
 use serde::{Deserialize, Serialize};
+pub use obs_history::ObsHistory;
 pub use residual_policy::{
     POLICY_DECIMATION_TICKS, RESIDUAL_ACT_DIM, RESIDUAL_HIDDEN_DIM, RESIDUAL_HOLD_MAX_RAD,
     RESIDUAL_OBS_DIM, RESIDUAL_STANDUP_MAX_RAD, ResidualPolicyMode, ResidualPolicyState,
     ResidualPolicyWeights,
+};
+pub use skill_runtime::{
+    MAX_SKILL_ACT_DIM, MAX_SKILL_GRU_HIDDEN_DIM, MAX_SKILL_HIDDEN_DIM, MAX_SKILL_OBS_DIM,
+    SKILL_OBS_NORM_CLIP, SkillRuntime, SkillSlotView, eval_blob_once, expected_payload_bytes,
+    read_f32_le, step_gru_mlp_f32, step_mlp_f32,
 };
 pub use slip::{FlightDetector, SlipConfig, SlipController, SlipInputs, SlipOutput, SlipPhase};
 pub use uvc::{LegIkAngles, UvcController, UvcPhase, UvcStepOutput, solve_leg_ik};
@@ -302,6 +310,8 @@ pub struct DirectServoKernel {
     impact: ImpactDetector,
     /// Opt-in 50 Hz-decimated hybrid RL residual policy (`BaselineOnly` by default).
     residual_policy: ResidualPolicyState,
+    /// Generalized `.rkskill` v1 policy runtime (defaults to `SKILL_SLOT_BASELINE`).
+    skill_runtime: SkillRuntime,
 }
 
 impl DirectServoKernel {
@@ -364,6 +374,7 @@ impl DirectServoKernel {
             )),
             impact: ImpactDetector::new(ImpactConfig::default()),
             residual_policy: ResidualPolicyState::new(),
+            skill_runtime: SkillRuntime::new(),
         }
     }
 
@@ -557,6 +568,21 @@ impl DirectServoKernel {
         self.residual_policy.last_action()
     }
 
+    /// Read-only access to the generalized `.rkskill` policy runtime.
+    pub const fn skill_runtime(&self) -> &SkillRuntime {
+        &self.skill_runtime
+    }
+
+    /// Mutable access to the generalized `.rkskill` policy runtime (for Flash slot mask / host runners).
+    pub fn skill_runtime_mut(&mut self) -> &mut SkillRuntime {
+        &mut self.skill_runtime
+    }
+
+    /// Current `.rkskill` telemetry snapshot forwarded into [`McuToHost`].
+    pub fn skill_telemetry(&self) -> SkillTelemetry {
+        self.skill_runtime.telemetry()
+    }
+
     /// Maps the wire `RunningConfig` (Group 2) onto the kernel's local
     /// `SlipConfig`. The running crate stays `rk-proto`-agnostic; only this
     /// integrator knows the wire layout. Invalid numeric fields force the
@@ -738,6 +764,16 @@ impl DirectServoKernel {
                     if c.all_finite() {
                         self.set_impact_wire_config(c);
                     }
+                }
+                ConfigCmd::SelectSkill { slot, blend_ms } => {
+                    let valid = (slot as usize) < MAX_SKILL_SLOTS
+                        && ((self.skill_runtime.slot_mask() >> slot) & 1) != 0;
+                    self.skill_runtime.select_skill(slot, blend_ms, valid);
+                }
+                ConfigCmd::SkillUploadBegin { .. }
+                | ConfigCmd::SkillUploadChunk { .. }
+                | ConfigCmd::SkillUploadCommit { .. } => {
+                    // Actual Flash staging/commit lives in `rk-fw-core` / `rk-rp2350`.
                 }
                 ConfigCmd::CommitFlash => {
                     self.flash_commit_count = self.flash_commit_count.saturating_add(1);
@@ -1385,6 +1421,7 @@ impl DirectServoKernel {
             rx_crc_errors: self.rx_crc_errors,
             rx_version_mismatches: self.rx_version_mismatches,
             i3c_timeout_count: feedback.i3c_timeout_count,
+            skill: self.skill_telemetry(),
         };
 
         KernelStepOutput {

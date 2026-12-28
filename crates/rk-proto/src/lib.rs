@@ -7,6 +7,13 @@
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
+pub mod skill;
+pub use skill::{
+    MAX_SKILL_SLOTS, SKILL_HEADER_BYTES, SKILL_MAGIC, SKILL_NAME_MAX_BYTES,
+    SKILL_SCHEMA_VERSION, SKILL_SLOT_BASELINE, SKILL_UPLOAD_CHUNK_BYTES, SkillArch,
+    SkillFaultCode, SkillHeader, SkillMode, SkillTelemetry, crc32_header_and_payload, crc32_ieee,
+};
+
 pub const MAX_JOINTS: usize = 36;
 
 pub mod serde_array {
@@ -80,7 +87,10 @@ pub const MAX_COBS_FRAME_BYTES: usize = 1024;
 /// v9 adds `uvc_phase::WALKING` and natural human-like gait parameters on [`UvcGaitConfig`].
 /// v10 adds [`LocomotionMode`] (`Walk`, `Crouch`, `Crawl`), [`SurfacePreset`],
 /// `uvc_phase::CRAWLING`, and per-foot slip/friction telemetry gated by `estimator_valid::SLIP`.
-pub const PROTOCOL_VERSION: u16 = 10;
+/// v11 adds the `.rkskill` v1 binary contract ([`skill`]), additive `ConfigCmd` variants
+/// (`SelectSkill`, `SkillUploadBegin`, `SkillUploadChunk`, `SkillUploadCommit`), and
+/// [`SkillTelemetry`] on [`McuToHost`].
+pub const PROTOCOL_VERSION: u16 = 11;
 pub const MODEL_CHUNK_BYTES: usize = 256;
 pub const MAX_MODEL_NAME_BYTES: usize = 32;
 pub const MAX_MODEL_COBS_FRAME_BYTES: usize = 384;
@@ -891,6 +901,25 @@ pub enum ConfigCmd {
         max_velocity_rad_s: f32,
     },
     SetImpactConfig(ImpactWireConfig),
+    SelectSkill {
+        slot: u8,
+        blend_ms: u16,
+    },
+    SkillUploadBegin {
+        slot: u8,
+        total_bytes: u32,
+        crc32: u32,
+    },
+    SkillUploadChunk {
+        slot: u8,
+        offset: u32,
+        #[serde(with = "serde_array")]
+        data: [u8; SKILL_UPLOAD_CHUNK_BYTES],
+        len: u16,
+    },
+    SkillUploadCommit {
+        slot: u8,
+    },
     CommitFlash,
     ClearFaults,
 }
@@ -1030,6 +1059,9 @@ pub struct McuToHost {
     pub rx_version_mismatches: u16,
     /// Cumulative per-joint I3C servo bus timeout events.
     pub i3c_timeout_count: u16,
+    /// Onboard neural skill runtime & upload telemetry.
+    #[serde(default)]
+    pub skill: SkillTelemetry,
 }
 
 impl Default for McuToHost {
@@ -1053,6 +1085,7 @@ impl Default for McuToHost {
             rx_crc_errors: 0,
             rx_version_mismatches: 0,
             i3c_timeout_count: 0,
+            skill: SkillTelemetry::default(),
         }
     }
 }

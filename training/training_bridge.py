@@ -136,7 +136,8 @@ def parse_colab_sessions(output: str) -> List[Dict[str, Any]]:
             continue
         low = line.lower()
         if (
-            low.startswith("no active sessions")
+            low.startswith("[colab]")
+            or low.startswith("no active sessions")
             or low.startswith("no sessions")
             or low.startswith("---")
             or low.startswith("===")

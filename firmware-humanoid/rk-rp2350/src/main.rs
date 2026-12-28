@@ -58,6 +58,7 @@ use rk_fw_core::imu::IMU_SLOT;
 use rk_fw_core::servo_bus::SERVO_BUS_SLOT;
 use rk_fw_core::transport::HOST_LINK_MAILBOX;
 use rk_proto::{BalanceGains, HostToMcu, ImpactWireConfig, MAX_JOINTS, McuToHost, UvcGaitConfig};
+use rk_proto::skill::{MAX_SKILL_SLOTS, SKILL_SLOT_BASELINE};
 use panic_probe as _;
 
 // The high-rate LSM6DSV (SPI1) and legacy BNO055 (I2C0) IMUs are mutually
@@ -110,6 +111,21 @@ pub(crate) const fn active_profile() -> &'static rk_robot_profile::RobotProfile 
     rk_profile_humanoid::PROFILE
 }
 
+/// Resolves a read-only RP2350 XIP Flash slice for a `.rkskill` slot.
+///
+/// Returns `None` for [`SKILL_SLOT_BASELINE`] or out-of-range/empty slots,
+/// avoiding any SRAM allocation for skill weights.
+#[inline]
+fn resolve_skill_xip_slice(slot: u8, slot_mask: u8) -> Option<&'static [u8]> {
+    if slot == SKILL_SLOT_BASELINE
+        || (slot as usize) >= MAX_SKILL_SLOTS
+        || ((slot_mask >> slot) & 1) == 0
+    {
+        return None;
+    }
+    flash_store::skill_slot_xip_slice(slot as usize)
+}
+
 /// Board I/O adapter for the shared, runtime-agnostic control task.
 ///
 /// All timing comes from Embassy (`Ticker` + `Instant`); all data comes from the
@@ -122,6 +138,7 @@ struct HardwareRobotIo {
     watchdog: Watchdog,
     wd_timeout: Duration,
     boot_config: Option<PersistedConfig>,
+    skill_slot_mask: u8,
 }
 
 impl RobotIo for HardwareRobotIo {
@@ -156,8 +173,18 @@ impl RobotIo for HardwareRobotIo {
         self.boot_config.map(|c| c.impact)
     }
 
+    fn initial_skill_slot_mask(&self) -> u8 {
+        self.skill_slot_mask
+    }
+
     fn on_flash_commit(&mut self, control: &ControlTask) {
         flash_store::request_commit(PersistedConfig::from_kernel(control.kernel()));
+    }
+
+    fn on_skill_runtime(&mut self, active_slot: u8, target_slot: u8) {
+        // Zero-copy XIP Flash slice resolution (no SRAM allocated for weights).
+        let _active_xip = resolve_skill_xip_slice(active_slot, self.skill_slot_mask);
+        let _target_xip = resolve_skill_xip_slice(target_slot, self.skill_slot_mask);
     }
 
     async fn wait_tick(&mut self) {
@@ -225,6 +252,7 @@ async fn control_task(
     led: Output<'static>,
     watchdog: Peri<'static, WATCHDOG>,
     boot_config: Option<PersistedConfig>,
+    skill_slot_mask: u8,
 ) {
     let wd_timeout = Duration::from_millis(HW_WATCHDOG_TIMEOUT_MS);
     let mut hw_watchdog = Watchdog::new(watchdog);
@@ -236,6 +264,7 @@ async fn control_task(
         watchdog: hw_watchdog,
         wd_timeout,
         boot_config,
+        skill_slot_mask,
     };
 
     info!("Embassy control runtime started @ 200 Hz (5 ms period) in Teach mode");
@@ -365,9 +394,18 @@ async fn main(spawner: Spawner) {
     // then hand the flash peripheral to the async writer task.
     let mut qspi_flash = Flash::<_, Blocking, { flash_store::FLASH_SIZE_BYTES }>::new_blocking(p.FLASH);
     let boot_config = flash_store::load_boot_config(&mut qspi_flash);
+    let skill_dir = flash_store::scan_boot_skills(&mut qspi_flash);
+    info!(
+        "Skill store boot scan: {} valid skill(s) (slot_mask=0b{:08b})",
+        skill_dir.valid_count(),
+        skill_dir.slot_mask()
+    );
     spawner
         .spawn(flash_store::flash_writer_task(qspi_flash).expect("spawn flash_writer_task"));
 
     // 4. Spawn the single deterministic control task. Embassy owns all scheduling.
-    spawner.spawn(control_task(status_led, p.WATCHDOG, boot_config).expect("spawn control_task"));
+    spawner.spawn(
+        control_task(status_led, p.WATCHDOG, boot_config, skill_dir.slot_mask())
+            .expect("spawn control_task"),
+    );
 }

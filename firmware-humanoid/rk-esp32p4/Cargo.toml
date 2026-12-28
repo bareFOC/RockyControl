@@ -13,6 +13,8 @@ default = ["usb-cdc", "bench-loopback"]
 usb-cdc = []
 usb-net = ["dep:embassy-net"]
 bench-loopback = ["rk-fw-core/bench-plant"]
+# Optional per-tick timing profiler logging step latency in microseconds via esp-println.
+bench-skill = []
 uart-servo-bus = []
 i3c-servo-bus = ["dep:rk-multibus"]
 # Native hardware I2C servo buses with statically addressed BareFOC targets.

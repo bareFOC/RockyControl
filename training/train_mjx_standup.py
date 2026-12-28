@@ -367,6 +367,19 @@ def build_mjx_env(
 
     mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
     mj_model.opt.timestep = SIM_DT
+    # Fast MJX training defaults: reduce solver iterations and disable expensive
+    # all-pairs self-collision while keeping every collision geom hitting the floor.
+    mj_model.opt.iterations = 4
+    mj_model.opt.ls_iterations = 4
+    floor_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    if floor_id >= 0:
+        for g in range(mj_model.ngeom):
+            if g == floor_id:
+                mj_model.geom_contype[g] = 1
+                mj_model.geom_conaffinity[g] = 2
+            elif mj_model.geom_contype[g] != 0 or mj_model.geom_conaffinity[g] != 0:
+                mj_model.geom_contype[g] = 2
+                mj_model.geom_conaffinity[g] = 1
     mj_model.actuator_forcerange[:, 0] = -torque_cap_nm
     mj_model.actuator_forcerange[:, 1] = torque_cap_nm
     mjx_model = mjx.put_model(mj_model)

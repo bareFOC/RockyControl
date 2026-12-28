@@ -1272,6 +1272,11 @@ impl RockyStudioApp {
 
         ui.add_space(10.0);
 
+        // 1b. Onboard Learned Skills & Slot Selector
+        self.render_skills_panel(ui);
+
+        ui.add_space(10.0);
+
         // 2. Natural Human Walking Gait Parameters + Runtime UVC & Impact
         theme::section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());

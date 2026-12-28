@@ -16,6 +16,7 @@ pub mod model_store;
 #[cfg(feature = "std")]
 pub mod replay;
 pub mod servo_bus;
+pub mod skill_store;
 pub mod status_led;
 pub mod transport;
 

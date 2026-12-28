@@ -15,6 +15,7 @@ mod mcp_bridge;
 mod mcp_drawer;
 mod responsive;
 mod sim_tab;
+mod skills_panel;
 mod theme;
 mod top_bar;
 mod train_screen;
@@ -334,6 +335,8 @@ pub struct RockyStudioApp {
     last_safety_signature: (bool, FaultFlags),
     /// Dedicated `Train` tab UI and local Fedora training bridge state.
     pub train: TrainUiState,
+    /// Compact onboard Skills panel selection state.
+    pub(crate) skills_ui: skills_panel::SkillsUiState,
 }
 
 impl RockyStudioApp {
@@ -426,6 +429,7 @@ impl RockyStudioApp {
             safety_toast: None,
             last_safety_signature: (false, FaultFlags::empty()),
             train: TrainUiState::default(),
+            skills_ui: skills_panel::SkillsUiState::default(),
         }
     }
 

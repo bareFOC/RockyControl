@@ -69,8 +69,22 @@ pub trait RobotIo {
         None
     }
 
+    /// Bitmask of valid onboard `.rkskill` flash slots scanned at boot.
+    fn initial_skill_slot_mask(&self) -> u8 {
+        0
+    }
+
     /// Called when `ConfigCmd::CommitFlash` increments `flash_commit_count`.
     fn on_flash_commit(&mut self, _control: &ControlTask) {}
+
+    /// Optional hook invoked each tick with the current `(active_slot, target_slot)`
+    /// from [`rk_control::SkillRuntime`] so boards can resolve zero-copy XIP Flash slices.
+    fn on_skill_runtime(&mut self, _active_slot: u8, _target_slot: u8) {}
+
+    /// Optional hook for staged `.rkskill` upload commands (`SkillUploadBegin`,
+    /// `SkillUploadChunk`, `SkillUploadCommit`). Default is a no-op so runtime-agnostic
+    /// backends without a flash skill store remain unchanged.
+    fn on_skill_upload_event(&mut self, _cmd: &rk_proto::ConfigCmd, _is_drive_mode: bool) {}
 
     /// Takes the freshest pending host command (latest-wins), if any.
     fn take_cmd(&mut self) -> Option<HostToMcu>;
@@ -136,8 +150,20 @@ impl<T: RobotIo + ?Sized> RobotIo for &mut T {
         (**self).initial_impact_config()
     }
 
+    fn initial_skill_slot_mask(&self) -> u8 {
+        (**self).initial_skill_slot_mask()
+    }
+
     fn on_flash_commit(&mut self, control: &ControlTask) {
         (**self).on_flash_commit(control);
+    }
+
+    fn on_skill_runtime(&mut self, active_slot: u8, target_slot: u8) {
+        (**self).on_skill_runtime(active_slot, target_slot);
+    }
+
+    fn on_skill_upload_event(&mut self, cmd: &rk_proto::ConfigCmd, is_drive_mode: bool) {
+        (**self).on_skill_upload_event(cmd, is_drive_mode);
     }
 
     fn take_cmd(&mut self) -> Option<HostToMcu> {
@@ -188,6 +214,8 @@ pub fn step_control_tick<I: RobotIo>(io: &mut I, control: &mut ControlTask) {
     if control.kernel().flash_commit_count() != prev_commits {
         io.on_flash_commit(control);
     }
+    let skill_rt = control.kernel().skill_runtime();
+    io.on_skill_runtime(skill_rt.active_slot(), skill_rt.target_slot());
     io.write_command(&step.servo_cmd);
     io.publish_telemetry(step.telemetry);
     io.record_tick(&tick);
@@ -209,6 +237,10 @@ pub async fn control_task<I: RobotIo>(mut io: I) {
     if let Some(impact) = io.initial_impact_config() {
         control.kernel_mut().set_impact_wire_config(impact);
     }
+    control
+        .kernel_mut()
+        .skill_runtime_mut()
+        .set_slot_mask(io.initial_skill_slot_mask());
     loop {
         io.wait_tick().await;
         step_control_tick(&mut io, &mut control);
