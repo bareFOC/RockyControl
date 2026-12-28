@@ -555,9 +555,25 @@ def build_mjx_env(
                 # 0: supine (-pi/2 pitch), 1: prone (+pi/2 pitch), 2: left side (+pi/2 roll), 3: right side (-pi/2 roll)
                 pitch = jp.where(choice == 0, -0.5 * math.pi, jp.where(choice == 1, 0.5 * math.pi, 0.0))
                 roll = jp.where(choice == 2, 0.5 * math.pi, jp.where(choice == 3, -0.5 * math.pi, 0.0))
+                root_z = 0.065
+                init_phase = 0.0
+            elif stage == "squat":
+                # Stage 0 curriculum: near-upright deep squat -> stand + hold balance
+                pitch = -0.15
+                roll = 0.0
+                root_z = 0.24
+                init_phase = 0.66
+            elif stage == "seated":
+                # Stage 1 curriculum: reclined seated (-45 deg) -> push up -> stand
+                pitch = -0.78
+                roll = 0.0
+                root_z = 0.14
+                init_phase = 0.42
             else:
                 pitch = -0.5 * math.pi
                 roll = 0.0
+                root_z = 0.065
+                init_phase = 0.0
             cr, sr = jp.cos(roll * 0.5), jp.sin(roll * 0.5)
             cp, sp = jp.cos(pitch * 0.5), jp.sin(pitch * 0.5)
             cy, sy = jp.cos(yaw * 0.5), jp.sin(yaw * 0.5)
@@ -567,13 +583,13 @@ def build_mjx_env(
                 cr * sp * cy + sr * cp * sy,
                 cr * cp * sy - sr * sp * cy,
             ])
-            qpos = d.qpos.at[0:3].set(jp.array([0.0, 0.0, 0.065]))
+            qpos = d.qpos.at[0:3].set(jp.array([0.0, 0.0, root_z]))
             qpos = qpos.at[3:7].set(q_root)
             d = d.replace(qpos=qpos, qvel=jp.zeros_like(d.qvel))
             d = mjx.forward(self._mjx_model, d)
 
             prev_act = jp.zeros(int(meta["active_residual_dim"]), dtype=jp.float32)
-            phase_p = jp.array(0.0, dtype=jp.float32)
+            phase_p = jp.array(init_phase, dtype=jp.float32)
             obs = self._make_obs(d, prev_act, phase_p, k_obs)
             metrics = {"com_z": jp.array(0.065), "upright": jp.array(0.0), "success": jp.array(0.0)}
             return State(
@@ -759,7 +775,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Print resolved config and exit without importing JAX/MuJoCo")
     parser.add_argument("--xml", type=Path, default=DEFAULT_XML)
     parser.add_argument("--meta", type=Path, default=DEFAULT_META)
-    parser.add_argument("--stage", choices=["supine", "mixed"], default="supine")
+    parser.add_argument("--stage", choices=["squat", "seated", "supine", "mixed"], default="supine")
     parser.add_argument("--torque-nm", type=float, default=0.90)
     parser.add_argument("--timesteps", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)

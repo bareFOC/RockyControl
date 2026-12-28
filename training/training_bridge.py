@@ -49,7 +49,7 @@ sys.path.insert(0, str(TRAINING_DIR))
 import train_mjx_standup as trainer_cfg  # noqa: E402
 
 ALLOWED_PRESETS = ["auto", *trainer_cfg.PRESETS.keys()]
-ALLOWED_STAGES = ["supine", "mixed"]
+ALLOWED_STAGES = ["squat", "seated", "supine", "mixed"]
 ALLOWED_BACKENDS = ["local", "colab"]
 ALLOWED_ACCELERATORS = ["T4", "L4", "G4", "H100", "A100"]
 DEFAULT_COLAB_SESSION = "rocky-train"
