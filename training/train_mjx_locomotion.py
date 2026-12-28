@@ -53,6 +53,11 @@ ACT_DIM = 22
 DEFAULT_HIDDEN_DIM = 128
 DEFAULT_TORQUE_NM = 0.90
 CMD_RESAMPLE_STEPS = 250
+HUMAN_LIKE_GAIT_SKILLS = ("walk_rough", "jog", "run")
+FLIGHT_GAIT_SKILLS = ("jog", "run")
+FOOT_CONTACT_THRESHOLD_M = 0.010
+FOOT_BOX_HALF_Z_M = 0.0124955
+TOE_BOX_HALF_Z_M = 0.006
 
 
 @dataclass(frozen=True)
@@ -103,6 +108,11 @@ class SkillPreset:
     max_action_rad: float = 0.85
     init_root_z_m: float = 0.21
     init_pitch_rad: float = 0.0
+    # Human-like gait shaping parameters (used only for walk_rough / jog / run).
+    air_time_range_s: Tuple[float, float] = (0.30, 0.50)
+    swing_clearance_target_m: float = 0.030
+    flight_time_target_s: float = 0.08
+    knee_straight_limit_rad: float = 0.20
     # Command conditioning ranges: [vx (m/s), vy (m/s), vyaw (rad/s), target_height (m)]
     cmd_vx_range: Tuple[float, float] = (-0.25, 0.55)
     cmd_vy_range: Tuple[float, float] = (-0.20, 0.20)
@@ -124,19 +134,86 @@ SKILL_PRESETS: Dict[str, SkillPreset] = {
     "walk_rough": SkillPreset(
         name="walk_rough",
         skill_id=10,
-        description="Blind rough-terrain bipedal walking over bumps and ±12° slopes",
+        description="Human-like rough-terrain bipedal walking (straight stance knees, long steps)",
         max_action_rad=0.85,
-        init_root_z_m=0.21,
+        init_root_z_m=0.215,
         init_pitch_rad=0.0,
+        air_time_range_s=(0.30, 0.50),
+        swing_clearance_target_m=0.030,
+        knee_straight_limit_rad=0.20,
         cmd_vx_range=(-0.25, 0.55),
         cmd_vy_range=(-0.20, 0.20),
         cmd_vyaw_range=(-0.60, 0.60),
-        cmd_target_height_range=(0.18, 0.23),
+        cmd_target_height_range=(0.20, 0.235),
         reward_weights=(
             ("lin_vel_track", 2.5),
             ("ang_vel_track", 1.2),
             ("height_track", 1.5),
             ("orientation", 1.8),
+            ("stance_knee_straight", 1.2),
+            ("feet_air_time", 1.8),
+            ("foot_clearance", 0.8),
+            ("arm_swing", 0.5),
+            ("action_rate", -0.01),
+            ("action_mag", -0.002),
+            ("torque", -0.005),
+        ),
+    ),
+    "jog": SkillPreset(
+        name="jog",
+        skill_id=13,
+        description="Human-like upright jogging with straight stance knees and brief flight phase",
+        max_action_rad=0.95,
+        init_root_z_m=0.22,
+        init_pitch_rad=0.05,
+        air_time_range_s=(0.25, 0.42),
+        swing_clearance_target_m=0.045,
+        flight_time_target_s=0.07,
+        knee_straight_limit_rad=0.20,
+        cmd_vx_range=(0.35, 0.90),
+        cmd_vy_range=(-0.15, 0.15),
+        cmd_vyaw_range=(-0.55, 0.55),
+        cmd_target_height_range=(0.20, 0.24),
+        reward_weights=(
+            ("lin_vel_track", 2.8),
+            ("ang_vel_track", 1.2),
+            ("height_track", 1.4),
+            ("orientation", 1.8),
+            ("stance_knee_straight", 1.1),
+            ("feet_air_time", 2.2),
+            ("foot_clearance", 1.0),
+            ("arm_swing", 0.7),
+            ("flight_phase", 0.8),
+            ("action_rate", -0.01),
+            ("action_mag", -0.002),
+            ("torque", -0.005),
+        ),
+    ),
+    "run": SkillPreset(
+        name="run",
+        skill_id=14,
+        description="Human-like fast running with long strides, extended knees, and flight phase",
+        max_action_rad=1.05,
+        init_root_z_m=0.22,
+        init_pitch_rad=0.08,
+        air_time_range_s=(0.25, 0.42),
+        swing_clearance_target_m=0.055,
+        flight_time_target_s=0.09,
+        knee_straight_limit_rad=0.20,
+        cmd_vx_range=(0.70, 1.35),
+        cmd_vy_range=(-0.15, 0.15),
+        cmd_vyaw_range=(-0.50, 0.50),
+        cmd_target_height_range=(0.20, 0.245),
+        reward_weights=(
+            ("lin_vel_track", 3.0),
+            ("ang_vel_track", 1.2),
+            ("height_track", 1.4),
+            ("orientation", 1.6),
+            ("stance_knee_straight", 1.0),
+            ("feet_air_time", 2.5),
+            ("foot_clearance", 1.2),
+            ("arm_swing", 0.8),
+            ("flight_phase", 1.2),
             ("action_rate", -0.01),
             ("action_mag", -0.002),
             ("torque", -0.005),
@@ -189,11 +266,25 @@ SKILL_PRESETS: Dict[str, SkillPreset] = {
 # Nominal actuator targets per skill (joint roles -> radians).
 SKILL_NOMINAL_POSES: Dict[str, Tuple[Tuple[str, str, float], ...]] = {
     "walk_rough": (
+        ("l_hip_pitch", "r_hip_pitch", -0.06),
+        ("l_knee_pitch", "r_knee_pitch", 0.08),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.06),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.06),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.05),
+    ),
+    "jog": (
+        ("l_hip_pitch", "r_hip_pitch", -0.08),
+        ("l_knee_pitch", "r_knee_pitch", 0.10),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.08),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.08),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.25),
+    ),
+    "run": (
         ("l_hip_pitch", "r_hip_pitch", -0.10),
         ("l_knee_pitch", "r_knee_pitch", 0.10),
         ("l_ankle_pitch", "r_ankle_pitch", -0.10),
-        ("l_shoulder_roll", "r_shoulder_roll", 0.06),
-        ("l_elbow_pitch", "r_elbow_pitch", -0.025),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.08),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.35),
     ),
     "crouch": (
         ("l_hip_pitch", "r_hip_pitch", -0.75),
@@ -220,6 +311,8 @@ SKILL_NOMINAL_POSES: Dict[str, Tuple[Tuple[str, str, float], ...]] = {
 
 SKILL_NOMINAL_SINGLE_JOINTS: Dict[str, Tuple[Tuple[str, float], ...]] = {
     "walk_rough": (),
+    "jog": (("waist_pitch", 0.04),),
+    "run": (("waist_pitch", 0.08),),
     "crouch": (("waist_pitch", 0.25),),
     "crawl": (("waist_pitch", -0.15),),
 }
@@ -228,6 +321,8 @@ SKILL_NOMINAL_SINGLE_JOINTS: Dict[str, Tuple[Tuple[str, float], ...]] = {
 # Upright standing: [0, 0, -1]. Level/prone crawl (slightly head-up): [0.96, 0, -0.26].
 SKILL_TARGET_GRAVITY: Dict[str, Tuple[float, float, float]] = {
     "walk_rough": (0.0, 0.0, -1.0),
+    "jog": (0.05, 0.0, -0.998),
+    "run": (0.08, 0.0, -0.996),
     "crouch": (0.08, 0.0, -0.996),
     "crawl": (0.96, 0.0, -0.26),
 }
@@ -272,6 +367,55 @@ def flatten_obs_history(hist: Sequence[Sequence[float]]) -> List[float]:
     return flat
 
 
+def compute_air_time_reward_py(
+    feet_air_time: Sequence[float],
+    first_contact: Sequence[float],
+    air_time_range_s: Tuple[float, float],
+    moving_mask: float = 1.0,
+) -> float:
+    """Reward sustained swing durations inside `[t_min, t_max]` on touchdown."""
+    t_min, t_max = float(air_time_range_s[0]), float(air_time_range_s[1])
+    total = 0.0
+    for air_t, fc in zip(feet_air_time, first_contact):
+        at = float(air_t)
+        if at < t_min:
+            score = max(0.0, min(1.0, (at - 0.08) / max(t_min - 0.08, 1e-3)))
+        elif at <= t_max:
+            score = 1.0
+        else:
+            score = math.exp(-(((at - t_max) / 0.15) ** 2))
+        total += score * float(fc)
+    return float(moving_mask) * total
+
+
+def compute_stance_knee_straight_py(
+    knee_angles: Sequence[float],
+    feet_contact: Sequence[float],
+    knee_limit_rad: float = 0.20,
+) -> float:
+    """Reward straight knees (`0..knee_limit_rad`) on stance legs."""
+    denom = max(sum(float(c) for c in feet_contact), 1e-6)
+    has_stance = 1.0 if any(float(c) > 0.5 for c in feet_contact) else 0.0
+    acc = 0.0
+    for ka, c in zip(knee_angles, feet_contact):
+        excess = max(0.0, abs(float(ka)) - float(knee_limit_rad))
+        acc += float(c) * math.exp(-((excess / 0.25) ** 2))
+    return has_stance * (acc / denom)
+
+
+def compute_arm_swing_reward_py(
+    hip_pitch: Sequence[float],
+    shoulder_pitch: Sequence[float],
+    gyro_x: float = 0.0,
+) -> float:
+    """Reward counter-phase arm swing (`shoulder_pitch ≈ -hip_pitch`) and low roll wobble."""
+    l_err = (float(shoulder_pitch[0]) + float(hip_pitch[0])) ** 2
+    r_err = (float(shoulder_pitch[1]) + float(hip_pitch[1])) ** 2
+    r_arm = 0.5 * (math.exp(-l_err / 0.25) + math.exp(-r_err / 0.25))
+    roll_quiet = math.exp(-((float(gyro_x) ** 2) / 0.50))
+    return 0.7 * r_arm + 0.3 * roll_quiet
+
+
 def compute_locomotion_reward_py(
     *,
     skill: SkillPreset,
@@ -285,18 +429,33 @@ def compute_locomotion_reward_py(
     prev_action: Sequence[float],
     actuator_force: Sequence[float],
     torque_cap_nm: float = DEFAULT_TORQUE_NM,
+    feet_contact: Sequence[float] = (1.0, 1.0),
+    prev_feet_contact: Sequence[float] = (1.0, 1.0),
+    feet_air_time: Sequence[float] = (0.0, 0.0),
+    feet_clearance_m: Sequence[float] = (0.0, 0.0),
+    knee_angles: Sequence[float] = (0.08, 0.08),
+    hip_pitch: Sequence[float] = (0.0, 0.0),
+    shoulder_pitch: Sequence[float] = (0.0, 0.0),
+    gyro_x: float = 0.0,
+    flight_time_s: float = 0.0,
 ) -> Dict[str, float]:
     """Pure-Python mirror of the MJX reward calculation for unit tests and inspection."""
     w = skill_reward_weight_map(skill)
     cmd_vx, cmd_vy, cmd_vyaw, cmd_h = float(cmd[0]), float(cmd[1]), float(cmd[2]), float(cmd[3])
     gx, gy, gz = float(grav[0]), float(grav[1]), float(grav[2])
 
-    lin_sigma2 = 0.04 if skill.name == "crawl" else 0.09
+    lin_sigma2 = 0.04 if skill.name == "crawl" else (0.12 if skill.name in FLIGHT_GAIT_SKILLS else 0.09)
     h_sigma2 = 0.0025 if skill.name in ("crawl", "crouch") else 0.0036
 
     r_lin_vel = math.exp(-((vx_body - cmd_vx) ** 2 + (vy_body - cmd_vy) ** 2) / lin_sigma2)
     r_ang_vel = math.exp(-((vyaw - cmd_vyaw) ** 2) / 0.25)
     r_height = math.exp(-((com_z - cmd_h) ** 2) / h_sigma2)
+
+    r_stance_knee = 0.0
+    r_air_time = 0.0
+    r_clearance = 0.0
+    r_arm_swing = 0.0
+    r_flight = 0.0
 
     if skill.name == "crawl":
         tgx, tgy, tgz = SKILL_TARGET_GRAVITY["crawl"]
@@ -306,7 +465,31 @@ def compute_locomotion_reward_py(
     else:
         upright = -gz
         r_orient = max(0.0, min(1.0, 0.5 * (upright + 1.0))) ** 2
-        success = float((com_z >= 0.7 * cmd_h) and (upright > 0.80) and (abs(vx_body - cmd_vx) < 0.12))
+        if skill.name in HUMAN_LIKE_GAIT_SKILLS:
+            moving = 1.0 if math.hypot(cmd_vx, cmd_vy) > 0.05 else 0.0
+            first_contact = [
+                1.0 if (float(c) > 0.5 and float(pc) < 0.5) else 0.0
+                for c, pc in zip(feet_contact, prev_feet_contact)
+            ]
+            r_stance_knee = compute_stance_knee_straight_py(
+                knee_angles, feet_contact, skill.knee_straight_limit_rad
+            )
+            r_air_time = compute_air_time_reward_py(
+                feet_air_time, first_contact, skill.air_time_range_s, moving_mask=moving
+            )
+            tgt_clr = skill.swing_clearance_target_m
+            r_clearance = moving * sum(
+                (1.0 - float(c)) * math.exp(-(((float(fz) - tgt_clr) / 0.025) ** 2))
+                for c, fz in zip(feet_contact, feet_clearance_m)
+            )
+            r_arm_swing = compute_arm_swing_reward_py(hip_pitch, shoulder_pitch, gyro_x=gyro_x)
+            if skill.name in FLIGHT_GAIT_SKILLS:
+                both_air = 1.0 if all(float(c) < 0.5 for c in feet_contact) else 0.0
+                r_flight = both_air * math.exp(
+                    -(((float(flight_time_s) - skill.flight_time_target_s) / 0.06) ** 2)
+                )
+        vx_tol = 0.22 if skill.name == "run" else (0.18 if skill.name == "jog" else 0.12)
+        success = float((com_z >= 0.7 * cmd_h) and (upright > 0.80) and (abs(vx_body - cmd_vx) < vx_tol))
 
     # Penalty weights are stored negative in `skill.reward_weights`.
     p_action_rate = abs(w.get("action_rate", -0.01)) * sum(
@@ -321,6 +504,11 @@ def compute_locomotion_reward_py(
         + w.get("ang_vel_track", 1.0) * r_ang_vel
         + w.get("height_track", 1.5) * r_height
         + w.get("orientation", 1.5) * r_orient
+        + w.get("stance_knee_straight", 0.0) * r_stance_knee
+        + w.get("feet_air_time", 0.0) * r_air_time
+        + w.get("foot_clearance", 0.0) * r_clearance
+        + w.get("arm_swing", 0.0) * r_arm_swing
+        + w.get("flight_phase", 0.0) * r_flight
         - p_action_rate
         - p_action_mag
         - p_torque
@@ -331,6 +519,11 @@ def compute_locomotion_reward_py(
         "r_ang_vel": r_ang_vel,
         "r_height": r_height,
         "r_orient": r_orient,
+        "r_stance_knee": r_stance_knee,
+        "r_air_time": r_air_time,
+        "r_clearance": r_clearance,
+        "r_arm_swing": r_arm_swing,
+        "r_flight": r_flight,
         "p_action_rate": p_action_rate,
         "p_action_mag": p_action_mag,
         "p_torque": p_torque,
@@ -361,6 +554,12 @@ def print_config_summary(
         "command_fields": ["vx", "vy", "vyaw", "target_height"],
         "init_root_z_m": skill.init_root_z_m,
         "init_pitch_rad": skill.init_pitch_rad,
+        "human_like_gait": skill.name in HUMAN_LIKE_GAIT_SKILLS,
+        "cmd_vx_range": list(skill.cmd_vx_range),
+        "cmd_target_height_range": list(skill.cmd_target_height_range),
+        "air_time_range_s": list(skill.air_time_range_s) if skill.name in HUMAN_LIKE_GAIT_SKILLS else None,
+        "swing_clearance_target_m": skill.swing_clearance_target_m if skill.name in HUMAN_LIKE_GAIT_SKILLS else None,
+        "flight_time_target_s": skill.flight_time_target_s if skill.name in FLIGHT_GAIT_SKILLS else None,
         "max_action_rad": skill.max_action_rad,
         "torque_nm": args.torque_nm,
         "hw_preset": hw_preset.name,
@@ -468,17 +667,41 @@ def build_locomotion_env(
     w_ang = float(w.get("ang_vel_track", 1.0))
     w_h = float(w.get("height_track", 1.5))
     w_ori = float(w.get("orientation", 1.5))
+    w_knee = float(w.get("stance_knee_straight", 0.0))
+    w_air = float(w.get("feet_air_time", 0.0))
+    w_clr = float(w.get("foot_clearance", 0.0))
+    w_arm = float(w.get("arm_swing", 0.0))
+    w_flt = float(w.get("flight_phase", 0.0))
     w_rate = abs(float(w.get("action_rate", -0.01)))
     w_mag = abs(float(w.get("action_mag", -0.002)))
     w_tau = abs(float(w.get("torque", -0.005)))
 
     is_crawl = skill.name == "crawl"
-    lin_sigma2 = 0.04 if is_crawl else 0.09
+    is_human_gait = skill.name in HUMAN_LIKE_GAIT_SKILLS
+    is_flight_gait = skill.name in FLIGHT_GAIT_SKILLS
+    lin_sigma2 = 0.04 if is_crawl else (0.12 if is_flight_gait else 0.09)
     h_sigma2 = 0.0025 if skill.name in ("crawl", "crouch") else 0.0036
     tgx, tgy, tgz = SKILL_TARGET_GRAVITY[skill.name]
+    air_t_min, air_t_max = float(skill.air_time_range_s[0]), float(skill.air_time_range_s[1])
+    clr_target = float(skill.swing_clearance_target_m)
+    flt_target = float(skill.flight_time_target_s)
+    knee_limit = float(skill.knee_straight_limit_rad)
+    vx_tol = 0.22 if skill.name == "run" else (0.18 if skill.name == "jog" else 0.12)
     history_len = int(skill.history_len)
     push_prob = CTRL_DT / max(float(terrain.push_interval_s), 0.2)
     push_max_dv = min(0.35, float(terrain.push_max_vel_m_s) * CTRL_DT * 4.0)
+
+    # Geom IDs for foot sole height / contact detection (from humanoid.xml).
+    foot_l_gid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "Foot_Left_1_col")
+    toe_l_gid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "Toe_Left_1_col")
+    foot_r_gid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "Foot_Right_1_col")
+    toe_r_gid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "Toe_1_col")
+    l_knee_idx = role_to_idx["l_knee_pitch"]
+    r_knee_idx = role_to_idx["r_knee_pitch"]
+    l_hip_idx = role_to_idx["l_hip_pitch"]
+    r_hip_idx = role_to_idx["r_hip_pitch"]
+    l_sh_idx = role_to_idx["l_shoulder_pitch"]
+    r_sh_idx = role_to_idx["r_shoulder_pitch"]
 
     def quat_to_proj_gravity(quat_wxyz: jax.Array) -> jax.Array:
         qw, qx, qy, qz = quat_wxyz[0], quat_wxyz[1], quat_wxyz[2], quat_wxyz[3]
@@ -612,6 +835,9 @@ def build_locomotion_env(
                 "prev_act": prev_act,
                 "cmd": cmd,
                 "obs_hist": obs_hist,
+                "feet_air_time": jp.zeros(2, dtype=jp.float32),
+                "prev_feet_contact": jp.ones(2, dtype=jp.float32),
+                "flight_time": jp.array(0.0, dtype=jp.float32),
                 "step": jp.array(0, dtype=jp.int32),
             }
             return State(
@@ -663,6 +889,29 @@ def build_locomotion_env(
             r_ang_vel = jp.exp(-jp.square(vyaw - cmd_vyaw) / 0.25)
             r_height = jp.exp(-jp.square(com_z - cmd_h) / h_sigma2)
 
+            # Track per-foot sole clearance, contact, airtime, and double-flight time.
+            sole_z_l = jp.minimum(
+                d.geom_xpos[foot_l_gid, 2] - FOOT_BOX_HALF_Z_M,
+                d.geom_xpos[toe_l_gid, 2] - TOE_BOX_HALF_Z_M,
+            )
+            sole_z_r = jp.minimum(
+                d.geom_xpos[foot_r_gid, 2] - FOOT_BOX_HALF_Z_M,
+                d.geom_xpos[toe_r_gid, 2] - TOE_BOX_HALF_Z_M,
+            )
+            sole_z = jp.array([jp.maximum(0.0, sole_z_l), jp.maximum(0.0, sole_z_r)], dtype=jp.float32)
+            feet_contact = (sole_z <= FOOT_CONTACT_THRESHOLD_M).astype(jp.float32)
+            prev_contact = state.info["prev_feet_contact"]
+            first_contact = ((feet_contact > 0.5) & (prev_contact < 0.5)).astype(jp.float32)
+            air_time_prev = state.info["feet_air_time"] + CTRL_DT
+            both_airborne = (feet_contact[0] < 0.5) & (feet_contact[1] < 0.5)
+            flight_time_cur = jp.where(both_airborne, state.info["flight_time"] + CTRL_DT, jp.array(0.0, dtype=jp.float32))
+
+            r_stance_knee = jp.array(0.0, dtype=jp.float32)
+            r_air_time = jp.array(0.0, dtype=jp.float32)
+            r_clearance = jp.array(0.0, dtype=jp.float32)
+            r_arm_swing = jp.array(0.0, dtype=jp.float32)
+            r_flight = jp.array(0.0, dtype=jp.float32)
+
             if is_crawl:
                 r_orient = jp.exp(
                     -(
@@ -680,11 +929,49 @@ def build_locomotion_env(
                 ).astype(jp.float32)
             else:
                 r_orient = jp.square(jp.clip(0.5 * (upright + 1.0), 0.0, 1.0))
+                if is_human_gait:
+                    sens_q = d.sensordata[13 : 13 + 2 * num_act : 2]
+                    moving = (jp.hypot(cmd_vx, cmd_vy) > 0.05).astype(jp.float32)
+                    # Straight-knee stance reward (extended knees 0..knee_limit_rad on stance legs).
+                    knees = jp.array([sens_q[l_knee_idx], sens_q[r_knee_idx]], dtype=jp.float32)
+                    knee_excess = jp.maximum(0.0, jp.abs(knees) - knee_limit)
+                    knee_scores = jp.exp(-jp.square(knee_excess / 0.25))
+                    stance_sum = jp.sum(feet_contact)
+                    r_stance_knee = jp.where(
+                        stance_sum > 0.5,
+                        jp.sum(feet_contact * knee_scores) / jp.maximum(stance_sum, 1e-6),
+                        jp.array(0.0, dtype=jp.float32),
+                    )
+                    # Swing-foot airtime reward inside [air_t_min, air_t_max] on touchdown.
+                    ramp_up = jp.clip((air_time_prev - 0.08) / max(air_t_min - 0.08, 1e-3), 0.0, 1.0)
+                    ramp_dn = jp.exp(-jp.square(jp.maximum(0.0, air_time_prev - air_t_max) / 0.15))
+                    air_score = jp.where(
+                        air_time_prev < air_t_min,
+                        ramp_up,
+                        jp.where(air_time_prev <= air_t_max, 1.0, ramp_dn),
+                    )
+                    r_air_time = moving * jp.sum(air_score * first_contact)
+                    # Swing-foot clearance reward mid-swing.
+                    r_clearance = moving * jp.sum(
+                        (1.0 - feet_contact) * jp.exp(-jp.square((sole_z - clr_target) / 0.025))
+                    )
+                    # Counter-phase arm swing + low roll wobble.
+                    l_arm_err = jp.square(sens_q[l_sh_idx] + sens_q[l_hip_idx])
+                    r_arm_err = jp.square(sens_q[r_sh_idx] + sens_q[r_hip_idx])
+                    r_arm = 0.5 * (jp.exp(-l_arm_err / 0.25) + jp.exp(-r_arm_err / 0.25))
+                    roll_quiet = jp.exp(-jp.square(gyro_n[0]) / 0.50)
+                    r_arm_swing = 0.7 * r_arm + 0.3 * roll_quiet
+                    if is_flight_gait:
+                        r_flight = both_airborne.astype(jp.float32) * jp.exp(
+                            -jp.square((flight_time_cur - flt_target) / 0.06)
+                        )
                 success = (
                     (com_z >= 0.7 * cmd_h)
                     & (upright > 0.80)
-                    & (jp.abs(vx_body - cmd_vx) < 0.12)
+                    & (jp.abs(vx_body - cmd_vx) < vx_tol)
                 ).astype(jp.float32)
+
+            feet_air_time_next = jp.where(feet_contact > 0.5, jp.zeros(2, dtype=jp.float32), air_time_prev)
 
             p_action_rate = w_rate * jp.sum(jp.square(action - state.info["prev_act"]))
             p_action_mag = w_mag * jp.sum(jp.square(action))
@@ -695,6 +982,11 @@ def build_locomotion_env(
                 + w_ang * r_ang_vel
                 + w_h * r_height
                 + w_ori * r_orient
+                + w_knee * r_stance_knee
+                + w_air * r_air_time
+                + w_clr * r_clearance
+                + w_arm * r_arm_swing
+                + w_flt * r_flight
                 - p_action_rate
                 - p_action_mag
                 - p_torque
@@ -718,6 +1010,9 @@ def build_locomotion_env(
                 "prev_act": action,
                 "cmd": cmd,
                 "obs_hist": obs_hist,
+                "feet_air_time": feet_air_time_next,
+                "prev_feet_contact": feet_contact,
+                "flight_time": flight_time_cur,
                 "step": step_idx,
             }
             return state.replace(

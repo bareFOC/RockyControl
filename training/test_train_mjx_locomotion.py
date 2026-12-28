@@ -225,6 +225,109 @@ class TestTrainMjxLocomotion(unittest.TestCase):
         self.assertIn("**state.metrics", src)
         self.assertIn("**state.info", src)
         self.assertIn('"obs_hist"', src)
+        self.assertIn('"feet_air_time"', src)
+        self.assertIn('"prev_feet_contact"', src)
+        self.assertIn('"flight_time"', src)
+
+    def test_jog_and_run_presets_distinct_and_fast(self) -> None:
+        ids = [p.skill_id for p in loco.SKILL_PRESETS.values()]
+        self.assertEqual(len(ids), len(set(ids)), "skill_id values must be unique")
+        walk = loco.SKILL_PRESETS["walk_rough"]
+        jog = loco.SKILL_PRESETS["jog"]
+        run = loco.SKILL_PRESETS["run"]
+        self.assertGreater(jog.cmd_vx_range[1], walk.cmd_vx_range[1])
+        self.assertGreater(run.cmd_vx_range[1], jog.cmd_vx_range[1])
+        self.assertGreaterEqual(walk.cmd_target_height_range[0], 0.20)
+        self.assertGreaterEqual(jog.cmd_target_height_range[0], 0.20)
+        self.assertGreaterEqual(run.cmd_target_height_range[0], 0.20)
+        self.assertEqual(walk.air_time_range_s, (0.30, 0.50))
+        self.assertEqual(jog.air_time_range_s, (0.25, 0.42))
+        self.assertEqual(run.air_time_range_s, (0.25, 0.42))
+
+    def test_dry_run_walk_and_run(self) -> None:
+        script = TRAINING_DIR / "train_mjx_locomotion.py"
+        for skill_name, expect_flight in (("walk_rough", False), ("run", True)):
+            proc = subprocess.run(
+                [sys.executable, str(script), "--skill", skill_name, "--preset", "local-3050-8gb", "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cfg = json.loads(proc.stdout.split("Dry run complete", 1)[0].strip())
+            self.assertEqual(cfg["skill"], skill_name)
+            self.assertTrue(cfg["human_like_gait"])
+            self.assertIsNotNone(cfg["air_time_range_s"])
+            if expect_flight:
+                self.assertIsNotNone(cfg["flight_time_target_s"])
+            else:
+                self.assertIsNone(cfg["flight_time_target_s"])
+
+    def test_air_time_reward_kills_tiny_shuffling(self) -> None:
+        shuffle = loco.compute_air_time_reward_py((0.06, 0.0), (1.0, 0.0), (0.30, 0.50))
+        good_walk = loco.compute_air_time_reward_py((0.38, 0.0), (1.0, 0.0), (0.30, 0.50))
+        too_long = loco.compute_air_time_reward_py((0.80, 0.0), (1.0, 0.0), (0.30, 0.50))
+        self.assertEqual(shuffle, 0.0)
+        self.assertEqual(good_walk, 1.0)
+        self.assertLess(too_long, good_walk)
+
+    def test_stance_knee_straight_reward_math(self) -> None:
+        straight = loco.compute_stance_knee_straight_py((0.10, 0.12), (1.0, 1.0), 0.20)
+        bent = loco.compute_stance_knee_straight_py((0.75, 0.75), (1.0, 1.0), 0.20)
+        # Bent swing leg must not penalize straight stance leg.
+        swing_bent = loco.compute_stance_knee_straight_py((0.08, 0.85), (1.0, 0.0), 0.20)
+        self.assertAlmostEqual(straight, 1.0, places=6)
+        self.assertAlmostEqual(swing_bent, 1.0, places=6)
+        self.assertLess(bent, 0.05)
+
+    def test_arm_swing_reward_prefers_counter_phase(self) -> None:
+        opp = loco.compute_arm_swing_reward_py((0.40, -0.40), (-0.40, 0.40), gyro_x=0.0)
+        same = loco.compute_arm_swing_reward_py((0.40, -0.40), (0.40, -0.40), gyro_x=0.0)
+        wobbly = loco.compute_arm_swing_reward_py((0.40, -0.40), (-0.40, 0.40), gyro_x=1.5)
+        self.assertAlmostEqual(opp, 1.0, places=6)
+        self.assertGreater(opp, same)
+        self.assertGreater(opp, wobbly)
+
+    def test_flight_phase_and_crawl_crouch_isolation(self) -> None:
+        zeros = [0.0] * loco.ACT_DIM
+        run_r = loco.compute_locomotion_reward_py(
+            skill=loco.SKILL_PRESETS["run"],
+            grav=(0.08, 0.0, -0.996),
+            com_z=0.22,
+            vx_body=1.0,
+            vy_body=0.0,
+            vyaw=0.0,
+            cmd=(1.0, 0.0, 0.0, 0.22),
+            action=zeros,
+            prev_action=zeros,
+            actuator_force=zeros,
+            feet_contact=(0.0, 0.0),
+            prev_feet_contact=(0.0, 0.0),
+            flight_time_s=0.09,
+        )
+        self.assertAlmostEqual(run_r["r_flight"], 1.0, places=4)
+
+        for name in ("crawl", "crouch"):
+            r = loco.compute_locomotion_reward_py(
+                skill=loco.SKILL_PRESETS[name],
+                grav=(0.96, 0.0, -0.26) if name == "crawl" else (0.0, 0.0, -1.0),
+                com_z=0.12 if name == "crawl" else 0.16,
+                vx_body=0.15,
+                vy_body=0.0,
+                vyaw=0.0,
+                cmd=(0.15, 0.0, 0.0, 0.12 if name == "crawl" else 0.16),
+                action=zeros,
+                prev_action=zeros,
+                actuator_force=zeros,
+                feet_contact=(0.0, 0.0),
+                prev_feet_contact=(1.0, 1.0),
+                feet_air_time=(0.35, 0.35),
+                flight_time_s=0.08,
+            )
+            self.assertEqual(r["r_stance_knee"], 0.0)
+            self.assertEqual(r["r_air_time"], 0.0)
+            self.assertEqual(r["r_clearance"], 0.0)
+            self.assertEqual(r["r_arm_swing"], 0.0)
+            self.assertEqual(r["r_flight"], 0.0)
 
 
 if __name__ == "__main__":
