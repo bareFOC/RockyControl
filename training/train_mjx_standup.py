@@ -496,7 +496,7 @@ def build_mjx_env(
 
     class RockyStandUpEnv(PipelineEnv):
         def __init__(self):
-            sys = mjcf.load(str(xml_path))
+            sys = mjcf.load_model(mj_model)
             super().__init__(sys=sys, backend="mjx", n_frames=ACTION_REPEAT)
             self._mjx_model = mjx_model
 
@@ -621,14 +621,15 @@ def build_mjx_env(
             success = ((com_z > 0.185) & (upright > 0.94)).astype(jp.float32)
 
             obs = self._make_obs(d, action, phase_p, k_obs)
-            metrics = {"com_z": com_z, "upright": upright, "success": success}
+            metrics = {**state.metrics, "com_z": com_z, "upright": upright, "success": success}
+            info = {**state.info, "rng": rng, "prev_act": action, "phase_p": phase_p, "step": state.info["step"] + 1}
             return state.replace(
                 pipeline_state=d,
                 obs=obs,
                 reward=reward,
                 done=jp.array(0.0),
                 metrics=metrics,
-                info={"rng": rng, "prev_act": action, "phase_p": phase_p, "step": state.info["step"] + 1},
+                info=info,
             )
 
     return RockyStandUpEnv()

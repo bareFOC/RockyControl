@@ -2009,7 +2009,136 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                     other => self.err_result(name, other, format!("unknown recording action `{other}`")),
                 }
             }
+            "training_health" => {
+                self.forward_training_bridge(name, "GET", "/health", None, args, "health")
+            }
+            "training_status" => {
+                self.forward_training_bridge(name, "GET", "/status", None, args, "status")
+            }
+            "training_start" => {
+                let mut payload = serde_json::Map::new();
+                for key in [
+                    "backend",
+                    "session",
+                    "accelerator",
+                    "preset",
+                    "stage",
+                    "torque_nm",
+                    "timesteps",
+                    "seed",
+                    "no_dr",
+                    "dry_run",
+                ] {
+                    if let Some(v) = args.get(key) {
+                        payload.insert(key.to_string(), v.clone());
+                    }
+                }
+                self.forward_training_bridge(
+                    name,
+                    "POST",
+                    "/train/start",
+                    Some(Value::Object(payload)),
+                    args,
+                    "training started",
+                )
+            }
+            "training_stop" => {
+                self.forward_training_bridge(
+                    name,
+                    "POST",
+                    "/train/stop",
+                    Some(json!({})),
+                    args,
+                    "training stop requested",
+                )
+            }
+            "training_colab_session_new" => {
+                let mut payload = serde_json::Map::new();
+                for key in ["session", "gpu", "accelerator"] {
+                    if let Some(v) = args.get(key) {
+                        payload.insert(key.to_string(), v.clone());
+                    }
+                }
+                self.forward_training_bridge(
+                    name,
+                    "POST",
+                    "/colab/session/new",
+                    Some(Value::Object(payload)),
+                    args,
+                    "colab session provisioned",
+                )
+            }
+            "training_colab_session_stop" => {
+                let target = args
+                    .get("session")
+                    .or_else(|| args.get("endpoint"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if target.is_empty() {
+                    return self.err_result(name, "missing session", "`session` is required");
+                }
+                self.forward_training_bridge(
+                    name,
+                    "POST",
+                    "/colab/session/stop",
+                    Some(json!({"session": target})),
+                    args,
+                    "colab session stopped",
+                )
+            }
+            "training_audit" => {
+                let analytic = args.get("analytic").and_then(Value::as_bool).unwrap_or(false);
+                self.forward_training_bridge(
+                    name,
+                    "POST",
+                    "/audit",
+                    Some(json!({"analytic": analytic})),
+                    args,
+                    "torque audit complete",
+                )
+            }
             _ => self.err_result(name, "unknown", format!("unknown tool `{name}`")),
+        }
+    }
+}
+
+impl<'a, H: McpHost> RockyMcpTools<'a, H> {
+    fn forward_training_bridge(
+        &mut self,
+        tool_name: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        args: &Value,
+        ok_summary: &str,
+    ) -> Value {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            let bridge_url = args.get("bridge_url").and_then(Value::as_str);
+            let timeout = match path {
+                "/colab/session/new" => crate::training_client::COLAB_NEW_TIMEOUT,
+                "/audit" => crate::training_client::AUDIT_TIMEOUT,
+                _ => crate::training_client::DEFAULT_BRIDGE_TIMEOUT,
+            };
+            match crate::training_client::bridge_request(
+                bridge_url,
+                method,
+                path,
+                body.as_ref(),
+                timeout,
+            ) {
+                Ok(val) => self.ok_json(tool_name, ok_summary, val),
+                Err(err) => self.err_result(tool_name, "bridge error", err),
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        {
+            let _ = (method, path, body, args, ok_summary);
+            self.err_result(
+                tool_name,
+                "unsupported platform",
+                "Loopback training bridge tools are only available on native rk-mcp / desktop.",
+            )
         }
     }
 }
@@ -3778,6 +3907,85 @@ mod tests {
         let events = ev["events"].as_array().expect("events array");
         assert!(!events.is_empty());
         assert!(events.iter().any(|e| e["kind"] == json!("estop_triggered")));
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn training_tools_listed_and_forward_to_loopback_bridge() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let mut host = HeadlessHost::new(McpPolicy::default(), AutomationRoots::default());
+        let list = dispatch_json_rpc(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        )
+        .expect("tools/list reply");
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected in [
+            "training_health",
+            "training_status",
+            "training_start",
+            "training_stop",
+            "training_colab_session_new",
+            "training_colab_session_stop",
+            "training_audit",
+        ] {
+            assert!(names.contains(&expected), "missing MCP tool `{expected}`");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = thread::spawn(move || {
+            for (expected_prefix, status, body) in [
+                ("GET /health ", "200 OK", r#"{"ok":true,"colab":{"available":true}}"#),
+                ("GET /status ", "200 OK", r#"{"job_state":"running"}"#),
+                ("POST /colab/session/new ", "200 OK", r#"{"ok":true,"session":"rocky-train"}"#),
+                ("POST /train/start ", "202 Accepted", r#"{"ok":true,"active_config":{"backend":"colab"}}"#),
+                ("POST /train/stop ", "200 OK", r#"{"ok":true,"job_state":"stopped"}"#),
+                ("POST /colab/session/stop ", "200 OK", r#"{"ok":true,"stopped":"rocky-train"}"#),
+                ("POST /audit ", "200 OK", r#"{"ok":true,"report":{"mode":"analytic"}}"#),
+            ] {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(expected_prefix), "expected {expected_prefix}, got {req}");
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let bridge_url = format!("http://127.0.0.1:{port}");
+        let calls = [
+            ("training_health", json!({"bridge_url": bridge_url})),
+            ("training_status", json!({"bridge_url": bridge_url})),
+            ("training_colab_session_new", json!({"session": "rocky-train", "gpu": "T4", "bridge_url": bridge_url})),
+            ("training_start", json!({"backend": "colab", "session": "rocky-train", "accelerator": "T4", "preset": "cloud-t4", "stage": "supine", "bridge_url": bridge_url})),
+            ("training_stop", json!({"bridge_url": bridge_url})),
+            ("training_colab_session_stop", json!({"session": "rocky-train", "bridge_url": bridge_url})),
+            ("training_audit", json!({"analytic": true, "bridge_url": bridge_url})),
+        ];
+        for (i, (tool_name, args)) in calls.into_iter().enumerate() {
+            let reply = dispatch_json_rpc(
+                &mut host,
+                json!({"jsonrpc": "2.0", "id": (i + 2) as u64, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}),
+            )
+            .expect("reply");
+            assert!(
+                reply["result"]["isError"].is_null(),
+                "{tool_name} failed: {reply}"
+            );
+        }
+        server.join().expect("mock bridge finished");
     }
 }
 

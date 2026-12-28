@@ -628,6 +628,105 @@ pub fn tool_definitions() -> Vec<Value> {
             ),
             Effect::Edits,
         ),
+        // --- Offline RL Training Bridge (local & Google Colab) ---
+        tool(
+            "training_health",
+            "Training Bridge Health & Colab Status",
+            "Calls GET /health on the loopback training bridge (default http://127.0.0.1:7799) to inspect NVIDIA GPU, JAX CUDA status, active job state, and non-interactive google-colab-cli auth/sessions/usage.",
+            object(
+                json!({
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "training_status",
+            "Training Job Status & Live Metrics",
+            "Calls GET /status on the loopback training bridge to return job_state, active_config (including downloaded_path on Colab runs), elapsed_s, exit_code, parsed reward/success metrics, bounded log tail, and torque audit report.",
+            object(
+                json!({
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "training_start",
+            "Start Offline MJX Training Job",
+            "Calls POST /train/start on the loopback training bridge to launch training/train_mjx_standup.py on either the local GPU or a named Google Colab session.",
+            object(
+                json!({
+                    "backend": enum_str("Execution backend: local (default) or colab", &["local", "colab"]),
+                    "session": string("Colab session name (when backend=colab, default rocky-train)"),
+                    "accelerator": enum_str("Colab GPU accelerator (when backend=colab)", &["T4", "L4", "G4", "H100", "A100"]),
+                    "preset": enum_str("Training hardware preset", &["auto", "cpu-smoke", "local-3050-4gb", "local-3050-8gb", "cloud-t4", "cloud-a100"]),
+                    "stage": enum_str("Training milestone stage", &["supine", "mixed"]),
+                    "torque_nm": num("Per-joint torque cap in N*m (0.05..=5.0)"),
+                    "timesteps": integer("Total timesteps (0 for preset default, or 100..=100000000)"),
+                    "seed": integer("Random seed (0..=2147483647)"),
+                    "no_dr": boolean("Disable domain randomization"),
+                    "dry_run": boolean("Run trainer in dry-run mode"),
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "training_stop",
+            "Stop Active Training Job",
+            "Calls POST /train/stop on the loopback training bridge. On local runs terminates the trainer; on Colab runs stops local `colab exec` and restarts the remote kernel while keeping the GPU VM warm.",
+            object(
+                json!({
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "training_colab_session_new",
+            "Provision Google Colab GPU Session",
+            "Calls POST /colab/session/new on the loopback training bridge to allocate a named Colab GPU runtime with automatic orphan adoption on slow-assign/HTTP 412.",
+            object(
+                json!({
+                    "session": string("Colab session name (default rocky-train)"),
+                    "gpu": enum_str("GPU accelerator variant", &["T4", "L4", "G4", "H100", "A100"]),
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "training_colab_session_stop",
+            "Stop Google Colab Session or Orphan",
+            "Calls POST /colab/session/stop on the loopback training bridge to release a named Colab session or orphaned [?] endpoint ID.",
+            object(
+                json!({
+                    "session": string("Colab session name or orphaned endpoint ID to stop"),
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &["session"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "training_audit",
+            "Run Torque Feasibility Audit",
+            "Calls POST /audit on the loopback training bridge to run training/audit_torque.py and return the structured torque feasibility report.",
+            object(
+                json!({
+                    "analytic": boolean("Run fast analytic lever-arm check only (default false)"),
+                    "bridge_url": string("Optional loopback bridge base URL (default http://127.0.0.1:7799)")
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
     ]
 }
 

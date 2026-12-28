@@ -460,6 +460,54 @@ impl RockyStudioApp {
                     }
                 }
 
+                // Always-accessible Follow Agent toggle (auto-follows MCP training calls & logs)
+                #[cfg(not(target_os = "android"))]
+                {
+                    let following = self.mcp.follow_agent;
+                    let follow_lbl = if m.compact_toolbar || is_portrait {
+                        if following { "Follow ●" } else { "Follow" }
+                    } else if following {
+                        "Follow ON"
+                    } else {
+                        "Follow"
+                    };
+                    let follow_btn = egui::Button::new(
+                        RichText::new(follow_lbl).strong().size(12.0).color(if following {
+                            Color32::WHITE
+                        } else {
+                            theme::ink_secondary()
+                        }),
+                    )
+                    .fill(if following {
+                        theme::accent_combo()
+                    } else {
+                        theme::bg_subtle()
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if following {
+                            theme::accent_combo()
+                        } else {
+                            theme::border_hairline()
+                        },
+                    ))
+                    .min_size(Vec2::new(
+                        if m.compact_toolbar || is_portrait {
+                            58.0
+                        } else {
+                            78.0
+                        },
+                        m.authority_btn_height,
+                    ))
+                    .corner_radius(CornerRadius::same(8));
+                    let follow_resp = ui.add(follow_btn).on_hover_text(
+                        "Follow agentic MCP actions: auto-switch to Train for training_* calls and auto-scroll logs & activity feed",
+                    );
+                    if follow_resp.clicked() {
+                        self.mcp.set_follow_agent(!following);
+                    }
+                }
+
                 // Always-accessible Theme toggle: cycles System (Auto) -> Dark -> Light
                 let theme_lbl = if m.compact_toolbar || is_portrait {
                     self.theme_preference.short_label().to_string()

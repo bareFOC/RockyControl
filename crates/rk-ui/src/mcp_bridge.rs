@@ -69,6 +69,8 @@ impl NativeMcpListenerStatus {
 /// UI and bridge state for Rocky Studio's built-in MCP server.
 pub struct McpUiState {
     pub policy: McpPolicy,
+    pub follow_agent: bool,
+    pub last_agent_action: Option<String>,
     pub drawer_open: bool,
     pub drawer_rect: egui::Rect,
     pub snippet_tab: McpSnippetTab,
@@ -94,6 +96,8 @@ impl Default for McpUiState {
     fn default() -> Self {
         Self {
             policy: McpPolicy::default(), // enabled: true, drive_armed: false
+            follow_agent: false,
+            last_agent_action: None,
             drawer_open: false,
             drawer_rect: egui::Rect::NOTHING,
             snippet_tab: McpSnippetTab::Http,
@@ -150,6 +154,10 @@ impl McpUiState {
                 _ => current_mcp_http_url(),
             }
         }
+    }
+
+    pub fn set_follow_agent(&mut self, follow: bool) {
+        self.follow_agent = follow;
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -767,6 +775,18 @@ impl McpHost for RockyStudioApp {
 
     fn record_activity(&mut self, entry: McpActivityEntry) {
         self.mcp.last_activity_sim_time = self.sim_time_sec;
+        let summary_txt = if entry.summary.is_empty() {
+            entry.method.clone()
+        } else {
+            format!("{} — {}", entry.method, entry.summary)
+        };
+        self.mcp.last_agent_action = Some(summary_txt.clone());
+        if self.mcp.follow_agent {
+            if is_training_mcp_method(&entry.method) && self.active_screen != AppScreen::Train {
+                self.open_train_screen();
+            }
+            self.model.status_message = format!("Following agent: {summary_txt}");
+        }
         self.mcp.activity.push_back(entry);
         while self.mcp.activity.len() > MAX_ACTIVITY_ENTRIES {
             self.mcp.activity.pop_front();
@@ -777,5 +797,68 @@ impl McpHost for RockyStudioApp {
         self.pending_viewport_screenshot.take().unwrap_or_else(|| {
             Err("No rendered 3D viewport frame available for screenshot.".to_string())
         })
+    }
+}
+
+/// Returns `true` for any offline RL training bridge MCP tool call that should
+/// auto-focus the `Train` screen when `follow_agent` is enabled.
+pub fn is_training_mcp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "training_health"
+            | "training_status"
+            | "training_start"
+            | "training_stop"
+            | "training_colab_session_new"
+            | "training_colab_session_stop"
+            | "training_audit"
+    )
+}
+
+#[cfg(test)]
+mod follow_agent_tests {
+    use super::*;
+    use rk_mcp::McpCallOutcome;
+
+    fn sample_entry(seq: u64, method: &str) -> McpActivityEntry {
+        McpActivityEntry {
+            seq,
+            method: method.to_string(),
+            summary: "ok".to_string(),
+            outcome: McpCallOutcome::Ok,
+            detail: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn follow_agent_defaults_off_and_routes_training_tools() {
+        assert!(is_training_mcp_method("training_start"));
+        assert!(is_training_mcp_method("training_colab_session_new"));
+        assert!(is_training_mcp_method("training_audit"));
+        assert!(!is_training_mcp_method("telemetry_snapshot"));
+
+        struct TestSaver;
+        impl crate::PlatformSaver for TestSaver {
+            fn save_file(&mut self, _filename: &str, _mime: &str, _bytes: &[u8]) -> Result<String, String> {
+                Ok("ok".to_string())
+            }
+        }
+        let mut app = RockyStudioApp::new(Box::new(TestSaver));
+        assert!(!app.mcp.follow_agent);
+        assert_eq!(app.active_screen, AppScreen::Dashboard);
+
+        // When follow_agent is OFF, training calls are logged without navigating.
+        app.record_activity(sample_entry(1, "training_status"));
+        assert_eq!(app.active_screen, AppScreen::Dashboard);
+        assert_eq!(
+            app.mcp.last_agent_action.as_deref(),
+            Some("training_status — ok")
+        );
+
+        // When follow_agent is ON, training calls auto-switch to Train.
+        app.mcp.set_follow_agent(true);
+        app.record_activity(sample_entry(2, "training_start"));
+        assert_eq!(app.active_screen, AppScreen::Train);
+        assert!(app.model.status_message.contains("training_start"));
     }
 }

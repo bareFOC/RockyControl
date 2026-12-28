@@ -191,6 +191,39 @@ impl RockyStudioApp {
                                 {
                                     self.mcp.drawer_open = false;
                                 }
+                                let following = self.mcp.follow_agent;
+                                let follow_btn = egui::Button::new(
+                                    RichText::new(if following { "Follow ON" } else { "Follow" })
+                                        .strong()
+                                        .size(11.5)
+                                        .color(if following {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::ink_secondary()
+                                        }),
+                                )
+                                .fill(if following {
+                                    theme::accent_combo()
+                                } else {
+                                    theme::bg_subtle()
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if following {
+                                        theme::accent_combo()
+                                    } else {
+                                        theme::border_hairline()
+                                    },
+                                ))
+                                .min_size(Vec2::new(72.0, 30.0))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(follow_btn)
+                                    .on_hover_text("Auto-follow MCP training calls and scroll activity/log feeds")
+                                    .clicked()
+                                {
+                                    self.mcp.set_follow_agent(!following);
+                                }
                                 let bridge_tag = if self.mcp.bridge_connected {
                                     ("Bridge Live", theme::accent_nominal())
                                 } else {
@@ -416,17 +449,31 @@ impl RockyStudioApp {
                                         "No MCP calls yet. Connect an external agent to /mcp or run a Quick Test Call above.",
                                     );
                                 } else {
-                                    for entry in self.mcp.activity.iter().rev().take(24) {
+                                    for (idx, entry) in
+                                        self.mcp.activity.iter().rev().take(24).enumerate()
+                                    {
+                                        let is_latest = idx == 0 && self.mcp.follow_agent;
                                         let badge_col = match entry.outcome {
                                             McpCallOutcome::Ok => theme::accent_nominal(),
                                             McpCallOutcome::Guarded => theme::accent_drive_ink(),
                                             McpCallOutcome::Error => theme::accent_danger(),
                                         };
-                                        egui::Frame::new()
-                                            .fill(theme::bg_canvas())
+                                        let frame_resp = egui::Frame::new()
+                                            .fill(if is_latest {
+                                                theme::accent_combo_soft()
+                                            } else {
+                                                theme::bg_canvas()
+                                            })
                                             .corner_radius(CornerRadius::same(7))
                                             .inner_margin(Margin::symmetric(10, 7))
-                                            .stroke(Stroke::new(1.0, theme::border_hairline()))
+                                            .stroke(Stroke::new(
+                                                if is_latest { 1.4 } else { 1.0 },
+                                                if is_latest {
+                                                    theme::accent_combo()
+                                                } else {
+                                                    theme::border_hairline()
+                                                },
+                                            ))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.horizontal(|ui| {
@@ -459,6 +506,9 @@ impl RockyStudioApp {
                                                     );
                                                 }
                                             });
+                                        if is_latest {
+                                            frame_resp.response.scroll_to_me(Some(Align::TOP));
+                                        }
                                         ui.add_space(5.0);
                                     }
                                 }

@@ -3,8 +3,11 @@
 
 Runs on the user's Fedora NVIDIA GPU machine (inside the same `.venv` as JAX/MuJoCo)
 so Rocky Studio's browser/desktop UI can:
-  - Detect NVIDIA GPU model, VRAM, driver, and JAX CUDA status (`GET /health`)
-  - Launch/stop `training/train_mjx_standup.py` safely with allow-listed args (`POST /train/start`, `/train/stop`)
+  - Detect NVIDIA GPU model, VRAM, driver, JAX CUDA status, and non-interactive
+    `google-colab-cli` session/usage status (`GET /health`)
+  - Launch/stop `training/train_mjx_standup.py` safely with allow-listed args on
+    either the `local` or `colab` backend (`POST /train/start`, `/train/stop`)
+  - Manage named Google Colab GPU sessions (`POST /colab/session/new`, `/colab/session/stop`)
   - Poll live parsed progress metrics and bounded console logs (`GET /status`)
   - Run `training/audit_torque.py` and return the structured report (`POST /audit`)
 
@@ -12,6 +15,7 @@ Security invariants:
   - Binds strictly to loopback (`127.0.0.1:7799` by default)
   - Never executes shell strings (`shell=False` with strict allow-list validation)
   - Single concurrent training job (returns HTTP 409 if already running)
+  - Never triggers interactive OAuth2 prompts inside the HTTP server
   - Adds CORS + Chrome Private Network Access headers for browser loopback access
 """
 
@@ -22,15 +26,18 @@ import json
 import os
 import platform
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TRAINING_DIR = REPO_ROOT / "training"
@@ -43,13 +50,449 @@ import train_mjx_standup as trainer_cfg  # noqa: E402
 
 ALLOWED_PRESETS = ["auto", *trainer_cfg.PRESETS.keys()]
 ALLOWED_STAGES = ["supine", "mixed"]
+ALLOWED_BACKENDS = ["local", "colab"]
+ALLOWED_ACCELERATORS = ["T4", "L4", "G4", "H100", "A100"]
+DEFAULT_COLAB_SESSION = "rocky-train"
+REMOTE_REPO_DIR = "/content/RockyControl"
+REMOTE_REPO_URL = "https://github.com/bareFOC/RockyControl.git"
 MAX_LOG_LINES = 200
 MAX_METRIC_POINTS = 240
+
+SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+ENDPOINT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
+EMAIL_RE = re.compile(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
+FLOAT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
+INT_RE = re.compile(r"(\d+)")
+HARDWARE_RE = re.compile(r"\b(T4|L4|G4|H100|A100|V5E1|V6E1|CPU)\b", re.IGNORECASE)
+VARIANT_RE = re.compile(r"\b(GPU|TPU|CPU)\b", re.IGNORECASE)
 
 PROGRESS_RE = re.compile(
     r"step=\s*(\d+)\s*\|\s*reward=\s*([+-]?\d+(?:\.\d+)?|nan)\s*\|\s*success=\s*([+-]?\d+(?:\.\d+)?|nan)(?:\s*\|\s*(\d+(?:\.\d+)?)\s*steps/s)?",
     re.IGNORECASE,
 )
+
+
+def validate_backend(backend: str) -> bool:
+    return backend in ALLOWED_BACKENDS
+
+
+def validate_session_name(name: str) -> bool:
+    return isinstance(name, str) and bool(SESSION_NAME_RE.match(name))
+
+
+def validate_endpoint_id(endpoint_id: str) -> bool:
+    return isinstance(endpoint_id, str) and bool(ENDPOINT_ID_RE.match(endpoint_id))
+
+
+def validate_accelerator(accelerator: str) -> bool:
+    return isinstance(accelerator, str) and accelerator.upper() in ALLOWED_ACCELERATORS
+
+
+def find_colab_binary() -> Optional[str]:
+    return shutil.which("colab")
+
+
+def _colab_python_executable(colab_bin: str) -> Optional[str]:
+    """Resolve the Python interpreter inside `colab`'s own virtualenv if possible."""
+    try:
+        resolved = Path(colab_bin).resolve()
+        candidate = resolved.parent / "python3"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        with resolved.open("r", encoding="utf-8", errors="ignore") as fh:
+            first_line = fh.readline().strip()
+        if first_line.startswith("#!"):
+            parts = shlex.split(first_line[2:].strip())
+            if parts:
+                exe = parts[0]
+                if os.path.isfile(exe) and os.access(exe, os.X_OK):
+                    return exe
+    except OSError:
+        pass
+    return None
+
+
+def parse_colab_whoami(output: str) -> Tuple[bool, Optional[str]]:
+    """Parse `colab whoami` output for authentication identity."""
+    if not output:
+        return False, None
+    for line in output.splitlines():
+        if "email" in line.lower():
+            m = EMAIL_RE.search(line)
+            if m:
+                return True, m.group(1)
+    m = EMAIL_RE.search(output)
+    if m:
+        return True, m.group(1)
+    return False, None
+
+
+def parse_colab_sessions(output: str) -> List[Dict[str, Any]]:
+    """Parse `colab sessions` output, including orphaned `[?]` assignments."""
+    sessions: List[Dict[str, Any]] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if (
+            low.startswith("no active sessions")
+            or low.startswith("no sessions")
+            or low.startswith("---")
+            or low.startswith("===")
+            or low.startswith("name ")
+            or low.startswith("session ")
+            or line.startswith("╭")
+            or line.startswith("╰")
+            or line.startswith("─")
+        ):
+            continue
+        # Strip box-drawing borders if Rich tables are emitted.
+        cleaned = line.strip("│| ").strip()
+        if not cleaned:
+            continue
+        clean_low = cleaned.lower()
+        if clean_low.startswith("name ") or clean_low.startswith("session "):
+            continue
+
+        orphaned = False
+        name: Optional[str] = None
+        endpoint = ""
+
+        if cleaned.startswith("[?]"):
+            orphaned = True
+            rest = cleaned[3:].strip()
+            tokens = rest.split()
+            if tokens:
+                endpoint = tokens[0].strip("()[],")
+        elif cleaned.startswith("[") and "]" in cleaned:
+            end_idx = cleaned.index("]")
+            tag = cleaned[1:end_idx].strip()
+            rest = cleaned[end_idx + 1 :].strip()
+            if tag == "?":
+                orphaned = True
+            else:
+                name = tag
+            tokens = rest.split()
+            if tokens:
+                endpoint = tokens[0].strip("()[],")
+        else:
+            # Handle whitespace- or pipe-delimited lines.
+            if "|" in cleaned or "│" in cleaned:
+                parts = [p.strip() for p in re.split(r"[|│]", cleaned) if p.strip()]
+            else:
+                parts = cleaned.split()
+            if not parts:
+                continue
+            first = parts[0]
+            if first in ("[?]", "?"):
+                orphaned = True
+                endpoint = parts[1].strip("()[],") if len(parts) > 1 else ""
+            else:
+                name = first.strip("()[],")
+                endpoint = parts[1].strip("()[],") if len(parts) > 1 else ""
+
+        if not name and not endpoint:
+            continue
+
+        hw_match = HARDWARE_RE.search(cleaned)
+        hardware = hw_match.group(1).upper() if hw_match else "UNKNOWN"
+        var_match = VARIANT_RE.search(cleaned)
+        if var_match:
+            variant = var_match.group(1).upper()
+        elif hardware in ("T4", "L4", "G4", "H100", "A100"):
+            variant = "GPU"
+        elif hardware in ("V5E1", "V6E1"):
+            variant = "TPU"
+        else:
+            variant = "CPU"
+
+        sessions.append(
+            {
+                "name": name,
+                "endpoint": endpoint,
+                "hardware": hardware,
+                "variant": variant,
+                "orphaned": orphaned,
+            }
+        )
+    return sessions
+
+
+def parse_colab_usage(output: str) -> Optional[Dict[str, Any]]:
+    """Parse `colab usage` output into structured compute-unit metrics."""
+    if not output or not output.strip():
+        return None
+    balance: Optional[float] = None
+    rate_per_hr: Optional[float] = None
+    active_assignments: Optional[int] = None
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        low = line.lower()
+        if "balance" in low and balance is None:
+            m = FLOAT_RE.search(line.split(":", 1)[-1] if ":" in line else line)
+            if m:
+                balance = float(m.group(1))
+        elif ("rate" in low or "/hr" in low or "per hour" in low) and rate_per_hr is None:
+            m = FLOAT_RE.search(line.split(":", 1)[-1] if ":" in line else line)
+            if m:
+                rate_per_hr = float(m.group(1))
+        elif "assignment" in low and active_assignments is None:
+            m = INT_RE.search(line.split(":", 1)[-1] if ":" in line else line)
+            if m:
+                active_assignments = int(m.group(1))
+
+    if balance is None and rate_per_hr is None and active_assignments is None:
+        return None
+    return {
+        "balance": balance if balance is not None else 0.0,
+        "rate_per_hr": rate_per_hr if rate_per_hr is not None else 0.0,
+        "active_assignments": active_assignments if active_assignments is not None else 0,
+    }
+
+
+def probe_colab_status(
+    default_session: str = DEFAULT_COLAB_SESSION,
+    colab_bin: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Inspect `colab` CLI availability, cached auth, sessions, and usage non-interactively."""
+    base: Dict[str, Any] = {
+        "available": False,
+        "authenticated": False,
+        "auth_email": None,
+        "sessions": [],
+        "usage": None,
+        "allowed_accelerators": list(ALLOWED_ACCELERATORS),
+        "default_session": default_session,
+        "error": None,
+    }
+    binary = colab_bin if colab_bin is not None else find_colab_binary()
+    if not binary:
+        base["error"] = "colab CLI not found on PATH."
+        return base
+
+    base["available"] = True
+    try:
+        who = subprocess.run(
+            [binary, "whoami"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        base["error"] = f"Failed to run `colab whoami`: {exc}"
+        return base
+
+    who_out = f"{who.stdout}\n{who.stderr}"
+    authed, email = parse_colab_whoami(who_out)
+    if who.returncode != 0 or not authed:
+        base["error"] = "Colab CLI is not authenticated. Run `colab whoami` in a terminal."
+        return base
+
+    base["authenticated"] = True
+    base["auth_email"] = email
+
+    try:
+        sess_proc = subprocess.run(
+            [binary, "sessions"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            shell=False,
+        )
+        if sess_proc.returncode == 0:
+            base["sessions"] = parse_colab_sessions(sess_proc.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        usage_proc = subprocess.run(
+            [binary, "usage"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            shell=False,
+        )
+        if usage_proc.returncode == 0:
+            base["usage"] = parse_colab_usage(usage_proc.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return base
+
+
+def _adopt_orphan_assignment(colab_bin: str, session: str, gpu: str) -> Tuple[bool, str]:
+    """Attempt to adopt a live server-side GPU assignment into `colab-cli`'s SessionStore.
+
+    Works around the `google-colab-cli 0.8.1` slow-assign / HTTP 412 quirk where
+    the backend finishes allocating a GPU after the client request times out.
+    """
+    py_exe = _colab_python_executable(colab_bin)
+    if not py_exe:
+        return False, "Could not locate colab-cli Python interpreter for orphan adoption."
+
+    snippet = (
+        "import json, sys\n"
+        "from colab_cli.common import state\n"
+        "session_name = sys.argv[1]\n"
+        "gpu_want = sys.argv[2].upper()\n"
+        "assignments = list(state.client.list_assignments() or [])\n"
+        "if not assignments:\n"
+        "    print(json.dumps({'adopted': False, 'reason': 'no_assignments'}))\n"
+        "    sys.exit(0)\n"
+        "chosen = None\n"
+        "for a in assignments:\n"
+        "    accel = str(getattr(a, 'accelerator', '') or '').upper()\n"
+        "    if gpu_want in accel or accel == gpu_want:\n"
+        "        chosen = a\n"
+        "        break\n"
+        "if chosen is None:\n"
+        "    chosen = assignments[0]\n"
+        "endpoint = getattr(chosen, 'endpoint', None) or getattr(chosen, 'runtime_proxy_info', None)\n"
+        "if not isinstance(endpoint, str):\n"
+        "    endpoint = str(getattr(chosen, 'endpoint', '') or '')\n"
+        "store = getattr(state, 'store', None) or getattr(state, 'sessions', None)\n"
+        "if store is not None and hasattr(store, 'save'):\n"
+        "    store.save(session_name, chosen)\n"
+        "    print(json.dumps({'adopted': True, 'endpoint': endpoint}))\n"
+        "elif store is not None and hasattr(store, 'add'):\n"
+        "    store.add(session_name, chosen)\n"
+        "    print(json.dumps({'adopted': True, 'endpoint': endpoint}))\n"
+        "else:\n"
+        "    print(json.dumps({'adopted': False, 'endpoint': endpoint, 'reason': 'unsupported_store'}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [py_exe, "-c", snippet, session, gpu],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            shell=False,
+        )
+        if proc.returncode == 0:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if lines:
+                info = json.loads(lines[-1])
+                if info.get("adopted"):
+                    return True, str(info.get("endpoint") or "")
+                return False, str(info.get("reason") or "not_adopted")
+        return False, (proc.stderr or proc.stdout).strip()[:200]
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        return False, str(exc)
+
+
+def resolve_colab_preset(preset: str, accelerator: str) -> str:
+    """Resolve `auto` preset to an appropriate cloud preset for Colab accelerators."""
+    if preset == "auto":
+        return "cloud-a100" if accelerator.upper() in ("A100", "H100", "L4") else "cloud-t4"
+    return preset
+
+
+def cloud_checkpoint_filename(stage: str) -> str:
+    return "rocky_standup_stage_a.pkl" if stage == "supine" else "rocky_standup_stage_b.pkl"
+
+
+def build_colab_exec_script(
+    *,
+    preset: str,
+    stage: str,
+    torque_nm: float,
+    timesteps: int,
+    seed: int,
+    no_dr: bool,
+    dry_run: bool,
+    remote_out_path: str,
+) -> str:
+    """Generate the self-contained Python script executed on Colab via `colab exec -f`."""
+    trainer_args = [
+        "--preset",
+        preset,
+        "--stage",
+        stage,
+        "--torque-nm",
+        f"{torque_nm:.3f}",
+        "--timesteps",
+        str(timesteps),
+        "--seed",
+        str(seed),
+        "--out",
+        remote_out_path,
+    ]
+    if no_dr:
+        trainer_args.append("--no-dr")
+    if dry_run:
+        trainer_args.append("--dry-run")
+
+    args_json = json.dumps(trainer_args)
+    return f"""import os
+import subprocess
+import sys
+
+os.environ["PYTHONUNBUFFERED"] = "1"
+REPO_DIR = {REMOTE_REPO_DIR!r}
+REPO_URL = {REMOTE_REPO_URL!r}
+
+if not os.path.isdir(REPO_DIR):
+    print(f"[colab] Cloning {{REPO_URL}} into {{REPO_DIR}}...", flush=True)
+    subprocess.run(["git", "clone", "--depth", "1", REPO_URL, REPO_DIR], check=True)
+
+try:
+    import jax, mujoco, brax  # noqa: F401
+except ImportError:
+    print("[colab] Installing JAX CUDA + MuJoCo MJX + Brax dependencies...", flush=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "jax[cuda12]",
+            "mujoco",
+            "mujoco-mjx",
+            "brax",
+            "flax",
+            "optax",
+            "mediapy",
+            "numpy",
+        ],
+        check=True,
+    )
+
+trainer_script = os.path.join(REPO_DIR, "training", "train_mjx_standup.py")
+cmd = [sys.executable, "-u", trainer_script] + {args_json}
+print(f"[colab] Launching: {{' '.join(cmd)}}", flush=True)
+
+env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
+proc = subprocess.Popen(
+    cmd,
+    cwd=REPO_DIR,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
+    env=env,
+)
+assert proc.stdout is not None
+for line in proc.stdout:
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+rc = proc.wait()
+if rc != 0:
+    raise SystemExit(rc)
+"""
 
 
 def probe_jax_status() -> Dict[str, Any]:
@@ -78,8 +521,20 @@ def probe_jax_status() -> Dict[str, Any]:
 
 
 class BridgeState:
-    def __init__(self, check_jax_on_boot: bool = True) -> None:
+    def __init__(
+        self,
+        check_jax_on_boot: bool = True,
+        default_backend: str = "local",
+        default_colab_session: str = DEFAULT_COLAB_SESSION,
+    ) -> None:
+        if not validate_backend(default_backend):
+            raise ValueError(f"Unsupported backend: {default_backend}")
+        if not validate_session_name(default_colab_session):
+            raise ValueError(f"Invalid default colab session: {default_colab_session}")
+
         self._lock = threading.Lock()
+        self.default_backend = default_backend
+        self.default_colab_session = default_colab_session
         self.os_name, self.is_fedora = trainer_cfg.detect_os_summary()
         self.gpu = trainer_cfg.detect_nvidia_gpu()
         self.recommended_preset = trainer_cfg.auto_select_preset_name(self.gpu)
@@ -91,6 +546,9 @@ class BridgeState:
 
         self.job_state: str = "idle"  # idle | running | succeeded | failed | stopped
         self.active_config: Optional[Dict[str, Any]] = None
+        self.active_backend: Optional[str] = None
+        self.active_colab_session: Optional[str] = None
+        self.active_temp_script: Optional[str] = None
         self.started_at: Optional[float] = None
         self.finished_at: Optional[float] = None
         self.exit_code: Optional[int] = None
@@ -111,6 +569,7 @@ class BridgeState:
         return None
 
     def health_payload(self) -> Dict[str, Any]:
+        colab_info = probe_colab_status(default_session=self.default_colab_session)
         with self._lock:
             return {
                 "ok": True,
@@ -128,11 +587,14 @@ class BridgeState:
                     else None
                 ),
                 "recommended_preset": self.recommended_preset,
+                "default_backend": self.default_backend,
                 "jax": self.jax_info,
+                "colab": colab_info,
                 "job_state": self.job_state,
                 "audit_running": self.audit_running,
                 "allowed_presets": ALLOWED_PRESETS,
                 "allowed_stages": ALLOWED_STAGES,
+                "allowed_backends": ALLOWED_BACKENDS,
             }
 
     def status_payload(self) -> Dict[str, Any]:
@@ -153,7 +615,146 @@ class BridgeState:
                 "audit_report": self.audit_report,
             }
 
-    def start_training(self, raw: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
+    def colab_session_new(self, raw: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        session = str(raw.get("session", self.default_colab_session))
+        if not validate_session_name(session):
+            return 400, {
+                "error": f"Invalid session name '{session}'. Must match {SESSION_NAME_RE.pattern}."
+            }
+        accel_raw = raw.get("gpu", raw.get("accelerator", "T4"))
+        gpu = str(accel_raw).upper()
+        if not validate_accelerator(gpu):
+            return 400, {
+                "error": f"Invalid accelerator '{gpu}'. Allowed: {ALLOWED_ACCELERATORS}"
+            }
+
+        colab_bin = find_colab_binary()
+        if not colab_bin:
+            return 503, {"error": "colab CLI not found on PATH."}
+
+        env = os.environ.copy()
+        env["COLAB_CLI_REQUEST_TIMEOUT"] = "300"
+
+        timed_out = False
+        stdout = ""
+        stderr = ""
+        returncode = -1
+        try:
+            proc = subprocess.run(
+                [colab_bin, "new", "-s", session, "--gpu", gpu],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=315,
+                env=env,
+                check=False,
+                shell=False,
+            )
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        except OSError as exc:
+            return 500, {"error": f"Failed to execute `colab new`: {exc}"}
+
+        if returncode == 0:
+            colab_info = probe_colab_status(
+                default_session=self.default_colab_session, colab_bin=colab_bin
+            )
+            matched = next(
+                (s for s in colab_info["sessions"] if s.get("name") == session), None
+            )
+            return 200, {
+                "ok": True,
+                "session": session,
+                "gpu": gpu,
+                "adopted": False,
+                "session_info": matched,
+                "colab": colab_info,
+            }
+
+        combined = f"{stdout}\n{stderr}".lower()
+        should_try_adopt = (
+            timed_out
+            or "412" in combined
+            or "precondition" in combined
+            or "timeout" in combined
+            or "already" in combined
+        )
+        if should_try_adopt:
+            adopted, detail = _adopt_orphan_assignment(colab_bin, session, gpu)
+            colab_info = probe_colab_status(
+                default_session=self.default_colab_session, colab_bin=colab_bin
+            )
+            if adopted:
+                matched = next(
+                    (s for s in colab_info["sessions"] if s.get("name") == session),
+                    {
+                        "name": session,
+                        "endpoint": detail,
+                        "hardware": gpu,
+                        "variant": "GPU",
+                        "orphaned": False,
+                    },
+                )
+                return 200, {
+                    "ok": True,
+                    "session": session,
+                    "gpu": gpu,
+                    "adopted": True,
+                    "session_info": matched,
+                    "colab": colab_info,
+                }
+            return 502, {
+                "error": f"Colab session allocation failed ({'timeout' if timed_out else returncode}); orphan adoption failed: {detail}",
+                "colab": colab_info,
+            }
+
+        err_tail = (stderr or stdout).strip()[:400] or f"colab new exited with {returncode}"
+        return 502, {"error": err_tail}
+
+    def colab_session_stop(self, raw: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        target = raw.get("session") or raw.get("endpoint") or raw.get("id")
+        if not target or not isinstance(target, str):
+            return 400, {"error": "Missing required 'session' or 'endpoint' field."}
+        if not validate_endpoint_id(target):
+            return 400, {
+                "error": f"Invalid session/endpoint '{target}'. Must match {ENDPOINT_ID_RE.pattern}."
+            }
+
+        colab_bin = find_colab_binary()
+        if not colab_bin:
+            return 503, {"error": "colab CLI not found on PATH."}
+
+        try:
+            proc = subprocess.run(
+                [colab_bin, "stop", "-s", target],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 502, {"error": f"Failed to run `colab stop`: {exc}"}
+
+        colab_info = probe_colab_status(
+            default_session=self.default_colab_session, colab_bin=colab_bin
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout).strip()[:400] or f"colab stop exited with {proc.returncode}"
+            return 502, {"error": err_tail, "colab": colab_info}
+        return 200, {"ok": True, "stopped": target, "colab": colab_info}
+
+    def start_training(self, raw: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        backend = str(raw.get("backend", self.default_backend))
+        if not validate_backend(backend):
+            return 400, {"error": f"Invalid backend '{backend}'. Allowed: {ALLOWED_BACKENDS}"}
+
         preset = str(raw.get("preset", "auto"))
         if preset not in ALLOWED_PRESETS:
             return 400, {"error": f"Invalid preset '{preset}'. Allowed: {ALLOWED_PRESETS}"}
@@ -177,6 +778,96 @@ class BridgeState:
         no_dr = bool(raw.get("no_dr", False))
         dry_run = bool(raw.get("dry_run", False))
 
+        if backend == "colab":
+            session = str(raw.get("session", self.default_colab_session))
+            if not validate_session_name(session):
+                return 400, {
+                    "error": f"Invalid session name '{session}'. Must match {SESSION_NAME_RE.pattern}."
+                }
+            accelerator = str(raw.get("accelerator", raw.get("gpu", "T4"))).upper()
+            if not validate_accelerator(accelerator):
+                return 400, {
+                    "error": f"Invalid accelerator '{accelerator}'. Allowed: {ALLOWED_ACCELERATORS}"
+                }
+            colab_bin = find_colab_binary()
+            if not colab_bin:
+                return 503, {"error": "colab CLI not found on PATH."}
+            effective_preset = resolve_colab_preset(preset, accelerator)
+            resolved = trainer_cfg.resolve_preset(effective_preset, None)
+            effective_steps = (
+                timesteps
+                if timesteps > 0
+                else (resolved.default_timesteps_supine if stage == "supine" else resolved.default_timesteps_mixed)
+            )
+            ckpt_name = cloud_checkpoint_filename(stage)
+            out_path = TRAINING_DIR / "checkpoints" / "cloud" / ckpt_name
+            remote_out_path = f"{REMOTE_REPO_DIR}/training/checkpoints/cloud/{ckpt_name}"
+            script_src = build_colab_exec_script(
+                preset=effective_preset,
+                stage=stage,
+                torque_nm=torque_nm,
+                timesteps=effective_steps,
+                seed=seed,
+                no_dr=no_dr,
+                dry_run=dry_run,
+                remote_out_path=remote_out_path,
+            )
+            active_config: Dict[str, Any] = {
+                "backend": "colab",
+                "session": session,
+                "accelerator": accelerator,
+                "preset": resolved.name,
+                "requested_preset": preset,
+                "scope": "cloud",
+                "stage": stage,
+                "torque_nm": torque_nm,
+                "timesteps": effective_steps,
+                "seed": seed,
+                "no_dr": no_dr,
+                "dry_run": dry_run,
+                "out_path": str(out_path),
+                "remote_out_path": remote_out_path,
+                "downloaded_path": None,
+            }
+            temp_script_path: Optional[str] = None
+            with self._lock:
+                if self.job_state == "running" and self.proc is not None and self.proc.poll() is None:
+                    return 409, {"error": "A training job is already running. Stop it first."}
+                fd, temp_script_path = tempfile.mkstemp(prefix="rocky_colab_", suffix=".py")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(script_src)
+                except OSError as exc:
+                    return 500, {"error": f"Failed to write temporary colab script: {exc}"}
+
+                cmd = [colab_bin, "exec", "-s", session, "--timeout", "0", "-f", temp_script_path]
+                self._reset_job_state(active_config, backend="colab", session=session, temp_script=temp_script_path)
+                env = os.environ.copy()
+                env["PYTHONUNBUFFERED"] = "1"
+                try:
+                    self.proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(REPO_ROOT),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        env=env,
+                        shell=False,
+                    )
+                except OSError as exc:
+                    self.job_state = "failed"
+                    self.finished_at = time.monotonic()
+                    self.error_message = f"Failed to launch colab exec: {exc}"
+                    self._cleanup_temp_script(temp_script_path)
+                    self.active_temp_script = None
+                    return 500, {"error": self.error_message}
+
+            t = threading.Thread(target=self._watch_training_proc, args=(self.proc,), daemon=True)
+            t.start()
+            return 202, {"ok": True, "active_config": active_config}
+
+        # Local backend
         resolved = trainer_cfg.resolve_preset(preset, self.gpu)
         effective_steps = (
             timesteps
@@ -207,29 +898,24 @@ class BridgeState:
         if dry_run:
             cmd.append("--dry-run")
 
+        active_config = {
+            "backend": "local",
+            "preset": resolved.name,
+            "requested_preset": preset,
+            "scope": resolved.scope,
+            "stage": stage,
+            "torque_nm": torque_nm,
+            "timesteps": effective_steps,
+            "seed": seed,
+            "no_dr": no_dr,
+            "dry_run": dry_run,
+            "out_path": str(out_path),
+        }
+
         with self._lock:
             if self.job_state == "running" and self.proc is not None and self.proc.poll() is None:
                 return 409, {"error": "A training job is already running. Stop it first."}
-            self.logs.clear()
-            self.metrics.clear()
-            self.stop_requested = False
-            self.exit_code = None
-            self.error_message = None
-            self.started_at = time.monotonic()
-            self.finished_at = None
-            self.job_state = "running"
-            self.active_config = {
-                "preset": resolved.name,
-                "requested_preset": preset,
-                "scope": resolved.scope,
-                "stage": stage,
-                "torque_nm": torque_nm,
-                "timesteps": effective_steps,
-                "seed": seed,
-                "no_dr": no_dr,
-                "dry_run": dry_run,
-                "out_path": str(out_path),
-            }
+            self._reset_job_state(active_config, backend="local", session=None, temp_script=None)
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             try:
@@ -251,7 +937,67 @@ class BridgeState:
 
         t = threading.Thread(target=self._watch_training_proc, args=(self.proc,), daemon=True)
         t.start()
-        return 202, {"ok": True, "active_config": self.active_config}
+        return 202, {"ok": True, "active_config": active_config}
+
+    def _reset_job_state(
+        self,
+        active_config: Dict[str, Any],
+        *,
+        backend: str,
+        session: Optional[str],
+        temp_script: Optional[str],
+    ) -> None:
+        self.logs.clear()
+        self.metrics.clear()
+        self.stop_requested = False
+        self.exit_code = None
+        self.error_message = None
+        self.started_at = time.monotonic()
+        self.finished_at = None
+        self.job_state = "running"
+        self.active_config = active_config
+        self.active_backend = backend
+        self.active_colab_session = session
+        self.active_temp_script = temp_script
+
+    @staticmethod
+    def _cleanup_temp_script(path: Optional[str]) -> None:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def _download_colab_checkpoint(self, session: str, remote_path: str, local_path: str) -> None:
+        colab_bin = find_colab_binary()
+        if not colab_bin:
+            with self._lock:
+                self.logs.append("[bridge] Skipping checkpoint download: colab CLI not found.")
+            return
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.logs.append(f"[bridge] Downloading {remote_path} -> {local_path}")
+        try:
+            proc = subprocess.run(
+                [colab_bin, "download", "-s", session, remote_path, local_path],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+                shell=False,
+            )
+            with self._lock:
+                if proc.returncode == 0:
+                    if self.active_config is not None:
+                        self.active_config["downloaded_path"] = local_path
+                    self.logs.append(f"[bridge] Downloaded checkpoint to {local_path}")
+                else:
+                    detail = (proc.stderr or proc.stdout).strip()[:240]
+                    self.logs.append(f"[bridge] Checkpoint download failed ({proc.returncode}): {detail}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            with self._lock:
+                self.logs.append(f"[bridge] Checkpoint download failed: {exc}")
 
     def _watch_training_proc(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
@@ -276,22 +1022,43 @@ class BridgeState:
                         }
                     )
         code = proc.wait()
+
+        download_args: Optional[Tuple[str, str, str]] = None
+        temp_script: Optional[str] = None
         with self._lock:
             self.exit_code = code
             self.finished_at = time.monotonic()
+            temp_script = self.active_temp_script
+            self.active_temp_script = None
             if self.stop_requested:
                 self.job_state = "stopped"
             elif code == 0:
                 self.job_state = "succeeded"
+                if (
+                    self.active_backend == "colab"
+                    and self.active_colab_session
+                    and self.active_config is not None
+                    and not self.active_config.get("dry_run", False)
+                ):
+                    remote_p = str(self.active_config.get("remote_out_path") or "")
+                    local_p = str(self.active_config.get("out_path") or "")
+                    if remote_p and local_p:
+                        download_args = (self.active_colab_session, remote_p, local_p)
             else:
                 self.job_state = "failed"
                 tail = self.logs[-1] if self.logs else f"Exited with status {code}"
                 self.error_message = tail
             self.proc = None
 
-    def stop_training(self) -> tuple[int, Dict[str, Any]]:
+        self._cleanup_temp_script(temp_script)
+        if download_args is not None:
+            self._download_colab_checkpoint(*download_args)
+
+    def stop_training(self) -> Tuple[int, Dict[str, Any]]:
         with self._lock:
             proc = self.proc
+            backend = self.active_backend
+            session = self.active_colab_session
             if proc is None or proc.poll() is not None:
                 return 200, {"ok": True, "job_state": self.job_state}
             self.stop_requested = True
@@ -310,9 +1077,29 @@ class BridgeState:
                 proc.kill()
         except OSError:
             pass
+
+        if backend == "colab" and session:
+            colab_bin = find_colab_binary()
+            if colab_bin:
+                with self._lock:
+                    self.logs.append(f"[bridge] Restarting kernel on Colab session '{session}' (keeping VM warm)...")
+                try:
+                    subprocess.run(
+                        [colab_bin, "restart-kernel", "-s", session],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                        shell=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    with self._lock:
+                        self.logs.append(f"[bridge] Warning: restart-kernel failed: {exc}")
+
         return 200, {"ok": True, "job_state": "stopped"}
 
-    def run_audit(self, analytic_only: bool = False) -> tuple[int, Dict[str, Any]]:
+    def run_audit(self, analytic_only: bool = False) -> Tuple[int, Dict[str, Any]]:
         with self._lock:
             if self.audit_running:
                 return 409, {"error": "Torque audit is already running."}
@@ -401,6 +1188,12 @@ def make_handler(state: BridgeState):
             elif path == "/train/stop":
                 code, payload = state.stop_training()
                 self._send_json(code, payload)
+            elif path == "/colab/session/new":
+                code, payload = state.colab_session_new(body)
+                self._send_json(code, payload)
+            elif path == "/colab/session/stop":
+                code, payload = state.colab_session_stop(body)
+                self._send_json(code, payload)
             elif path == "/audit":
                 analytic = bool(body.get("analytic", False))
                 code, payload = state.run_audit(analytic_only=analytic)
@@ -415,14 +1208,31 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Loopback HTTP bridge for Rocky Studio's Train tab")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=7799, help="HTTP port (default: 7799)")
+    parser.add_argument(
+        "--backend",
+        choices=ALLOWED_BACKENDS,
+        default="local",
+        help="Default training execution backend (default: local)",
+    )
+    parser.add_argument(
+        "--colab-session",
+        default=DEFAULT_COLAB_SESSION,
+        help=f"Default Colab session name (default: {DEFAULT_COLAB_SESSION})",
+    )
     parser.add_argument("--skip-jax-probe", action="store_true")
     args = parser.parse_args()
 
-    state = BridgeState(check_jax_on_boot=not args.skip_jax_probe)
+    state = BridgeState(
+        check_jax_on_boot=not args.skip_jax_probe,
+        default_backend=args.backend,
+        default_colab_session=args.colab_session,
+    )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     gpu_desc = f"{state.gpu.name} ({state.gpu.vram_mb} MB)" if state.gpu else "CPU only"
     print(f"Rocky Training Bridge listening on http://{args.host}:{args.port}")
-    print(f"  OS: {state.os_name} | GPU: {gpu_desc} | Recommended: {state.recommended_preset}")
+    print(
+        f"  OS: {state.os_name} | GPU: {gpu_desc} | Recommended: {state.recommended_preset} | Backend: {state.default_backend}"
+    )
     print("  Press Ctrl+C to stop.")
     try:
         server.serve_forever()

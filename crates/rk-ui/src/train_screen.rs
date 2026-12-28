@@ -133,6 +133,83 @@ pub enum BridgeConnState {
     Connected,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrainBackend {
+    #[default]
+    Local,
+    Colab,
+}
+
+impl TrainBackend {
+    pub const ALL: [Self; 2] = [Self::Local, Self::Colab];
+
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Colab => "colab",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Colab => "Colab",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColabAccelerator {
+    #[default]
+    T4,
+    L4,
+    G4,
+    H100,
+    A100,
+}
+
+impl ColabAccelerator {
+    pub const ALL: [Self; 5] = [Self::T4, Self::L4, Self::G4, Self::H100, Self::A100];
+
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::T4 => "T4",
+            Self::L4 => "L4",
+            Self::G4 => "G4",
+            Self::H100 => "H100",
+            Self::A100 => "A100",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BridgeColabSession {
+    pub name: Option<String>,
+    pub endpoint: String,
+    pub hardware: String,
+    pub variant: String,
+    pub orphaned: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BridgeColabUsage {
+    pub balance: f64,
+    pub rate_per_hr: f64,
+    pub active_assignments: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BridgeColabStatus {
+    pub available: bool,
+    pub authenticated: bool,
+    pub auth_email: Option<String>,
+    pub sessions: Vec<BridgeColabSession>,
+    pub usage: Option<BridgeColabUsage>,
+    pub allowed_accelerators: Vec<String>,
+    pub default_session: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BridgeGpuInfo {
     pub name: String,
@@ -150,6 +227,7 @@ pub struct BridgeHealth {
     pub jax_installed: bool,
     pub jax_backend: Option<String>,
     pub job_state: String,
+    pub colab: Option<BridgeColabStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -187,6 +265,9 @@ pub struct TorqueAuditReport {
 
 #[derive(Clone, Debug)]
 pub struct TrainConfigForm {
+    pub backend: TrainBackend,
+    pub colab_session: String,
+    pub colab_accelerator: ColabAccelerator,
     pub preset: TrainPreset,
     pub stage: TrainStage,
     pub torque_nm: f32,
@@ -199,6 +280,9 @@ pub struct TrainConfigForm {
 impl Default for TrainConfigForm {
     fn default() -> Self {
         Self {
+            backend: TrainBackend::Local,
+            colab_session: "rocky-train".to_string(),
+            colab_accelerator: ColabAccelerator::T4,
             preset: TrainPreset::Auto,
             stage: TrainStage::Supine,
             torque_nm: 0.90,
@@ -409,6 +493,84 @@ pub fn build_cli_command(cfg: &TrainConfigForm, tab: CliSnippetTab) -> String {
     }
 }
 
+fn parse_colab_status(v: &Value) -> BridgeColabStatus {
+    let sessions = v
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    Some(BridgeColabSession {
+                        name: obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        endpoint: obj
+                            .get("endpoint")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        hardware: obj
+                            .get("hardware")
+                            .and_then(Value::as_str)
+                            .unwrap_or("UNKNOWN")
+                            .to_string(),
+                        variant: obj
+                            .get("variant")
+                            .and_then(Value::as_str)
+                            .unwrap_or("CPU")
+                            .to_string(),
+                        orphaned: obj
+                            .get("orphaned")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let usage = v.get("usage").and_then(Value::as_object).map(|u| BridgeColabUsage {
+        balance: u.get("balance").and_then(Value::as_f64).unwrap_or(0.0),
+        rate_per_hr: u.get("rate_per_hr").and_then(Value::as_f64).unwrap_or(0.0),
+        active_assignments: u
+            .get("active_assignments")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    });
+    let allowed_accelerators = v
+        .get("allowed_accelerators")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    BridgeColabStatus {
+        available: v.get("available").and_then(Value::as_bool).unwrap_or(false),
+        authenticated: v
+            .get("authenticated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        auth_email: v
+            .get("auth_email")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        sessions,
+        usage,
+        allowed_accelerators,
+        default_session: v
+            .get("default_session")
+            .and_then(Value::as_str)
+            .unwrap_or("rocky-train")
+            .to_string(),
+        error: v.get("error").and_then(Value::as_str).map(ToString::to_string),
+    }
+}
+
 pub fn parse_bridge_health(raw: &str) -> Result<BridgeHealth, String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid health JSON: {e}"))?;
     let gpu = v.get("gpu").and_then(|g| g.as_object()).map(|g| BridgeGpuInfo {
@@ -425,6 +587,7 @@ pub fn parse_bridge_health(raw: &str) -> Result<BridgeHealth, String> {
             .to_string(),
     });
     let jax = v.get("jax");
+    let colab = v.get("colab").filter(|c| c.is_object()).map(parse_colab_status);
     Ok(BridgeHealth {
         os: v
             .get("os")
@@ -459,6 +622,7 @@ pub fn parse_bridge_health(raw: &str) -> Result<BridgeHealth, String> {
             .and_then(Value::as_str)
             .unwrap_or("idle")
             .to_string(),
+        colab,
     })
 }
 
@@ -846,6 +1010,53 @@ impl RockyStudioApp {
         }
     }
 
+    fn trigger_colab_session_new(&mut self) {
+        let _payload = json!({
+            "session": self.train.config.colab_session.trim(),
+            "gpu": self.train.config.colab_accelerator.wire_name(),
+        })
+        .to_string();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.train.last_error = None;
+            wasm_bridge::spawn_post(
+                self.train.bridge_url.clone(),
+                "/colab/session/new",
+                _payload,
+                "Colab session ready.",
+                self.train.pending_replies.clone(),
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.train.notice_text = Some(
+                "Connect from the web UI to call POST /colab/session/new on the bridge."
+                    .to_string(),
+            );
+        }
+    }
+
+    fn trigger_colab_session_stop(&mut self, target: String) {
+        let _payload = json!({ "session": target }).to_string();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.train.last_error = None;
+            wasm_bridge::spawn_post(
+                self.train.bridge_url.clone(),
+                "/colab/session/stop",
+                _payload,
+                "Colab session stopped.",
+                self.train.pending_replies.clone(),
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.train.notice_text = Some(format!(
+                "Connect from the web UI to stop Colab session '{target}'."
+            ));
+        }
+    }
+
     fn trigger_start_training(&mut self) {
         let steps = if self.train.config.use_custom_steps {
             self.train.config.timesteps
@@ -860,15 +1071,28 @@ impl RockyStudioApp {
             self.train.last_error = Some(err);
             return;
         }
-        let _payload = json!({
+        let mut payload_obj = json!({
+            "backend": self.train.config.backend.wire_name(),
             "preset": self.train.config.preset.wire_name(),
             "stage": self.train.config.stage.wire_name(),
             "torque_nm": self.train.config.torque_nm,
             "timesteps": steps,
             "seed": self.train.config.seed,
             "no_dr": !self.train.config.domain_rand,
-        })
-        .to_string();
+        });
+        if self.train.config.backend == TrainBackend::Colab {
+            if let Some(map) = payload_obj.as_object_mut() {
+                map.insert(
+                    "session".to_string(),
+                    json!(self.train.config.colab_session.trim()),
+                );
+                map.insert(
+                    "accelerator".to_string(),
+                    json!(self.train.config.colab_accelerator.wire_name()),
+                );
+            }
+        }
+        let _payload = payload_obj.to_string();
         #[cfg(target_arch = "wasm32")]
         {
             self.train.last_error = None;
@@ -877,7 +1101,11 @@ impl RockyStudioApp {
                 self.train.bridge_url.clone(),
                 "/train/start",
                 _payload,
-                "Training job launched on local bridge.",
+                if self.train.config.backend == TrainBackend::Colab {
+                    "Training job launched on Google Colab via bridge."
+                } else {
+                    "Training job launched on local bridge."
+                },
                 self.train.pending_replies.clone(),
             );
         }
@@ -1070,6 +1298,17 @@ impl RockyStudioApp {
                 );
             }
 
+            if self.mcp.follow_agent {
+                if let Some(action) = &self.mcp.last_agent_action {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Following agent: {action}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::accent_combo()),
+                    );
+                }
+            }
             if let Some(err) = &self.train.last_error {
                 ui.add_space(4.0);
                 ui.label(
@@ -1090,10 +1329,178 @@ impl RockyStudioApp {
     }
 
     fn render_train_config_card(&mut self, ui: &mut egui::Ui) {
+        let mut colab_new_clicked = false;
+        let mut colab_stop_target: Option<String> = None;
+        let colab_status = self.train.health.as_ref().and_then(|h| h.colab.clone());
+        let bridge_ok = self.train.conn_state == BridgeConnState::Connected;
+
         theme::card_frame().show(ui, |ui| {
             theme::section_heading(ui, "Run Configuration & Hardware Presets");
             ui.add_space(6.0);
 
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Execution Backend").size(12.0).color(theme::ink_secondary()));
+                for backend in TrainBackend::ALL {
+                    let active = self.train.config.backend == backend;
+                    if ui
+                        .add(theme::segmented_button(
+                            backend.label(),
+                            active,
+                            theme::accent_combo(),
+                            Vec2::new(76.0, 26.0),
+                        ))
+                        .clicked()
+                    {
+                        self.train.config.backend = backend;
+                    }
+                }
+            });
+
+            if self.train.config.backend == TrainBackend::Colab {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(theme::bg_subtle())
+                    .stroke(Stroke::new(1.0, theme::border_hairline()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Session").size(11.5).color(theme::ink_secondary()));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.train.config.colab_session)
+                                    .desired_width(120.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            ui.label(RichText::new("GPU").size(11.5).color(theme::ink_secondary()));
+                            for accel in ColabAccelerator::ALL {
+                                let sel = self.train.config.colab_accelerator == accel;
+                                if ui
+                                    .add(theme::segmented_button(
+                                        accel.wire_name(),
+                                        sel,
+                                        theme::accent_combo(),
+                                        Vec2::new(48.0, 24.0),
+                                    ))
+                                    .clicked()
+                                {
+                                    self.train.config.colab_accelerator = accel;
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        if let Some(cs) = &colab_status {
+                            if !cs.available {
+                                ui.label(
+                                    RichText::new("Colab CLI not found on PATH.")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::accent_danger()),
+                                );
+                            } else if !cs.authenticated {
+                                ui.label(
+                                    RichText::new(
+                                        cs.error
+                                            .as_deref()
+                                            .unwrap_or("Not authenticated. Run `colab whoami`."),
+                                    )
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::accent_drive()),
+                                );
+                            } else {
+                                let email = cs.auth_email.as_deref().unwrap_or("authenticated");
+                                let usage_txt = cs
+                                    .usage
+                                    .as_ref()
+                                    .map(|u| {
+                                        format!(" · {:.2} CU · {:.2}/hr", u.balance, u.rate_per_hr)
+                                    })
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!("Colab: {email}{usage_txt}"))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::accent_nominal()),
+                                );
+                            }
+
+                            for s in &cs.sessions {
+                                let label = if s.orphaned {
+                                    format!("ORPHAN [?] {} ({})", s.endpoint, s.hardware)
+                                } else {
+                                    format!(
+                                        "{} · {} ({})",
+                                        s.name.as_deref().unwrap_or("?"),
+                                        s.endpoint,
+                                        s.hardware
+                                    )
+                                };
+                                let col = if s.orphaned {
+                                    theme::accent_drive()
+                                } else {
+                                    theme::ink_secondary()
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).monospace().size(11.0).color(col));
+                                    let stop_id = if s.orphaned {
+                                        s.endpoint.clone()
+                                    } else {
+                                        s.name.clone().unwrap_or_else(|| s.endpoint.clone())
+                                    };
+                                    if !stop_id.is_empty()
+                                        && ui
+                                            .add_enabled(
+                                                bridge_ok,
+                                                egui::Button::new(RichText::new("Stop").size(10.5))
+                                                    .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .clicked()
+                                    {
+                                        colab_stop_target = Some(stop_id);
+                                    }
+                                });
+                            }
+                        } else if bridge_ok {
+                            theme::muted_caption(
+                                ui,
+                                "Bridge did not report Colab status (older bridge?).",
+                            );
+                        } else {
+                            theme::muted_caption(
+                                ui,
+                                "Connect bridge to inspect Colab auth, sessions, and compute units.",
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    bridge_ok,
+                                    egui::Button::new(RichText::new("Start Session").size(11.5))
+                                        .corner_radius(CornerRadius::same(5)),
+                                )
+                                .clicked()
+                            {
+                                colab_new_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    bridge_ok,
+                                    egui::Button::new(RichText::new("Stop Session").size(11.5))
+                                        .corner_radius(CornerRadius::same(5)),
+                                )
+                                .clicked()
+                            {
+                                colab_stop_target =
+                                    Some(self.train.config.colab_session.trim().to_string());
+                            }
+                        });
+                    });
+            }
+
+            ui.add_space(6.0);
             ui.label(RichText::new("Hardware Preset").size(12.0).color(theme::ink_secondary()));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -1206,7 +1613,9 @@ impl RockyStudioApp {
                 ui.label(RichText::new(msg).size(11.5).color(theme::accent_danger()));
             }
 
-            let scope_tag = if self.train.config.preset.is_cloud() {
+            let scope_tag = if self.train.config.backend == TrainBackend::Colab
+                || self.train.config.preset.is_cloud()
+            {
                 "training/checkpoints/cloud/"
             } else {
                 "training/checkpoints/local/"
@@ -1278,6 +1687,12 @@ impl RockyStudioApp {
                 );
             }
         });
+        if colab_new_clicked {
+            self.trigger_colab_session_new();
+        }
+        if let Some(target) = colab_stop_target {
+            self.trigger_colab_session_stop(target);
+        }
     }
 
     fn render_torque_audit_card(&mut self, ui: &mut egui::Ui) {
@@ -1566,7 +1981,7 @@ impl RockyStudioApp {
                     ScrollArea::vertical()
                         .id_salt("train_log_tail")
                         .max_height(155.0)
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(self.mcp.follow_agent)
                         .show(ui, |ui| {
                             if self.train.logs.is_empty() {
                                 ui.label(
@@ -1702,6 +2117,21 @@ mod tests {
         assert!(health.is_fedora);
         assert_eq!(health.gpu.unwrap().vram_mb, 6144);
         assert_eq!(health.jax_backend.as_deref(), Some("gpu"));
+        assert!(health.colab.is_none());
+
+        let health_with_colab = parse_bridge_health(
+            r#"{"os":"Fedora Linux 41","is_fedora":true,"python":"3.12.7","gpu":null,"recommended_preset":"cloud-t4","jax":{"installed":false,"backend":null},"job_state":"idle","colab":{"available":true,"authenticated":true,"auth_email":"alice@example.com","sessions":[{"name":"rocky-train","endpoint":"gpu-t4-s-abc","hardware":"T4","variant":"GPU","orphaned":false},{"name":null,"endpoint":"gpu-t4-s-orph","hardware":"T4","variant":"GPU","orphaned":true}],"usage":{"balance":12.5,"rate_per_hr":1.32,"active_assignments":2},"allowed_accelerators":["T4","L4","G4","H100","A100"],"default_session":"rocky-train","error":null}}"#,
+        )
+        .expect("health json with colab");
+        let cs = health_with_colab.colab.expect("colab status present");
+        assert!(cs.available);
+        assert!(cs.authenticated);
+        assert_eq!(cs.auth_email.as_deref(), Some("alice@example.com"));
+        assert_eq!(cs.sessions.len(), 2);
+        assert!(!cs.sessions[0].orphaned);
+        assert!(cs.sessions[1].orphaned);
+        assert_eq!(cs.sessions[1].endpoint, "gpu-t4-s-orph");
+        assert_eq!(cs.usage.as_ref().map(|u| u.active_assignments), Some(2));
 
         let st = parse_bridge_status(
             r#"{"job_state":"running","elapsed_s":12.5,"metrics":[{"step":1000,"reward":15.2,"success":0.25,"steps_per_sec":800.0,"elapsed_s":12.5}],"logs":["ok"],"audit_running":false}"#,

@@ -19,6 +19,8 @@ pub mod host;
 pub mod http_server;
 pub mod schema;
 pub mod tools;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub mod training_client;
 
 pub use craft_mcp_server::{Info, Options, Server};
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

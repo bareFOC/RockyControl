@@ -80,6 +80,22 @@ Local presets automatically disable JAX's default 75% upfront VRAM grab (`XLA_PY
 
 Open `training/colab_train_rocky_mjx.ipynb`, select a GPU runtime (T4/L4/A100), and run cells 1–7. Stage A and Stage B use `--preset cloud-t4` (switch to `cloud-a100` on L4/A100) and write independently to `training/checkpoints/cloud/`.
 
+### Option B2: Drive Google Colab via `training_bridge.py` (`google-colab-cli`)
+
+If `google-colab-cli` (`colab`) is installed and authenticated (`colab whoami` in a terminal), you can drive Colab GPU sessions directly from the loopback bridge and Rocky Studio's **Train** tab:
+
+```sh
+python3 training/training_bridge.py --port 7799 --backend colab
+```
+
+- `GET /health` includes a non-interactive `colab` object (`available`, `authenticated`, `auth_email`, active & orphaned `[?]` `sessions`, compute-unit `usage`, `allowed_accelerators`).
+- `POST /colab/session/new` — provisions a named session with allow-listed accelerator (`T4`, `L4`, `G4`, `H100`, `A100`) and automatically attempts orphan adoption on slow-assign/`412` timeouts.
+- `POST /colab/session/stop` — terminates a named session or orphaned endpoint ID (`colab stop -s <id>`).
+- `POST /train/start` — accepts `"backend": "local" | "colab"` (plus optional `"session"` and `"accelerator"`). On `colab`, it executes `train_mjx_standup.py` remotely via `colab exec -s <name> --timeout 0`, streams `PROGRESS_RE` metrics into `GET /status`, and downloads the resulting `training/checkpoints/cloud/*.pkl` checkpoint on exit code `0`.
+- `POST /train/stop` — stops the local `colab exec` process and runs `colab restart-kernel -s <name>`, keeping the GPU VM warm for retries.
+
+> **Note:** The remote Colab bootstrap clones `origin/main` from `https://github.com/bareFOC/RockyControl.git` into `/content/RockyControl` if absent; uncommitted local edits are not automatically pushed.
+
 ## Exporting Weights to Firmware
 
 Export either a local or cloud checkpoint into `rk-control` and verify single-precision parity:
