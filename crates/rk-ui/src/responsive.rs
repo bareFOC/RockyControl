@@ -59,7 +59,7 @@ impl UiMetrics {
             Self {
                 form_factor: FormFactor::Portrait,
                 top_bar_height: 56.0,
-                status_bar_height: 24.0,
+                status_bar_height: 0.0,
                 min_button_height: 44.0,
                 estop_size: Vec2::new(96.0, 42.0),
                 authority_btn_height: 42.0,
@@ -78,7 +78,7 @@ impl UiMetrics {
             Self {
                 form_factor: FormFactor::Landscape,
                 top_bar_height: 54.0,
-                status_bar_height: 24.0,
+                status_bar_height: 0.0,
                 min_button_height: 42.0,
                 estop_size: Vec2::new(if compact { 108.0 } else { 136.0 }, 42.0),
                 authority_btn_height: 40.0,

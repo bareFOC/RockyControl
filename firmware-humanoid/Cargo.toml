@@ -5,10 +5,12 @@ members = [
     "rk-profile-humanoid",
     "rk-rp2350",
 ]
-# ESP32-P4 requires the RISC-V esp-hal toolchain (`riscv32imafc-unknown-none-elf`),
-# so it remains standalone while sharing `rk-fw-core` and `firmware-humanoid/copperconfig.ron`.
+# ESP32-P4 and ESP32-S3 require the Espressif esp-hal toolchains
+# (`riscv32imafc-unknown-none-elf` / `xtensa-esp32s3-none-elf`), so they remain
+# standalone while sharing `rk-fw-core` and `firmware-humanoid/copperconfig.ron`.
 exclude = [
     "rk-esp32p4",
+    "rk-esp32s3",
 ]
 
 [profile.dev]

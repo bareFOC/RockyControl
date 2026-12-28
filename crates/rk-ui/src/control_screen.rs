@@ -607,7 +607,7 @@ impl RockyStudioApp {
             let pod_w = (stick_diam + 34.0)
                 .max(166.0)
                 .min((vp_rect.width() * 0.45 - pad).max(146.0));
-            let pod_h = stick_diam + 74.0;
+            let pod_h = stick_diam + 90.0;
 
             // ── Slot 2: Bottom-Left Thumbstick (Height / Crouch Y + Strafe X) ─
             let left_area = Rect::from_min_size(
@@ -617,7 +617,7 @@ impl RockyStudioApp {
             let mut left_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(left_area)
-                    .layout(Layout::top_down(Align::LEFT)),
+                    .layout(Layout::bottom_up(Align::LEFT)),
             );
             left_ui.set_clip_rect(vp_rect);
             let left_resp = theme::hud_frame()
@@ -625,6 +625,7 @@ impl RockyStudioApp {
                 .show(&mut left_ui, |ui| {
                     let inner_w = pod_w - 24.0;
                     ui.set_width(inner_w);
+                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("HEIGHT · STRAFE")
@@ -705,6 +706,7 @@ impl RockyStudioApp {
                             .color(theme::ink_secondary()),
                         );
                     });
+                    });
                 });
             self.viewport_hud_rects[2] = left_resp.response.rect.expand(3.0);
 
@@ -722,7 +724,7 @@ impl RockyStudioApp {
                 let mut right_ui = ui.new_child(
                     UiBuilder::new()
                         .max_rect(right_area)
-                        .layout(Layout::top_down(Align::LEFT)),
+                        .layout(Layout::bottom_up(Align::LEFT)),
                 );
                 right_ui.set_clip_rect(vp_rect);
                 let right_resp = theme::hud_frame()
@@ -730,6 +732,7 @@ impl RockyStudioApp {
                     .show(&mut right_ui, |ui| {
                         let inner_w = pod_w - 24.0;
                         ui.set_width(inner_w);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("WALK · TURN")
@@ -815,6 +818,7 @@ impl RockyStudioApp {
                                 .color(theme::ink_secondary()),
                             );
                         });
+                        });
                     });
                 self.viewport_hud_rects[3] = right_resp.response.rect.expand(3.0);
             }
@@ -829,7 +833,7 @@ impl RockyStudioApp {
             let center_avail_w = center_right - center_left;
             if !self.fall_event_active && center_avail_w >= 232.0 {
                 let dock_w = center_avail_w.min(316.0);
-                let dock_h = 84.0;
+                let dock_h = 88.0;
                 let dock_x = center_left + (center_avail_w - dock_w) * 0.5;
                 let dock_area = Rect::from_min_size(
                     pos2(dock_x, vp_rect.bottom() - dock_h - pad),
@@ -847,6 +851,7 @@ impl RockyStudioApp {
                         let inner_w = dock_w - 18.0;
                         ui.set_width(inner_w);
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
                             // Row 1: Locomotion Modes (Walk | Crouch | Crawl)
                             let mode_gap = 4.0;
                             let mode_w = ((inner_w - mode_gap * 2.0) / 3.0).floor().max(64.0);
@@ -871,8 +876,6 @@ impl RockyStudioApp {
                                     }
                                 }
                             });
-
-                            ui.add_space(5.0);
 
                             // Row 2: Surface Friction Presets (Mat | Desk | Ice) + CoG + Slip Toggles
                             let cur_mu = self

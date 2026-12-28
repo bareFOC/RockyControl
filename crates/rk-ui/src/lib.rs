@@ -1032,66 +1032,7 @@ impl RockyStudioApp {
                 self.render_top_toolbar(ui);
             });
 
-        // 5. Quiet Bottom Status Ribbon
-        let status_h = self.ui_metrics.status_bar_height;
-        egui::Panel::bottom("rocky_status_bar")
-            .exact_size(status_h)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::bg_canvas())
-                    .inner_margin(egui::Margin::symmetric(12, 2))
-                    .stroke(Stroke::new(1.0, theme::border_hairline())),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new(&self.model.status_message)
-                            .size(11.5)
-                            .color(theme::ink_secondary()),
-                    );
-                    if self.connected && viewport_size.x >= 560.0 {
-                        let shortfall = self.sim_catchup_cap_hit || self.control_rate_hz < 190.0;
-                        let color = if shortfall {
-                            theme::accent_drive()
-                        } else {
-                            theme::accent_nominal()
-                        };
-                        let text = if self.sim_catchup_cap_hit {
-                            format!(
-                                "Ctrl {:.0} Hz · Catch-Up Cap",
-                                self.control_rate_hz
-                            )
-                        } else {
-                            format!("Ctrl {:.0} Hz", self.control_rate_hz)
-                        };
-                        ui.label(RichText::new(text).monospace().size(11.0).color(color));
-                    }
-                    if viewport_size.x >= 720.0 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let screen_tag = match self.active_screen {
-                                AppScreen::Dashboard => "Home",
-                                AppScreen::Control => match self.active_tool {
-                                    Some(t) => t.label(),
-                                    None => "Control",
-                                },
-                                AppScreen::Train => "Train",
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{screen_tag} · {} ({} DoF) · {}",
-                                    self.model.rig.robot_name,
-                                    self.model.rig.joints.len(),
-                                    self.ui_metrics.form_factor.badge()
-                                ))
-                                .size(11.0)
-                                .color(theme::ink_muted()),
-                            );
-                        });
-                    }
-                });
-            });
-
-        // 6. Full-bleed Central Workspace: 2-Screen Router (Home Dashboard | Robo-One Game Control)
+        // 5. Full-bleed Central Workspace: Home | Train | Control
         //    The unified collapsible Tools Drawer renders as a clean non-crushing overlay inside
         //    `render_control_screen` so the 3D arena never clips or collides on tablets.
         egui::CentralPanel::default()
