@@ -6,18 +6,37 @@ Excluded from `firmware-humanoid/Cargo.toml` so default workspace builds stay un
 
 ## Verified Hardware Bring-Up (Single-USB Waveshare ESP32-S3, 4 MB Flash)
 
-- **Chip:** `esp32s3` rev `v0.2`, 40 MHz crystal, **4 MB embedded flash**
-- **Single-port dual mode (`GPIO19` D− / `GPIO20` D+):**
+- **Chip:** `esp32s3` rev `v0.2`, 40 MHz crystal, **4 MB embedded flash**, **2 MB embedded PSRAM**
+- **Single-port dual mode (`GPIO19` D− / `GPIO20` D+):** No UART0 (`GPIO43`/`GPIO44` are unexposed).
   - On boot, prints a short banner over **USB-Serial-JTAG** (`303a:1001`), waits `250 ms`, then switches `GPIO19`/`GPIO20` to **USB-OTG FS (`USB_FS` / DWC2)**.
   - Enumerates as composite dual CDC-ACM (`1209:524b`, serial `ROCKY-ESP32S3-001`):
-    - `/dev/ttyACM0` — RockyControl `postcard` COBS telemetry/command link (~170–200 Hz)
-    - `/dev/ttyACM1` — BareFOC v1.1 passthrough (`--features passthrough`: `PING`, `GET_INFO`, `ENTER`, `KEEPALIVE`, `EXIT`, I2C scan)
+    - `if00` — RockyControl `postcard` COBS telemetry/command link (~170 Hz)
+    - `if02` — BareFOC v1.1 passthrough (`--features passthrough`) + `BUS_LOCAL` diagnostics
 - **Hands-free flashing (`1200`-baud touch):**
-  - Opening **either** `/dev/ttyACM0` or `/dev/ttyACM1` at `1200` baud sets `LPWR.option1.force_download_boot` and calls `esp_hal::system::software_reset()`.
-  - **Do NOT clear `LPWR.usb_conf.{sw_hw_usb_phy_sel, sw_usb_phy_sel}`** while `USB_FS` is active — verified 3/3 on hardware that clearing them hangs without dropping D+. Leaving them set cleanly disconnects and re-enumerates as ROM USB-OTG CDC-ACM **`303a:0009`** with zero button presses.
-  - Flash hands-free over `303a:0009` with `esptool --no-stub --before no-reset --after watchdog-reset write-flash` (hash-verified + watchdog-reboots straight back to `1209:524b`).
+  - Opening **either** `if00` or `if02` at `1200` baud sets `LPWR.option1.force_download_boot` and calls `esp_hal::system::software_reset()`.
+  - **Do NOT clear `LPWR.usb_conf.{sw_hw_usb_phy_sel, sw_usb_phy_sel}`** while `USB_FS` is active — verified 3/3 on hardware that clearing them hangs without dropping D+. Leaving them set cleanly disconnects into ROM USB-OTG CDC-ACM **`303a:0009`**.
+  - Flash hands-free over `303a:0009` with `esptool --no-stub --before no-reset --after watchdog-reset write-flash 0x10000` (~11s total round-trip).
+- **Hands-free crash recovery & post-mortem (`src/recovery.rs`):**
+  - **Panic → auto `303a:0009`:** Custom `#[panic_handler]` writes `file:line:col: <message>` into `RTC_SLOW_MEM` (`0x5000_1E00`, guarded by magic `0x524B_5333` + FNV-1a checksum) and immediately reboots into ROM download mode (`~0.70s`).
+  - **RTC crash-loop guard:** Counts consecutive TIMG0 MWDT / panic resets (`CoreMwdt0` / `CpuMwdt0`); after **3** rapid crashes without surviving **5 seconds** (`1000` control ticks), automatically latches `303a:0009`.
+  - **Note on `esptool --after watchdog-reset`:** Triggers Super WDT (`reset_reason = 0x01`), so read the saved panic directly from `303a:0009` via `esptool dump-mem 0x50001e00 276`.
 - **DWC2 IN Endpoint Budget (5 max, incl. EP0 IN):**
-  - `EP0 IN` (ctrl) + `CDC-ACM #0` (`Int IN` + `Bulk IN` + `Bulk OUT`) + `CDC-ACM #1` (`Int IN` + `Bulk IN` + `Bulk OUT`) = **5 active IN endpoints** (142/256 FIFO words). Do not stack `CDC-NCM` simultaneously with dual `CDC-ACM`.
+  - `EP0 IN` + `CDC-ACM #0` (`Int IN` + `Bulk IN` + `Bulk OUT`) + `CDC-ACM #1` (`Int IN` + `Bulk IN` + `Bulk OUT`) = **5 active IN endpoints** (142/256 FIFO words). Do not stack `CDC-NCM` simultaneously.
+
+## `BUS_LOCAL` (`0xF0`) Diagnostic Registers (`if02`)
+
+| Register | Access | Format | Description |
+|---|---|---|---|
+| `0x0040` | R | `u32` LE | `SocResetReason` code from boot |
+| `0x0041` | R | `u32` LE | `consecutive_failures` (clears after 5s healthy uptime) |
+| `0x0042` | R | `u32` LE | Completed 200 Hz `control_ticks` |
+| `0x0043` | R | `u32` LE | Worst-case `max_step_us` |
+| `0x0044` | R | `u32` LE | Saved `crash_len` bytes (`0..=256`) |
+| `0x0045` | W | `u32` LE | Write `0xDEAD_B007` to reboot into `303a:0009` |
+| `0x0046` | W | any | Clear saved crash record & failure counter |
+| `0x0050..=0x005F` | R | bytes | Saved crash UTF-8 buffer (offset `(reg - 0x0050) * 16`) |
+| `0x00F0` | W | any | *(feature `test-recovery` only)* Trigger controlled panic |
+| `0x00F1` | W | any | *(feature `test-recovery` only)* Trigger TIMG0 MWDT stall |
 
 ## Pinout
 
@@ -37,11 +56,43 @@ Excluded from `firmware-humanoid/Cargo.toml` so default workspace builds stay un
 | System / App | `0x0000_0000..0x0020_0000` | 2 MiB | Bootloader, partition table, NVS, firmware |
 | Skill Slots | `0x0020_0000..0x0040_0000` | 2 MiB | **4 × 512 KiB** `.rkskill` slots (fits 270 KiB w/ ~47% headroom) |
 
+## Verified Performance Benchmarks (Xtensa LX7 @ 240 MHz)
+
+Measured live on hardware (`--features bench-sim`, `BUS_LOCAL` `0x0060..=0x007B`):
+
+| Workload | Avg (µs) | Max (µs) | Max Rate | Notes |
+|---|---:|---:|---:|---|
+| `ControlTask::step()` (`Teach` / idle) | `188` | `215` | `5,319 Hz` | 3.8% of 5 ms |
+| `ControlTask::step()` (`Drive` / UVC walk) | `6,896` | `7,117` | `145 Hz` | Fits 100 Hz comfortably |
+| `JointPlant<21>::step()` (21 joints) | `58` | `83` | `17,241 Hz` | 1.2% of 5 ms |
+| `com_fk::compute_state()` (21-DoF FK) | `1,063` | `1,631` | `941 Hz` | 21.3% of 5 ms |
+| `SelfCollisionShield::step_and_apply()` | `1,014` | `1,058` | `986 Hz` | 20.3% of 5 ms |
+| `rocky_crawl.rkskill` `f32` (Flash XIP) | `138,599` | `139,027` | `7 Hz` | Scalar baseline |
+| `rocky_crawl.rkskill` `int8` scalar (SRAM) | `6,262` | `6,271` | `160 Hz` | `22.1×` vs `f32` XIP |
+| **`rocky_crawl.rkskill` `int8` PIE SIMD (SRAM)** | **`505`** | **`513`** | **`1,980 Hz`** | **`274.5×` vs `f32` XIP (`2.53%` of 20 ms / 50 Hz)** |
+
+- **PIE SIMD kernel (`src/skill_q8.rs`):** 128-bit `loopnez` + `ee.vld.128.ip` + `ee.vmulas.s8.accx` (16 signed `int8` MACs/cycle), ~72 KiB 16-byte-aligned internal SRAM (`.bss`), one-time boot quantize+load `163.0 ms`, max abs error vs `f32`: **`0.001989`**.
+
 ## Build & Flash
 
 ```bash
 . ~/export-esp.sh
 cd firmware-humanoid/rk-esp32s3
 cargo build --release --features usb-cdc,i2c-servo-bus,passthrough
+
+# First-time flash (from USB-Serial-JTAG 303a:1001):
 espflash flash --port /dev/ttyACM0 target/xtensa-esp32s3-none-elf/release/rk-esp32s3
+
+# Fast hands-free re-flash (~11s round-trip, zero button presses):
+espflash save-image --chip esp32s3 --flash-size 4mb \
+  target/xtensa-esp32s3-none-elf/release/rk-esp32s3 /tmp/rk-esp32s3-app.bin
+python3 -c "import serial,time; s=serial.Serial('/dev/serial/by-id/usb-Rocky_Robotics_Rocky_MCU_Link__USB_CDC-ACM__ROCKY-ESP32S3-001-if00',115200); time.sleep(0.05); s.baudrate=1200; time.sleep(0.2); s.close()"
+sleep 1
+esptool --chip esp32s3 --port /dev/serial/by-id/usb-Espressif_ESP32-S3_24:ec:4a:32:39:a8-if00 \
+  --before no-reset --after watchdog-reset --no-stub write-flash 0x10000 /tmp/rk-esp32s3-app.bin
+
+# Read last panic message directly from ROM download mode (303a:0009):
+# (Always use `--after watchdog-reset` so the ROM CDC port exits cleanly.)
+esptool --chip esp32s3 --port /dev/serial/by-id/usb-Espressif_ESP32-S3_24:ec:4a:32:39:a8-if00 \
+  --before no-reset --after watchdog-reset --no-stub dump-mem 0x50001e00 276 /tmp/crash.bin
 ```

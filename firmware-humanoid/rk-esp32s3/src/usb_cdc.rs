@@ -40,14 +40,7 @@ pub const USB_MAX_PACKET_SIZE: usize = 64;
 pub async fn enter_download_mode() -> ! {
     // Give the host USB stack a brief moment to finish ACKing SET_LINE_CODING.
     Timer::after(Duration::from_millis(20)).await;
-    // NOTE: Do NOT clear `LPWR.usb_conf.{sw_hw_usb_phy_sel, sw_usb_phy_sel}` while
-    // `USB_FS` is active — verified on hardware that clearing them hangs the ROM
-    // without dropping D+. Keeping them set produces a clean disconnect into
-    // ROM USB-OTG CDC-ACM download mode (`303a:0009`).
-    esp_hal::peripherals::LPWR::regs()
-        .option1()
-        .modify(|_, w| w.force_download_boot().set_bit());
-    esp_hal::system::software_reset();
+    crate::recovery::enter_download_mode_sync();
 }
 
 /// Feeds a raw byte slice received from USB CDC-ACM #0 into `framer`, forwarding

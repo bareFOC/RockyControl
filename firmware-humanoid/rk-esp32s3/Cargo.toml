@@ -20,6 +20,10 @@ bench-skill = []
 i2c-servo-bus = ["dep:rk-multibus", "rk-multibus/static-i2c"]
 # Opt-in BareFOC bus-passthrough server (2nd USB CDC-ACM interface or UDP :7779).
 passthrough = ["rk-multibus/passthrough", "dep:bareboot-passthrough"]
+# Opt-in BUS_LOCAL triggers (0x00F0 panic, 0x00F1 WDT stall) for recovery testing.
+test-recovery = []
+# Opt-in on-device Rocky humanoid simulation & kinematics benchmark (BUS_LOCAL 0x0060..=0x007F).
+bench-sim = ["rk-fw-core/bench-plant"]
 
 [dependencies]
 rk-proto = { path = "../../crates/rk-proto", default-features = false }
@@ -39,7 +43,6 @@ esp-hal = { version = "1.2.3", features = ["esp32s3", "rt", "unstable"] }
 esp-rtos = { version = "0.4", features = ["embassy", "esp32s3"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
 esp-alloc = { version = "0.11", features = ["esp32s3"] }
-esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32s3", "jtag-serial"] }
 
 embassy-executor = "0.10"

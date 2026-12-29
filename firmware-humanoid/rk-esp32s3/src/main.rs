@@ -11,10 +11,10 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "bench-sim", feature(asm_experimental_arch))]
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Instant, Ticker, Timer};
-use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::time::Duration as HalDuration;
@@ -43,6 +43,12 @@ macro_rules! status_led_pin {
 
 /// Reserved 2 MiB QSPI flash region (4 × 512 KiB slots) for `.rkskill` blobs (~270 KiB each).
 pub mod skill_partition;
+/// Hands-free panic handler, RTC crash-loop guard, and post-mortem diagnostics.
+pub mod recovery;
+#[cfg(feature = "bench-sim")]
+pub mod skill_q8;
+#[cfg(feature = "bench-sim")]
+pub mod bench_sim;
 #[cfg(feature = "usb-cdc")]
 pub mod usb_cdc;
 #[cfg(feature = "i2c-servo-bus")]
@@ -57,6 +63,8 @@ compile_error!("`passthrough` requires `i2c-servo-bus` on ESP32-S3.");
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
+    // Check RTC crash-loop guard before touching I2C or USB-OTG.
+    let (reset_reason, boot_failures) = recovery::on_boot();
     esp_alloc::heap_allocator!(size: 96 * 1024);
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -68,7 +76,12 @@ async fn main(spawner: Spawner) {
         OutputConfig::default(),
     );
 
-    println!("rk-esp32s3 ({}) booting -> USB-OTG FS", USB_SERIAL_ESP32S3);
+    println!(
+        "rk-esp32s3 ({}) rst=0x{:02x} fails={} -> USB-OTG",
+        USB_SERIAL_ESP32S3, reset_reason, boot_failures
+    );
+    #[cfg(feature = "bench-sim")]
+    bench_sim::run_all();
     Timer::after(Duration::from_millis(250)).await;
 
     // Two native hardware I2C buses avoiding USB pins (GPIO19/20) and UART0 (GPIO43/44):
@@ -141,12 +154,12 @@ async fn main(spawner: Spawner) {
         let wire_errors = HOST_LINK_MAILBOX.wire_error_counts();
         let fb = SERVO_BUS_SLOT.read_feedback(CONTROL_DT_SEC);
 
-        #[cfg(feature = "bench-skill")]
         let step_start = Instant::now();
         let out = control.step(now_ms, CONTROL_DT_SEC, cmd.as_ref(), &fb, wire_errors);
+        let step_us = step_start.elapsed().as_micros() as u32;
+        recovery::record_control_tick(step_us);
         #[cfg(feature = "bench-skill")]
         {
-            let step_us = step_start.elapsed().as_micros();
             bench_tick = bench_tick.wrapping_add(1);
             println!("bench-skill: tick={} step_us={}", bench_tick, step_us);
         }

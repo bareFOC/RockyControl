@@ -21,6 +21,22 @@ use crate::i3c_servo::{MAX_I3C_BUSES, is_fc_armed, set_passthrough_active, with_
 pub const USB_NET_PASSTHROUGH_PORT: u16 = 7779;
 const FW_VERSION: u32 = 0x0001_0000;
 
+/// ESP32-S3 post-mortem & runtime diagnostic registers on `BUS_LOCAL` (`0xF0`).
+const LOCAL_REG_RESET_REASON: u16 = 0x0040;
+const LOCAL_REG_BOOT_FAILURES: u16 = 0x0041;
+const LOCAL_REG_CONTROL_TICKS: u16 = 0x0042;
+const LOCAL_REG_MAX_STEP_US: u16 = 0x0043;
+const LOCAL_REG_CRASH_LEN: u16 = 0x0044;
+const LOCAL_REG_REBOOT_DOWNLOAD: u16 = 0x0045;
+const LOCAL_REG_CLEAR_CRASH: u16 = 0x0046;
+const LOCAL_REG_CRASH_BUF_BASE: u16 = 0x0050;
+const LOCAL_REG_CRASH_BUF_END: u16 = 0x005F;
+const REBOOT_DOWNLOAD_MAGIC: u32 = 0xDEAD_B007;
+#[cfg(feature = "test-recovery")]
+const LOCAL_REG_TEST_PANIC: u16 = 0x00F0;
+#[cfg(feature = "test-recovery")]
+const LOCAL_REG_TEST_WDT_STALL: u16 = 0x00F1;
+
 struct EspPassthroughBus {
     local: LocalControlTable,
 }
@@ -43,11 +59,61 @@ impl BusAccess for EspPassthroughBus {
     }
 
     fn local_read(&mut self, reg: u16, out: &mut [u8]) -> Result<(), StatusCode> {
-        self.local.read(reg, out)
+        let write_u32 = |val: u32, dst: &mut [u8]| -> Result<(), StatusCode> {
+            if dst.len() < 4 {
+                return Err(StatusCode::InvalidLength);
+            }
+            dst[..4].copy_from_slice(&val.to_le_bytes());
+            Ok(())
+        };
+        match reg {
+            LOCAL_REG_RESET_REASON => write_u32(crate::recovery::last_reset_reason(), out),
+            LOCAL_REG_BOOT_FAILURES => write_u32(crate::recovery::consecutive_failures(), out),
+            LOCAL_REG_CONTROL_TICKS => write_u32(crate::recovery::control_ticks(), out),
+            LOCAL_REG_MAX_STEP_US => write_u32(crate::recovery::max_step_us(), out),
+            LOCAL_REG_CRASH_LEN => write_u32(crate::recovery::crash_len(), out),
+            LOCAL_REG_CRASH_BUF_BASE..=LOCAL_REG_CRASH_BUF_END => {
+                let offset = ((reg - LOCAL_REG_CRASH_BUF_BASE) as usize) * 16;
+                crate::recovery::read_crash_chunk(offset, out);
+                Ok(())
+            }
+            #[cfg(feature = "bench-sim")]
+            0x0060..=0x007F => match crate::bench_sim::read_reg(reg) {
+                Some(v) => write_u32(v, out),
+                None => Err(StatusCode::InvalidBus),
+            },
+            _ => self.local.read(reg, out),
+        }
     }
 
     fn local_write(&mut self, reg: u16, bytes: &[u8]) -> Result<(), StatusCode> {
-        self.local.write(reg, bytes)
+        match reg {
+            LOCAL_REG_REBOOT_DOWNLOAD => {
+                if bytes.len() != 4 {
+                    return Err(StatusCode::InvalidLength);
+                }
+                let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if magic != REBOOT_DOWNLOAD_MAGIC {
+                    return Err(StatusCode::InvalidLength);
+                }
+                crate::recovery::enter_download_mode_sync();
+            }
+            LOCAL_REG_CLEAR_CRASH => {
+                crate::recovery::clear_crash();
+                Ok(())
+            }
+            #[cfg(feature = "test-recovery")]
+            LOCAL_REG_TEST_PANIC => {
+                panic!("recovery test panic");
+            }
+            #[cfg(feature = "test-recovery")]
+            LOCAL_REG_TEST_WDT_STALL => {
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+            _ => self.local.write(reg, bytes),
+        }
     }
 
     fn write(&mut self, bus: u8, node: u8, reg: u16, bytes: &[u8]) -> Result<(), StatusCode> {
