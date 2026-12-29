@@ -7,6 +7,8 @@
 // On the host, `saver` is compiled only for unit tests (the Android runner is
 // target-gated); on Android it is part of the application.
 #[cfg(any(target_os = "android", test))]
+mod ble_bridge;
+#[cfg(any(target_os = "android", test))]
 mod saver;
 
 #[cfg(any(target_os = "android", test))]
@@ -49,9 +51,11 @@ struct AndroidWrapper {
 #[cfg(target_os = "android")]
 impl AndroidWrapper {
     fn new(base_dir: Option<std::path::PathBuf>) -> Self {
-        Self {
-            inner: rk_ui::RockyStudioApp::new(Box::new(AndroidSaver::new(base_dir))),
-        }
+        let mut inner = rk_ui::RockyStudioApp::new(Box::new(AndroidSaver::new(base_dir)));
+        let mut prov = ble_bridge::AndroidDiscoveryProvider::new();
+        rk_link::DiscoveryProvider::start_scan(&mut prov);
+        inner.set_discovery_provider(Box::new(prov));
+        Self { inner }
     }
 }
 
@@ -62,11 +66,24 @@ impl eframe::App for AndroidWrapper {
         // Android status bar. Styled to match the Daylight paper-white top bar.
         // TODO: use winit safe-area when available
         // (https://github.com/rust-windowing/winit/issues/3910).
+        let bar_fill = if self.inner.resolved_dark_mode {
+            egui::Color32::from_rgb(0x0E, 0x15, 0x20)
+        } else {
+            egui::Color32::WHITE
+        };
         egui::Panel::top("status_bar_space")
             .exact_size(32.0)
             .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::WHITE)
+                    .fill(bar_fill)
+                    .stroke(egui::Stroke::NONE),
+            )
+            .show(ui, |_ui| {});
+        egui::Panel::bottom("nav_bar_space")
+            .exact_size(24.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(bar_fill)
                     .stroke(egui::Stroke::NONE),
             )
             .show(ui, |_ui| {});

@@ -102,6 +102,46 @@ pub trait McpHost {
     fn connect(&mut self, kind: TransportKind) -> Result<String, String>;
     fn disconnect(&mut self);
 
+    /// Connects to a Wi-Fi UDP endpoint (`<ip>:7777`) in safe Teach mode.
+    fn connect_wifi_udp(&mut self, addr: &str) -> Result<String, String> {
+        Err(format!("Wi-Fi UDP transport ({addr}) is not available on this host."))
+    }
+
+    /// Returns nearby discovered robots (`BLE` / `Wi-Fi` / `USB`) and current pairing state.
+    fn list_devices(&self) -> serde_json::Value {
+        serde_json::json!({
+            "devices": [],
+            "scanning": false,
+            "pair_state": "idle",
+        })
+    }
+
+    /// Sends a Wi-Fi provisioning request (`auto` / `ap` / `sta` / `off`) using the
+    /// shared `rk_fw_core::ble_prov` contract. Returns explicit async state
+    /// (`"pairing"` | `"ready"` | `"failed"`).
+    fn wifi_provision(
+        &mut self,
+        mode: &str,
+        _ssid: Option<&str>,
+        _password: Option<&str>,
+        _channel: Option<u8>,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("BLE/Wi-Fi provisioning (mode={mode}) is not available on this host."))
+    }
+
+    /// Returns current Wi-Fi provisioning status & endpoint metadata.
+    fn wifi_status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mode": "unknown",
+            "state": "idle",
+            "ctrl_port": 7777,
+            "pt_port": 7779,
+            "service_uuid": "524b5333-0001-4d43-5501-524f434b5900",
+            "status_char_uuid": "524b5333-0002-4d43-5501-524f434b5900",
+            "cmd_char_uuid": "524b5333-0003-4d43-5501-524f434b5900",
+        })
+    }
+
     fn load_bundle(&mut self, bundle: AssetBundle) -> Result<String, String>;
     fn sync_mcu_model(&mut self) -> Result<String, String>;
 

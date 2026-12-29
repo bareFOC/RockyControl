@@ -5,7 +5,7 @@
 //! in Clean Pilot View (zero intermediate connected-dashboard detour).
 
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
-use rk_link::TransportKind;
+use rk_link::{DiscoveredDevice, LinkMedium, PairState, TransportKind, WifiHint};
 use rk_model::AssetBundle;
 use rk_proto::{ControlMode, FaultFlags, estimator_valid};
 use rk_viewport::{CameraPreset, ViewportOptions};
@@ -170,72 +170,554 @@ impl RockyStudioApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Select your controller transport to open directly into the unified Control workspace in safe Teach mode.",
+                        "Pick a nearby robot to connect automatically in safe Teach mode, or launch the local simulator.",
                     )
                     .size(13.5)
                     .color(theme::ink_secondary()),
                 );
 
-                ui.add_space(18.0);
-                theme::section_heading(ui, "Controller Link");
+                ui.add_space(16.0);
+
+                // 1. Header row: Nearby Robots + animated scan dot + Rescan/Stop pill
+                let scanning = self.discovery.is_scanning();
+                ui.horizontal(|ui| {
+                    theme::section_heading(ui, "Nearby Robots");
+                    if scanning {
+                        ui.add_space(6.0);
+                        let t = ui.input(|i| i.time);
+                        let pulse = (0.45 + 0.55 * (t * 4.5).sin().abs()) as f32;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            4.0,
+                            theme::accent_primary().gamma_multiply(pulse),
+                        );
+                        ui.label(
+                            RichText::new("Scanning…")
+                                .size(12.0)
+                                .color(theme::accent_primary()),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let scan_label = if scanning { "Stop" } else { "Rescan" };
+                        let scan_btn = egui::Button::new(
+                            RichText::new(scan_label)
+                                .strong()
+                                .size(12.5)
+                                .color(if scanning {
+                                    theme::ink_secondary()
+                                } else {
+                                    theme::accent_primary()
+                                }),
+                        )
+                        .fill(if scanning {
+                            theme::bg_canvas()
+                        } else {
+                            theme::accent_primary_soft()
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if scanning {
+                                theme::border_strong()
+                            } else {
+                                theme::accent_primary()
+                            },
+                        ))
+                        .min_size(Vec2::new(76.0, 32.0))
+                        .corner_radius(CornerRadius::same(16));
+                        if ui.add(scan_btn).clicked() {
+                            if scanning {
+                                self.discovery.stop_scan();
+                                self.scan_started_at_sec = None;
+                            } else {
+                                self.scan_started_at_sec = Some(ui.input(|i| i.time));
+                                self.discovery.start_scan();
+                            }
+                        }
+                    });
+                });
                 ui.add_space(8.0);
 
+                // 2. Conditional permission / Bluetooth-off banner
+                if let Some(hint) = self.discovery.permission_hint() {
+                    egui::Frame::new()
+                        .fill(theme::accent_drive_soft())
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .stroke(Stroke::new(1.0, theme::accent_drive()))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(hint)
+                                        .size(12.5)
+                                        .color(theme::ink_primary()),
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // 3. Inline Pairing Progress Strip (when active)
+                let pair_state = self.discovery.pair_state().clone();
+                if pair_state.is_active_strip() {
+                    self.render_pair_progress_strip(ui, &pair_state);
+                    ui.add_space(10.0);
+                }
+
+                // 4. Discovered Device Rows (or Empty State)
+                let devices: Vec<DiscoveredDevice> = self.discovery.devices().to_vec();
+                let now_sec = ui.input(|i| i.time);
+                let scan_elapsed = self
+                    .scan_started_at_sec
+                    .map(|s| (now_sec - s).max(0.0))
+                    .unwrap_or(0.0);
+
+                if devices.is_empty() {
+                    self.render_empty_discovery_state(ui, scanning, scan_elapsed);
+                } else {
+                    let mut pair_req: Option<DiscoveredDevice> = None;
+                    for dev in &devices {
+                        if self.render_discovered_device_row(ui, dev, pair_state.is_busy()) {
+                            pair_req = Some(dev.clone());
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(dev) = pair_req {
+                        match dev.medium {
+                            LinkMedium::Ble => {
+                                let ssid = (!self.sta_ssid_input.trim().is_empty())
+                                    .then_some(self.sta_ssid_input.trim());
+                                let pass = (!self.sta_pass_input.is_empty())
+                                    .then_some(self.sta_pass_input.as_str());
+                                self.discovery.request_pair(
+                                    &dev.id,
+                                    self.wifi_hint,
+                                    ssid,
+                                    pass,
+                                );
+                            }
+                            LinkMedium::WifiUdp => {
+                                if let Some(addr) = dev.udp_addr() {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        self.connect_udp_endpoint(&addr, TransportKind::WifiUdp);
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        let _ = addr;
+                                    }
+                                }
+                            }
+                            LinkMedium::UsbNetUdp => {
+                                let addr = dev
+                                    .udp_addr()
+                                    .unwrap_or_else(|| "10.42.0.2:7777".to_string());
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    self.connect_udp_endpoint(
+                                        &addr,
+                                        TransportKind::UsbNetworkingUdp,
+                                    );
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let _ = addr;
+                                }
+                            }
+                            LinkMedium::UsbSerial => {
+                                self.selected_transport_ui = TransportKind::UsbSerialStage2;
+                                self.connect_active_transport();
+                            }
+                        }
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // 5. Always-visible Sim Twin fallback row
+                theme::section_heading(ui, "Offline / Simulator");
+                ui.add_space(6.0);
                 self.transport_option_row(
                     ui,
                     TransportKind::SimKernel,
                     "Simulated Rocky (MCU Twin)",
-                    "Runs the exact no_std RP2350 walk & balance kernel locally at 200 Hz.",
+                    "Runs the exact no_std walk & balance kernel locally at 200 Hz.",
                     true,
                 );
                 ui.add_space(8.0);
-
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-                let udp_avail = true;
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-                let udp_avail = false;
-                self.transport_option_row(
-                    ui,
-                    TransportKind::UsbNetworkingUdp,
-                    "RP2350 USB-Net UDP (10.42.0.2:7777)",
-                    if udp_avail {
-                        "Direct wired Ethernet-over-USB link to physical RP2350 humanoid firmware."
+                let sim_btn = egui::Button::new(
+                    RichText::new(if self.connected {
+                        "Reconnect & Open Control"
                     } else {
-                        "Available on Desktop builds for wired RP2350 hardware."
-                    },
-                    udp_avail,
-                );
-                ui.add_space(8.0);
-
-                self.transport_option_row(
-                    ui,
-                    TransportKind::UsbSerialStage2,
-                    "RP2350 USB Serial",
-                    "Hardware serial bridge (Stage 2 bring-up — use Sim Twin or UDP now).",
-                    false,
-                );
-
-                ui.add_space(20.0);
-
-                let cta_label = if self.connected {
-                    "Reconnect & Open Control"
-                } else {
-                    "Connect to Robot"
-                };
-                let connect_btn = egui::Button::new(
-                    RichText::new(cta_label)
-                        .strong()
-                        .size(15.5)
-                        .color(Color32::WHITE),
+                        "Launch Sim Twin"
+                    })
+                    .strong()
+                    .size(14.0)
+                    .color(Color32::WHITE),
                 )
                 .fill(theme::accent_primary())
                 .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
-                .min_size(Vec2::new(ui.available_width(), 50.0))
+                .min_size(Vec2::new(ui.available_width(), 44.0))
                 .corner_radius(CornerRadius::same(10));
-
-                if ui.add(connect_btn).clicked() {
+                if ui.add(sim_btn).clicked() {
+                    self.selected_transport_ui = TransportKind::SimKernel;
                     self.connect_active_transport();
                 }
+
+                ui.add_space(12.0);
+
+                // 6. Collapsed Manual IP / Settings disclosure
+                let toggle_text = if self.manual_settings_open {
+                    "Hide Manual IP / Settings"
+                } else {
+                    "Manual IP / Settings"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(toggle_text)
+                                .size(12.5)
+                                .color(theme::ink_secondary()),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.manual_settings_open = !self.manual_settings_open;
+                }
+
+                if self.manual_settings_open {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(theme::bg_canvas())
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .stroke(Stroke::new(1.0, theme::border_hairline()))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Wi-Fi Pairing Mode")
+                                    .size(12.0)
+                                    .color(theme::ink_secondary()),
+                            );
+                            ui.horizontal(|ui| {
+                                for hint in [WifiHint::Auto, WifiHint::Ap, WifiHint::Sta] {
+                                    ui.selectable_value(&mut self.wifi_hint, hint, hint.label());
+                                }
+                            });
+                            if self.wifi_hint == WifiHint::Sta {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("SSID:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.sta_ssid_input)
+                                            .hint_text("Router SSID")
+                                            .desired_width(150.0),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Pass:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.sta_pass_input)
+                                            .password(true)
+                                            .hint_text("WPA2 password")
+                                            .desired_width(150.0),
+                                    );
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Direct UDP Endpoint (ip:port)")
+                                    .size(12.0)
+                                    .color(theme::ink_secondary()),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.manual_udp_endpoint)
+                                        .hint_text("192.168.4.1:7777")
+                                        .desired_width((ui.available_width() - 108.0).max(120.0)),
+                                );
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let udp_enabled = true;
+                                #[cfg(target_arch = "wasm32")]
+                                let udp_enabled = false;
+                                if ui
+                                    .add_enabled(
+                                        udp_enabled,
+                                        egui::Button::new("Connect UDP").min_size(Vec2::new(96.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let ep = self.manual_udp_endpoint.trim().to_string();
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        let kind = if ep.starts_with("10.42.") {
+                                            TransportKind::UsbNetworkingUdp
+                                        } else {
+                                            TransportKind::WifiUdp
+                                        };
+                                        let _ = self.connect_udp_endpoint(&ep, kind);
+                                    }
+                                }
+                            });
+                        });
+                }
             });
+    }
+
+    fn render_pair_progress_strip(&mut self, ui: &mut egui::Ui, state: &PairState) {
+        let is_failed = matches!(state, PairState::Failed { .. });
+        let fill = if is_failed {
+            theme::accent_danger_soft()
+        } else {
+            theme::accent_primary_soft()
+        };
+        let border = if is_failed {
+            theme::accent_danger()
+        } else {
+            theme::accent_primary()
+        };
+        let step_idx = match state {
+            PairState::PairingBle { .. } => 1,
+            PairState::NegotiatingWifi { .. } | PairState::JoiningHotspot { .. } => 2,
+            PairState::Ready { .. } => 3,
+            _ => 0,
+        };
+
+        egui::Frame::new()
+            .fill(fill)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.2, border))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        match state {
+                            PairState::Failed {
+                                reason,
+                                fallback_hint,
+                            } => {
+                                ui.label(
+                                    RichText::new(format!("Pairing failed: {reason}"))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(theme::accent_danger_ink()),
+                                );
+                                if let Some(hint) = fallback_hint {
+                                    ui.label(
+                                        RichText::new(hint)
+                                            .size(12.0)
+                                            .color(theme::ink_secondary()),
+                                    );
+                                }
+                            }
+                            PairState::Ready {
+                                device_name,
+                                addr,
+                                mode,
+                            } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Ready · {device_name} ({mode}) → {addr}"
+                                    ))
+                                    .strong()
+                                    .size(13.0)
+                                    .color(theme::ink_primary()),
+                                );
+                            }
+                            _ => {
+                                let render_step = |ui: &mut egui::Ui, idx: u8, text: &str| {
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let col = if step_idx > idx {
+                                        theme::accent_nominal()
+                                    } else if step_idx == idx {
+                                        theme::accent_primary()
+                                    } else {
+                                        theme::border_strong()
+                                    };
+                                    if step_idx >= idx {
+                                        ui.painter().circle_filled(dot_rect.center(), 4.0, col);
+                                    } else {
+                                        ui.painter().circle_stroke(
+                                            dot_rect.center(),
+                                            3.5,
+                                            Stroke::new(1.2, col),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(text)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(if step_idx >= idx {
+                                                theme::ink_primary()
+                                            } else {
+                                                theme::ink_muted()
+                                            }),
+                                    );
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    render_step(ui, 1, "Bluetooth");
+                                    ui.add_space(6.0);
+                                    render_step(ui, 2, "Wi-Fi (STA/AP)");
+                                    ui.add_space(6.0);
+                                    render_step(ui, 3, "UDP :7777");
+                                });
+                            }
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn_text = if is_failed { "Dismiss" } else { "Cancel" };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(btn_text).size(12.0))
+                                    .min_size(Vec2::new(68.0, 28.0))
+                                    .corner_radius(CornerRadius::same(14)),
+                            )
+                            .clicked()
+                        {
+                            self.discovery.cancel_pair();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_empty_discovery_state(
+        &mut self,
+        ui: &mut egui::Ui,
+        scanning: bool,
+        scan_elapsed_sec: f64,
+    ) {
+        let msg = if scanning && scan_elapsed_sec < 8.0 {
+            "Looking for nearby Rocky robots over BLE & USB…"
+        } else {
+            "No robots found yet. Power on your robot and keep it within 2 m."
+        };
+        egui::Frame::new()
+            .fill(theme::bg_canvas())
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 16))
+            .stroke(Stroke::new(1.0, theme::border_hairline()))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(msg).size(13.0).color(theme::ink_secondary()));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Rescan").clicked() {
+                            self.scan_started_at_sec = Some(ui.input(|i| i.time));
+                            self.discovery.start_scan();
+                        }
+                        if ui.button("Try Sim Twin").clicked() {
+                            self.selected_transport_ui = TransportKind::SimKernel;
+                            self.connect_active_transport();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_discovered_device_row(
+        &self,
+        ui: &mut egui::Ui,
+        dev: &DiscoveredDevice,
+        busy: bool,
+    ) -> bool {
+        let mut clicked = false;
+        egui::Frame::new()
+            .fill(theme::bg_panel())
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .stroke(Stroke::new(1.0, theme::border_hairline()))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // Chip badge
+                    egui::Frame::new()
+                        .fill(theme::accent_primary_soft())
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(dev.board.badge_label())
+                                    .strong()
+                                    .size(11.0)
+                                    .color(theme::accent_primary()),
+                            );
+                        });
+                    ui.add_space(6.0);
+
+                    // Name + transport pill
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&dev.name)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::ink_primary()),
+                            );
+                            ui.label(
+                                RichText::new(dev.medium.pill_label())
+                                    .size(11.0)
+                                    .color(theme::ink_muted()),
+                            );
+                        });
+                        if let Some(addr) = dev.udp_addr() {
+                            ui.label(
+                                RichText::new(addr)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::ink_secondary()),
+                            );
+                        }
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Connect")
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme::accent_primary())
+                        .min_size(Vec2::new(78.0, 34.0))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add_enabled(!busy, btn).clicked() {
+                            clicked = true;
+                        }
+
+                        // 4-bar RSSI strength meter
+                        ui.add_space(8.0);
+                        let bars = dev.rssi_bars();
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(22.0, 16.0), egui::Sense::hover());
+                        for i in 0..4u8 {
+                            let h = 4.0 + (i as f32) * 3.5;
+                            let x = rect.left() + (i as f32) * 5.5;
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(x, rect.bottom() - h),
+                                egui::pos2(x + 3.5, rect.bottom()),
+                            );
+                            let col = if i < bars {
+                                theme::accent_primary()
+                            } else {
+                                theme::border_strong()
+                            };
+                            ui.painter().rect_filled(bar, 1.0, col);
+                        }
+                    });
+                });
+            });
+        clicked
     }
 
     fn transport_option_row(

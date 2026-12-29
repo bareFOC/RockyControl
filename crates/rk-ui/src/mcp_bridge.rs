@@ -546,6 +546,66 @@ impl McpHost for RockyStudioApp {
         }
     }
 
+    fn connect_wifi_udp(&mut self, addr: &str) -> Result<String, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.manual_udp_endpoint = addr.to_string();
+            if self.connect_udp_endpoint(addr, TransportKind::WifiUdp) {
+                Ok(self.model.status_message.clone())
+            } else {
+                Err(self.model.status_message.clone())
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(format!("Wi-Fi UDP ({addr}) is not available on WASM."))
+        }
+    }
+
+    fn list_devices(&self) -> serde_json::Value {
+        let devices: Vec<serde_json::Value> = self
+            .discovery
+            .devices()
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "board": d.board.badge_label(),
+                    "medium": d.medium.pill_label(),
+                    "rssi_dbm": d.rssi_dbm,
+                    "ipv4": d.udp_addr(),
+                    "ctrl_port": d.ctrl_port,
+                    "remembered": d.remembered,
+                })
+            })
+            .collect();
+        let pair_state = match self.discovery.pair_state() {
+            rk_link::PairState::Idle => serde_json::json!({"state": "idle"}),
+            rk_link::PairState::Scanning => serde_json::json!({"state": "scanning"}),
+            rk_link::PairState::PairingBle { device_name } => {
+                serde_json::json!({"state": "pairing", "step": "ble", "device_name": device_name})
+            }
+            rk_link::PairState::NegotiatingWifi { device_name, mode } => {
+                serde_json::json!({"state": "pairing", "step": "wifi", "device_name": device_name, "mode": mode.label()})
+            }
+            rk_link::PairState::JoiningHotspot { ssid } => {
+                serde_json::json!({"state": "pairing", "step": "hotspot", "ssid": ssid})
+            }
+            rk_link::PairState::Ready { device_name, addr, mode } => {
+                serde_json::json!({"state": "ready", "device_name": device_name, "addr": addr, "mode": mode})
+            }
+            rk_link::PairState::Failed { reason, fallback_hint } => {
+                serde_json::json!({"state": "failed", "reason": reason, "fallback_hint": fallback_hint})
+            }
+        };
+        serde_json::json!({
+            "devices": devices,
+            "scanning": self.discovery.is_scanning(),
+            "pair_state": pair_state,
+        })
+    }
+
     fn disconnect(&mut self) {
         self.mcp.mcp_walk_override = None;
         self.disconnect_transport();

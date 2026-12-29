@@ -15,7 +15,10 @@ pub const CAMERA_PRESETS: &[&str] = &[
 ];
 
 /// Available transport backend identifiers for `robot_connect`.
-pub const TRANSPORT_KINDS: &[&str] = &["sim", "usb_udp", "usb_serial"];
+pub const TRANSPORT_KINDS: &[&str] = &["sim", "usb_udp", "usb_serial", "wifi_udp"];
+
+/// Available Wi-Fi provisioning modes for `robot_wifi_provision`.
+pub const WIFI_PROV_MODES: &[&str] = &["auto", "ap", "sta", "off"];
 
 /// Committed deterministic experiment fixtures exposed through
 /// `experiment_list`/`experiment_run_named`. The JSON bodies are embedded from
@@ -70,14 +73,44 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "robot_connect",
             "Connect to Robot",
-            "Connects Rocky Studio to the simulated MCU twin or wired RP2350 transport in safe Teach mode.",
+            "Connects Rocky Studio to the simulated MCU twin, wired USB transport, or Wi-Fi UDP transport in safe Teach mode.",
             object(
                 json!({
-                    "transport": enum_str("Transport backend: sim (default), usb_udp, or usb_serial", TRANSPORT_KINDS)
+                    "transport": enum_str("Transport backend: sim (default), usb_udp, usb_serial, or wifi_udp", TRANSPORT_KINDS),
+                    "addr": string("Optional host:port endpoint for wifi_udp (default 192.168.4.1:7777)")
                 }),
                 &[],
             ),
             Effect::Edits,
+        ),
+        tool(
+            "robot_list_devices",
+            "List Nearby Robots",
+            "Returns nearby discovered robots (BLE, Wi-Fi UDP, USB-Net, USB serial) with board kind, RSSI, IPv4 address, remembered flag, and current pairing state.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "robot_wifi_provision",
+            "Provision Robot Wi-Fi",
+            "Selects Wi-Fi mode (auto, ap, sta, or off) and optional SSID/password/channel using the shared rk_fw_core::ble_prov contract. Returns explicit async state: pairing | ready | failed.",
+            object(
+                json!({
+                    "mode": enum_str("Wi-Fi provisioning mode: auto, ap, sta, or off", WIFI_PROV_MODES),
+                    "ssid": string("Target Wi-Fi SSID (STA router or AP hotspot name)"),
+                    "password": string("WPA2-PSK password (8..=64 chars; empty for open)"),
+                    "channel": integer("AP Wi-Fi channel 1..=13 (default 6)")
+                }),
+                &["mode"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "robot_wifi_status",
+            "Robot Wi-Fi Status",
+            "Returns current Wi-Fi provisioning mode, state, endpoint address, and BLE GATT UUIDs.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
         ),
         tool(
             "robot_disconnect",

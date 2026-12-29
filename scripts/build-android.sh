@@ -175,6 +175,37 @@ APK_PATH="$(find_apk)" || die "build finished but no .apk was found under $TARGE
 [[ -f "$APK_PATH" ]] || die "APK path is not a file: $APK_PATH"
 echo "[android] APK: $APK_PATH"
 
+# ---- Compile & inject RockyBleBridge.java (classes.dex) -------------------
+JAVA_SRC_DIR="$REPO_ROOT/apps/rk-android/java"
+if [[ -d "$JAVA_SRC_DIR" ]]; then
+  echo "[android] Compiling RockyBleBridge.java -> classes.dex..."
+  DEX_WORK="$(mktemp -d)"
+  trap 'rm -rf "$DEX_WORK"' EXIT
+  mkdir -p "$DEX_WORK/classes"
+  ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+  BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n1)"
+  [[ -n "$BUILD_TOOLS" ]] || die "no build-tools directory found under $ANDROID_HOME/build-tools"
+
+  mapfile -t JAVA_FILES < <(find "$JAVA_SRC_DIR" -name '*.java')
+  javac --release 11 -cp "$ANDROID_JAR" -d "$DEX_WORK/classes" "${JAVA_FILES[@]}"
+  mapfile -t CLASS_FILES < <(find "$DEX_WORK/classes" -name '*.class')
+  "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_WORK" "${CLASS_FILES[@]}"
+
+  cp "$APK_PATH" "$DEX_WORK/unsigned.apk"
+  (cd "$DEX_WORK" && zip -q -u unsigned.apk classes.dex)
+  "$BUILD_TOOLS/zipalign" -f -p 4 "$DEX_WORK/unsigned.apk" "$DEX_WORK/aligned.apk"
+
+  KEYSTORE="${CARGO_APK_RELEASE_KEYSTORE:-${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore}"
+  KEYPASS="${CARGO_APK_RELEASE_KEYSTORE_PASSWORD:-android}"
+  "$BUILD_TOOLS/apksigner" sign \
+    --ks "$KEYSTORE" \
+    --ks-pass "pass:$KEYPASS" \
+    --key-pass "pass:$KEYPASS" \
+    --out "$APK_PATH" \
+    "$DEX_WORK/aligned.apk"
+  echo "[android] Injected classes.dex and re-signed: $APK_PATH"
+fi
+
 # ---- Optional install -----------------------------------------------------
 if [[ "$INSTALL" -eq 1 ]]; then
   if [[ -x "$ANDROID_HOME/platform-tools/adb" ]]; then
@@ -184,6 +215,6 @@ if [[ "$INSTALL" -eq 1 ]]; then
   fi
   command -v "$ADB" >/dev/null 2>&1 || [[ -x "$ADB" ]] || die "adb not found; install platform-tools"
   echo "[android] Installing $APK_PATH with adb..."
-  "$ADB" install -r "$APK_PATH"
+  "$ADB" install -r --no-streaming "$APK_PATH"
   echo "[android] Installed."
 fi

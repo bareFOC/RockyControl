@@ -2883,7 +2883,10 @@ dependencies = [
  "eframe",
  "egui",
  "glow",
+ "jni",
  "log",
+ "ndk-context",
+ "rk-link",
  "rk-ui",
  "winit",
 ]

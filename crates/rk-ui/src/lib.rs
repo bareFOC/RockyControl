@@ -30,7 +30,10 @@ use egui::{Color32, CornerRadius, Key, RichText, Stroke, Vec2};
 pub use mcp_bridge::McpUiState;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub use mcp_bridge::NativeMcpListenerStatus;
-use rk_link::{RobotTransport, SimTransport, TransportKind};
+use rk_link::{
+    DiscoveryProvider, NullDiscoveryProvider, PairState, RobotTransport, SimTransport,
+    TransportKind, WifiHint,
+};
 use rk_model::{AssetBundle, StudioModel};
 use rk_fw_core::replay::ReplayVerification;
 use rk_proto::{
@@ -307,6 +310,16 @@ pub struct RockyStudioApp {
     pub show_cog_overlay: bool,
     pub(crate) saver: Box<dyn PlatformSaver>,
     pub(crate) selected_transport_ui: TransportKind,
+    /// Platform-agnostic BLE / Wi-Fi / USB discovery provider polled once per frame.
+    pub(crate) discovery: Box<dyn DiscoveryProvider>,
+    pub(crate) manual_udp_endpoint: String,
+    pub(crate) manual_settings_open: bool,
+    pub(crate) wifi_hint: WifiHint,
+    pub(crate) sta_ssid_input: String,
+    pub(crate) sta_pass_input: String,
+    pub(crate) scan_started_at_sec: Option<f64>,
+    pub(crate) discovery_auto_connected_addr: Option<String>,
+    pub(crate) discovery_now_ms: u64,
     pub mcp: McpUiState,
     /// Native-only consumer half of the HTTP→egui MCP bridge (desktop only).
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -414,6 +427,18 @@ impl RockyStudioApp {
             show_cog_overlay: true,
             saver,
             selected_transport_ui: TransportKind::SimKernel,
+            discovery: Box::new(NullDiscoveryProvider::default()),
+            #[cfg(target_os = "android")]
+            manual_udp_endpoint: "192.168.4.1:7777".to_string(),
+            #[cfg(not(target_os = "android"))]
+            manual_udp_endpoint: "10.42.0.2:7777".to_string(),
+            manual_settings_open: false,
+            wifi_hint: WifiHint::Auto,
+            sta_ssid_input: String::new(),
+            sta_pass_input: String::new(),
+            scan_started_at_sec: None,
+            discovery_auto_connected_addr: None,
+            discovery_now_ms: 0,
             mcp: McpUiState::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             mcp_bridge_rx: None,
@@ -430,6 +455,88 @@ impl RockyStudioApp {
             last_safety_signature: (false, FaultFlags::empty()),
             train: TrainUiState::default(),
             skills_ui: skills_panel::SkillsUiState::default(),
+        }
+    }
+
+    /// Replaces the platform discovery provider (Android BLE bridge, Desktop `btleplug`, or mock).
+    pub fn set_discovery_provider(&mut self, provider: Box<dyn DiscoveryProvider>) {
+        self.discovery = provider;
+        self.discovery_auto_connected_addr = None;
+    }
+
+    /// Connects directly to a UDP endpoint (`ip:port`) using the requested [`TransportKind`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect_udp_endpoint(&mut self, endpoint: &str, kind: TransportKind) -> bool {
+        self.clear_fall_recovery_state();
+        self.model.set_authority_mode(ControlMode::Teach);
+        self.model.walk_cmd.walk_enabled = false;
+        self.model.walk_cmd.vx = 0.0;
+        self.model.walk_cmd.vy = 0.0;
+        self.model.walk_cmd.yaw_rate = 0.0;
+        self.model.walk_cmd.height_offset = 0.0;
+        self.pad_vx = 0.0;
+        self.pad_vy = 0.0;
+        self.pad_yaw = 0.0;
+        self.pad_height = 0.0;
+        self.selected_transport_ui = kind;
+
+        match rk_link::UdpTransport::connect_with_kind(endpoint, kind) {
+            Ok(udp) => {
+                self.transport = Box::new(udp);
+                self.connected = true;
+                self.query_mcu_model_info();
+                self.viewport.reset_cog_filter();
+                self.viewport
+                    .apply_preset_for_rig(rk_viewport::CameraPreset::Back, &self.model.rig);
+                self.viewport
+                    .orbit
+                    .apply_preset(rk_viewport::CameraPreset::Back);
+                self.active_screen = AppScreen::Control;
+                self.active_tool = None;
+                self.model.status_message =
+                    format!("Connected UDP -> {endpoint} (Teach mode).");
+                true
+            }
+            Err(err) => {
+                self.connected = false;
+                self.model.status_message = format!("UDP bind failed ({endpoint}): {err}");
+                false
+            }
+        }
+    }
+
+    fn poll_discovery(&mut self, ctx: &egui::Context) {
+        let now_sec = ctx.input(|i| i.time);
+        self.discovery_now_ms = (now_sec.max(0.0) * 1000.0) as u64;
+        self.discovery.poll(self.discovery_now_ms);
+        if self.discovery.is_scanning() {
+            if self.scan_started_at_sec.is_none() {
+                self.scan_started_at_sec = Some(now_sec);
+            }
+            // Keep UI repainting smoothly for scan spinner / RSSI updates.
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else if matches!(self.discovery.pair_state(), PairState::Idle | PairState::Failed { .. }) {
+            self.scan_started_at_sec = None;
+        }
+        if self.discovery.pair_state().is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        let ready_addr = match self.discovery.pair_state() {
+            PairState::Ready { addr, .. } => Some(addr.clone()),
+            _ => {
+                self.discovery_auto_connected_addr = None;
+                None
+            }
+        };
+        if let Some(addr) = ready_addr
+            && self.discovery_auto_connected_addr.as_deref() != Some(addr.as_str())
+        {
+            self.discovery_auto_connected_addr = Some(addr.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.connect_udp_endpoint(&addr, TransportKind::WifiUdp);
+            }
         }
     }
 
@@ -495,32 +602,20 @@ impl RockyStudioApp {
                     "Connected to Simulated Rocky MCU Twin in safe Teach mode.".to_string()
                 };
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-            TransportKind::UsbNetworkingUdp => {
-                match rk_link::UdpTransport::connect("10.42.0.2:7777") {
-                    Ok(udp) => {
-                        self.transport = Box::new(udp);
-                        self.connected = true;
-                        self.query_mcu_model_info();
-                        self.viewport.reset_cog_filter();
-                        self.viewport.apply_preset_for_rig(
-                            rk_viewport::CameraPreset::Back,
-                            &self.model.rig,
-                        );
-                        self.viewport
-                            .orbit
-                            .apply_preset(rk_viewport::CameraPreset::Back);
-                        self.active_screen = AppScreen::Control;
-                        self.active_tool = None;
-                        self.model.status_message =
-                            "Connected RP2350 USB-Net UDP -> 10.42.0.2:7777 (Teach mode)."
-                                .to_string();
-                    }
-                    Err(err) => {
-                        self.connected = false;
-                        self.model.status_message = format!("USB-Net UDP bind failed: {err}");
-                    }
-                }
+            #[cfg(not(target_arch = "wasm32"))]
+            TransportKind::UsbNetworkingUdp | TransportKind::WifiUdp => {
+                let kind = self.selected_transport_ui;
+                let endpoint = self.manual_udp_endpoint.trim().to_string();
+                let fallback = match kind {
+                    TransportKind::WifiUdp => "192.168.4.1:7777",
+                    _ => "10.42.0.2:7777",
+                };
+                let target = if endpoint.is_empty() {
+                    fallback.to_string()
+                } else {
+                    endpoint
+                };
+                let _ = self.connect_udp_endpoint(&target, kind);
             }
             _ => {
                 self.connected = false;
@@ -869,6 +964,9 @@ impl RockyStudioApp {
             self.mcp.on_estop_disarm();
             self.model.trigger_estop();
         }
+
+        // 1b. Non-blocking Nearby Robots discovery & BLE -> Wi-Fi pairing poll
+        self.poll_discovery(&ctx);
 
         // 2. Handle drag-and-drop URDF / .zip bundles directly onto the window
         #[cfg(not(target_arch = "wasm32"))]

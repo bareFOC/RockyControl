@@ -164,6 +164,16 @@ impl McpHost for HeadlessHost {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn connect_wifi_udp(&mut self, addr: &str) -> Result<String, String> {
+        let udp = rk_link::UdpTransport::connect(addr)
+            .map_err(|e| format!("Wi-Fi UDP connect to '{addr}' failed: {e}"))?;
+        self.transport = Box::new(udp);
+        self.connected = true;
+        self.screen = "control";
+        Ok(format!("Connected Wi-Fi UDP -> {addr} (Teach mode)."))
+    }
+
     fn disconnect(&mut self) {
         self.model.set_authority_mode(ControlMode::Teach);
         self.model.walk_cmd.walk_enabled = false;

@@ -51,6 +51,10 @@ pub mod skill_q8;
 pub mod bench_sim;
 #[cfg(feature = "usb-cdc")]
 pub mod usb_cdc;
+#[cfg(feature = "wireless")]
+pub mod wifi_net;
+#[cfg(feature = "wireless")]
+pub mod ble_prov;
 #[cfg(feature = "i2c-servo-bus")]
 pub mod i3c_servo;
 #[cfg(feature = "i2c-servo-bus")]
@@ -65,6 +69,9 @@ compile_error!("`passthrough` requires `i2c-servo-bus` on ESP32-S3.");
 async fn main(spawner: Spawner) {
     // Check RTC crash-loop guard before touching I2C or USB-OTG.
     let (reset_reason, boot_failures) = recovery::on_boot();
+    #[cfg(feature = "wireless")]
+    esp_alloc::heap_allocator!(size: 160 * 1024);
+    #[cfg(not(feature = "wireless"))]
     esp_alloc::heap_allocator!(size: 96 * 1024);
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -131,11 +138,23 @@ async fn main(spawner: Spawner) {
         usb_cdc::spawn_usb_cdc(&spawner, driver);
     }
 
-    // Arm hardware watchdog (TIMG0 MWDT Stage0 -> ResetSystem after 250 ms).
+    // Optional BLE provisioning -> Wi-Fi AP/STA (UDP :7777 control, :7779 passthrough).
+    #[cfg(feature = "wireless")]
+    {
+        wifi_net::spawn_wifi(&spawner, peripherals.WIFI);
+        ble_prov::spawn_ble_prov(&spawner, peripherals.BT);
+    }
+
+    // Arm hardware watchdog (TIMG0 MWDT Stage0 -> ResetSystem).
+    // Allow 2 s when `wireless` is enabled so Wi-Fi AP/STA RF calibration never trips MWDT.
+    #[cfg(feature = "wireless")]
+    let wdt_timeout_ms = 2_000;
+    #[cfg(not(feature = "wireless"))]
+    let wdt_timeout_ms = HW_WATCHDOG_TIMEOUT_MS;
     let mut wdt = timg0.wdt;
     wdt.set_timeout(
         MwdtStage::Stage0,
-        HalDuration::from_millis(HW_WATCHDOG_TIMEOUT_MS),
+        HalDuration::from_millis(wdt_timeout_ms),
     );
     wdt.set_stage_action(MwdtStage::Stage0, MwdtStageAction::ResetSystem);
     wdt.enable();

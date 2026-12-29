@@ -807,6 +807,20 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                     .get("transport")
                     .and_then(Value::as_str)
                     .unwrap_or("sim");
+                if transport_str == "wifi_udp" {
+                    let addr = args
+                        .get("addr")
+                        .and_then(Value::as_str)
+                        .unwrap_or("192.168.4.1:7777");
+                    return match self.host.connect_wifi_udp(addr) {
+                        Ok(msg) => self.ok_json(
+                            name,
+                            format!("connected (wifi_udp -> {addr})"),
+                            json!({"message": msg, "addr": addr, "status": self.status_json()}),
+                        ),
+                        Err(err) => self.err_result(name, addr, err),
+                    };
+                }
                 let kind = match transport_str {
                     "sim" => TransportKind::SimKernel,
                     "usb_udp" => TransportKind::UsbNetworkingUdp,
@@ -823,6 +837,27 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                     ),
                     Err(err) => self.err_result(name, transport_str, err),
                 }
+            }
+            "robot_list_devices" => {
+                let payload = self.host.list_devices();
+                self.ok_json(name, "list_devices", payload)
+            }
+            "robot_wifi_provision" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");
+                let ssid = args.get("ssid").and_then(Value::as_str);
+                let password = args.get("password").and_then(Value::as_str);
+                let channel = args
+                    .get("channel")
+                    .and_then(Value::as_u64)
+                    .map(|c| c.clamp(1, 13) as u8);
+                match self.host.wifi_provision(mode, ssid, password, channel) {
+                    Ok(payload) => self.ok_json(name, format!("wifi_provision ({mode})"), payload),
+                    Err(err) => self.err_result(name, mode, err),
+                }
+            }
+            "robot_wifi_status" => {
+                let st = self.host.wifi_status();
+                self.ok_json(name, "wifi_status", st)
             }
             "robot_disconnect" => {
                 self.host.disconnect();

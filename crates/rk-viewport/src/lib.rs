@@ -894,9 +894,20 @@ impl HumanoidViewport {
         // custom agent framing is explicitly active.
         if !self.orbit.custom_framing {
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
-            let (_, pivot_radius) = rig_pivot_center_and_radius(rig);
-            self.orbit
-                .fit_to_bounds(filtered_cog, pivot_radius, aspect, CAMERA_FOV_DEG);
+            let (fallback_center, pivot_radius) = rig_pivot_center_and_radius(rig);
+            // Keep XZ locked to the live CoG, but frame Y at least at the rig's geometric
+            // vertical center while standing so the head/shoulders never crop above the viewport.
+            let target_y = if opts.fall_event_active {
+                filtered_cog[1]
+            } else {
+                filtered_cog[1].max(fallback_center[1])
+            };
+            self.orbit.fit_to_bounds(
+                [filtered_cog[0], target_y, filtered_cog[2]],
+                pivot_radius,
+                aspect,
+                CAMERA_FOV_DEG,
+            );
         }
 
         // Use true-physics simulator world offset directly when available so genuine

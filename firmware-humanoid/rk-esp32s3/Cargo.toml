@@ -24,6 +24,8 @@ passthrough = ["rk-multibus/passthrough", "dep:bareboot-passthrough"]
 test-recovery = []
 # Opt-in on-device Rocky humanoid simulation & kinematics benchmark (BUS_LOCAL 0x0060..=0x007F).
 bench-sim = ["rk-fw-core/bench-plant"]
+# Opt-in BLE provisioning (trouble-host) -> Wi-Fi AP/STA (esp-radio + embassy-net UDP :7777/:7779).
+wireless = ["dep:esp-radio", "dep:trouble-host", "dep:bt-hci", "dep:embassy-net", "esp-rtos/esp-radio"]
 
 [dependencies]
 rk-proto = { path = "../../crates/rk-proto", default-features = false }
@@ -41,6 +43,9 @@ embedded-hal = "1.0"
 # Espressif ESP32-S3 HAL + esp-rtos Embassy executor (Xtensa LX7 240 MHz)
 esp-hal = { version = "1.2.3", features = ["esp32s3", "rt", "unstable"] }
 esp-rtos = { version = "0.4", features = ["embassy", "esp32s3"] }
+esp-radio = { version = "=1.0.0-beta.1", optional = true, features = ["esp32s3", "wifi", "ble", "coex", "esp-alloc", "unstable"] }
+trouble-host = { version = "=0.7.0", optional = true, default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }
+bt-hci = { version = "0.9", optional = true }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
 esp-alloc = { version = "0.11", features = ["esp32s3"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32s3", "jtag-serial"] }
@@ -48,7 +53,7 @@ esp-println = { version = "0.18", default-features = false, features = ["esp32s3
 embassy-executor = "0.10"
 embassy-time = "0.5"
 embassy-usb = "0.6"
-embassy-net = { version = "0.9", optional = true, features = ["proto-ipv4", "udp", "medium-ethernet", "auto-icmp-echo-reply"] }
+embassy-net = { version = "0.9", optional = true, features = ["proto-ipv4", "udp", "dhcpv4", "medium-ethernet", "auto-icmp-echo-reply"] }
 embassy-futures = "0.1.2"
 static_cell = "2.1"
 critical-section = "1.2"
@@ -59,3 +64,6 @@ opt-level = "s"
 debug = 2
 lto = "thin"
 panic = "abort"
+
+[profile.dev.package.esp-radio]
+opt-level = 3

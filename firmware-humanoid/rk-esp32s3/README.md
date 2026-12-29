@@ -73,6 +73,25 @@ Measured live on hardware (`--features bench-sim`, `BUS_LOCAL` `0x0060..=0x007B`
 
 - **PIE SIMD kernel (`src/skill_q8.rs`):** 128-bit `loopnez` + `ee.vld.128.ip` + `ee.vmulas.s8.accx` (16 signed `int8` MACs/cycle), ~72 KiB 16-byte-aligned internal SRAM (`.bss`), one-time boot quantize+load `163.0 ms`, max abs error vs `f32`: **`0.001989`**.
 
+## Wireless: BLE Provisioning → Wi-Fi AP / STA (`--features wireless`)
+
+Uses the shared `#![no_std]` contract in `firmware-humanoid/rk-fw-core/src/ble_prov.rs` (reusable verbatim by `rk-esp32p4` + companion ESP32-C6 over SDIO):
+- **BLE stack:** `trouble-host 0.7.0` on `esp-radio 1.0.0-beta.1` (`wifi` + `ble` + `coex`)
+- **Wi-Fi stack:** `embassy-net 0.9` exposing **UDP `:7777`** (COBS control/telemetry) and **UDP `:7779`** (BareFOC passthrough + `BUS_LOCAL` diagnostics)
+- **Live verified size & stability:** `902,400 B` (**21.86%** of 4 MB flash), concurrent USB-OTG `if00` at **209 COBS frames/s**, `max_step_us = 1,119 µs`, `2,000 ms` MWDT timeout while `wireless` is enabled so Wi-Fi RF calibration never trips WDT.
+- **Verified autonomously over ADB (Lenovo TB373FU, Android 16 / API 36):**
+  - BLE scan → `ROCKY-ESP32S3-001` (`rssi=-71`) → `requestMtu(247)` (required for `>20 B` `StartAp`/`ConnectSta` writes) → CCCD notify → `StartAp` (`CMD_WRITE: status=0`)
+  - Live `STATUS_NOTIFY` in **0.88s**: `mode=1 (Ap) state=3 (Connected) ip=192.168.4.1 ctrl=7777 pt=7779 ssid="Rocky-ESP32S3"`
+  - Tablet Wi-Fi scan confirmed live RF SoftAP beacon: `26:ec:4a:32:39:a8`, `2437 MHz` (Ch 6), `-71 dBm`, `[WPA2-PSK-CCMP-128]`
+
+| GATT Item | UUID | Access | Format |
+|---|---|---|---|
+| **Provisioning Service** | `524b5333-0001-4d43-5501-524f434b5900` | — | Advertised as `ROCKY-ESP32S3-001` |
+| **Status Characteristic** | `524b5333-0002-4d43-5501-524f434b5900` | `Read` + `Notify` | `[ver, mode, state, rssi, ip0..3, ctrl_port_le, pt_port_le, ssid_len, ssid...]` |
+| **Command Characteristic** | `524b5333-0003-4d43-5501-524f434b5900` | `Write` | `0x01` GetStatus, `0x02` StartAp, `0x03` ConnectSta, `0x04` StopWifi, `0x05 + 0xDEAD_B007` RebootDownload |
+
+*(Note: AP mode defaults to `192.168.4.1/24`. Connect via `rk_link::UdpTransport::connect("<ip>:7777")` once `Status` reports `state = 3 (Connected)`.)*
+
 ## Build & Flash
 
 ```bash

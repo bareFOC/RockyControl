@@ -1,7 +1,13 @@
 //! Layer 4 — `RobotTransport` trait & Stage 1 Sim / Stage 2 Serial backends (`rk-link`).
 
+pub mod discovery;
 pub mod skill_upload;
 
+pub use discovery::{
+    BoardKind, DEFAULT_DEVICE_STALE_MS, DiscoveredDevice, DiscoveryProvider, LinkMedium,
+    MockDiscoveryProvider, NullDiscoveryProvider, PairState, WifiHint, evict_stale_devices,
+    sort_discovered_devices,
+};
 pub use skill_upload::SkillUploadPlan;
 
 use rk_control::JointCalibration;
@@ -27,6 +33,8 @@ pub enum TransportKind {
     UsbSerialStage2,
     /// Wired USB Networking (CDC-NCM Ethernet-over-USB, UDP `10.42.0.2:7777`).
     UsbNetworkingUdp,
+    /// Wireless Wi-Fi UDP (AP `192.168.4.1:7777` or router-assigned STA IPv4).
+    WifiUdp,
 }
 
 impl TransportKind {
@@ -38,6 +46,7 @@ impl TransportKind {
             Self::SimKernel => "Sim (Copper-rs)",
             Self::UsbSerialStage2 => "USB CDC-ACM (Wired)",
             Self::UsbNetworkingUdp => "USB Net UDP 10.42.0.2:7777",
+            Self::WifiUdp => "Wi-Fi UDP (:7777)",
         }
     }
 }
@@ -538,6 +547,7 @@ impl RobotTransport for SimTransport {
 /// `firmware-humanoid/rk-rp2350` (`--no-default-features --features usb-net,bench-loopback`).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct UdpTransport {
+    kind: TransportKind,
     socket: std::net::UdpSocket,
     remote_addr: std::net::SocketAddr,
     tx_buf: [u8; rk_proto::MAX_COBS_FRAME_BYTES],
@@ -550,12 +560,21 @@ pub struct UdpTransport {
 #[cfg(not(target_arch = "wasm32"))]
 impl UdpTransport {
     pub fn connect(remote: &str) -> std::io::Result<Self> {
+        Self::connect_with_kind(remote, TransportKind::UsbNetworkingUdp)
+    }
+
+    pub fn connect_wifi(remote: &str) -> std::io::Result<Self> {
+        Self::connect_with_kind(remote, TransportKind::WifiUdp)
+    }
+
+    pub fn connect_with_kind(remote: &str, kind: TransportKind) -> std::io::Result<Self> {
         let remote_addr: std::net::SocketAddr = remote.parse().map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid addr: {e}"))
         })?;
         let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
         socket.set_nonblocking(true)?;
         Ok(Self {
+            kind,
             socket,
             remote_addr,
             tx_buf: [0u8; rk_proto::MAX_COBS_FRAME_BYTES],
@@ -565,12 +584,16 @@ impl UdpTransport {
             last_rx_ok: false,
         })
     }
+
+    pub fn remote_addr(&self) -> std::net::SocketAddr {
+        self.remote_addr
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RobotTransport for UdpTransport {
     fn kind(&self) -> TransportKind {
-        TransportKind::UsbNetworkingUdp
+        self.kind
     }
 
     fn step_exchange(&mut self, dt_sec: f32, host_pkt: &HostToMcu) -> Option<McuToHost> {
@@ -619,6 +642,11 @@ impl RobotTransport for UdpTransport {
     }
 
     fn exchange_model(&mut self, req: ModelRequest) -> Option<ModelResponse> {
+        // ESP32-S3 Wi-Fi firmware does not currently serve the :7778 Flash Model Service;
+        // skipping avoids an 80 ms blocking stall on the UI/control thread.
+        if self.kind == TransportKind::WifiUdp {
+            return None;
+        }
         // Query dedicated MCU Flash Model Service on UDP port 7778 (control port + 1)
         let model_addr = std::net::SocketAddr::new(
             self.remote_addr.ip(),

@@ -5,6 +5,7 @@
 //! - `firmware-humanoid/rk-rp2350` (Raspberry Pi RP2350 Cortex-M33F + `embassy-rp` + `embassy-usb`)
 //! - `firmware-humanoid/rk-esp32p4` (Espressif ESP32-P4 RISC-V + `esp-hal` + `embassy-usb`)
 
+pub mod ble_prov;
 pub mod config;
 pub mod control_task;
 pub mod copper;

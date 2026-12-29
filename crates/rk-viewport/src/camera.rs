@@ -264,7 +264,7 @@ impl OrbitState {
         let half_v = (fov_deg.to_radians() * 0.5).clamp(0.1, 1.3);
         let half_h = (half_v.tan() * aspect.max(0.25)).atan();
         let limiting_half = half_v.min(half_h);
-        let fit_margin = 1.18_f32;
+        let fit_margin = 1.38_f32;
         self.distance = ((radius.max(0.15) * fit_margin) / limiting_half.sin()).clamp(0.45, 24.0);
     }
 
