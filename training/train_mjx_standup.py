@@ -355,7 +355,7 @@ def build_mjx_env(
     xml_path: Path,
     meta: dict,
     stage: str = "supine",
-    torque_cap_nm: float = 0.40,
+    torque_cap_nm: float = 0.20,
     domain_rand: bool = True,
 ):
     import jax
@@ -802,7 +802,7 @@ def main() -> None:
     parser.add_argument("--xml", type=Path, default=DEFAULT_XML)
     parser.add_argument("--meta", type=Path, default=DEFAULT_META)
     parser.add_argument("--stage", choices=["squat", "seated", "crawl", "supine", "mixed"], default="supine")
-    parser.add_argument("--torque-nm", type=float, default=0.40)
+    parser.add_argument("--torque-nm", type=float, default=0.20)
     parser.add_argument("--timesteps", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)

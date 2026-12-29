@@ -876,7 +876,7 @@ class BridgeState:
             return 400, {"error": f"Invalid stage '{stage}'. Allowed: {ALLOWED_STAGES}"}
 
         try:
-            torque_nm = float(raw.get("torque_nm", 0.40))
+            torque_nm = float(raw.get("torque_nm", 0.20))
             timesteps = int(raw.get("timesteps", 0))
             seed = int(raw.get("seed", 42))
         except (TypeError, ValueError):
