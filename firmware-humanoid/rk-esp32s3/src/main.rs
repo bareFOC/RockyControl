@@ -1,19 +1,19 @@
-//! Rocky Humanoid ESP32-S3 Board-Support Adapter (`esp-hal` + `embassy-rs`).
+//! Rocky Humanoid ESP32-S3 Board-Support Adapter (`esp-hal` 1.2 + `esp-rtos` + `embassy-rs`).
 //!
 //! Targets single-USB-port Waveshare ESP32-S3 boards where `GPIO19` (D-) and
 //! `GPIO20` (D+) carry both ROM USB-Serial-JTAG flashing and runtime USB-OTG FS
-//! (`otg_fs` / DWC2) composite CDC-ACM (RockyControl + optional BareFOC passthrough).
+//! (`USB_FS` / DWC2) composite CDC-ACM (RockyControl + optional BareFOC passthrough).
 //!
-//! Shares 100% of:
-//! - `crates/rk-proto` (`postcard` COBS wire protocol, `f32`)
-//! - `crates/rk-control` (`DirectServoKernel`: 100 ms watchdog, soft limits, slew clamp)
-//! - `firmware-humanoid/rk-fw-core` (`ControlTask`, `CobsStreamFramer`, `StatusLedMode`)
+//! On boot, a brief banner is printed via USB-Serial-JTAG before switching the
+//! internal PHY on `GPIO19`/`GPIO20` over to USB-OTG FS. A `1200`-baud touch on
+//! either composite CDC-ACM port sets `force_download_boot` and reboots straight
+//! back into ROM USB-Serial-JTAG download mode (`303a:1001`) hands-free.
 
 #![no_std]
 #![no_main]
 
 use embassy_executor::Spawner;
-use embassy_time::{Duration, Instant, Ticker};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Level, Output, OutputConfig};
@@ -30,6 +30,8 @@ use rk_fw_core::servo_bus::SERVO_BUS_SLOT;
 use rk_fw_core::transport::HOST_LINK_MAILBOX;
 use rk_proto::MAX_JOINTS;
 
+esp_bootloader_esp_idf::esp_app_desc!();
+
 /// Board-configurable status LED pin (reflects `Teach` 1 Hz blink, `Drive` solid, `EStop` 8 Hz strobe).
 ///
 /// Adjust for your Waveshare ESP32-S3 variant (commonly `GPIO2`, `GPIO21`, or `GPIO48`).
@@ -39,7 +41,7 @@ macro_rules! status_led_pin {
     };
 }
 
-/// Reserved 4 MiB QSPI flash region (8 × 512 KiB slots) for `.rkskill` blobs (~270 KiB each).
+/// Reserved 2 MiB QSPI flash region (4 × 512 KiB slots) for `.rkskill` blobs (~270 KiB each).
 pub mod skill_partition;
 #[cfg(feature = "usb-cdc")]
 pub mod usb_cdc;
@@ -53,12 +55,12 @@ pub mod passthrough;
 #[cfg(all(feature = "passthrough", not(feature = "i2c-servo-bus")))]
 compile_error!("`passthrough` requires `i2c-servo-bus` on ESP32-S3.");
 
-#[esp_hal_embassy::main]
+#[esp_rtos::main]
 async fn main(spawner: Spawner) {
     esp_alloc::heap_allocator!(size: 96 * 1024);
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
-    let mut timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_hal_embassy::init(timg0.timer0);
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     let mut status_led = Output::new(
         status_led_pin!(peripherals),
@@ -66,34 +68,21 @@ async fn main(spawner: Spawner) {
         OutputConfig::default(),
     );
 
-    println!(
-        "Rocky Humanoid ESP32-S3 Firmware ({}) booting (esp-hal-embassy)",
-        USB_SERIAL_ESP32S3
-    );
-    println!(
-        "Skill flash region reserved: {} KiB ({} x {} KiB slots @ 0x{:08X}..0x{:08X})",
-        skill_partition::SKILL_REGION_BYTES / 1024,
-        skill_partition::SKILL_SLOT_COUNT,
-        skill_partition::SKILL_SLOT_BYTES / 1024,
-        skill_partition::SKILL_REGION_BASE_OFFSET,
-        skill_partition::SKILL_REGION_END_OFFSET,
-    );
-
-    // Composite USB-OTG FS (GPIO19=D-, GPIO20=D+) scaffold lives in `crate::usb_cdc`.
-    // Bind `esp_hal::otg_fs` driver into `usb_cdc::build_usb_cdc` once verified on hardware.
-    #[cfg(feature = "usb-cdc")]
-    usb_cdc::spawn_note(&spawner);
+    println!("rk-esp32s3 ({}) booting -> USB-OTG FS", USB_SERIAL_ESP32S3);
+    Timer::after(Duration::from_millis(250)).await;
 
     // Two native hardware I2C buses avoiding USB pins (GPIO19/20) and UART0 (GPIO43/44):
     //   Bus 0 = Lower Body (`I2C0`: GPIO8 SCL / GPIO9 SDA)
     //   Bus 1 = Upper Body (`I2C1`: GPIO10 SCL / GPIO11 SDA)
     #[cfg(feature = "i2c-servo-bus")]
     {
-        use esp_hal::i2c::master::{Config, I2c};
+        use esp_hal::i2c::master::{BusTimeout, Config, I2c};
         use esp_hal::time::Rate;
         use static_cell::StaticCell;
 
-        let config = Config::default().with_frequency(Rate::from_khz(1_000));
+        let config = Config::default()
+            .with_frequency(Rate::from_khz(1_000))
+            .with_timeout(BusTimeout::BusCycles(20));
 
         static BUS0: StaticCell<hardware_i2c::Esp32I2cMaster> = StaticCell::new();
         static BUS1: StaticCell<hardware_i2c::Esp32I2cMaster> = StaticCell::new();
@@ -110,7 +99,23 @@ async fn main(spawner: Spawner) {
         i3c_servo::set_i3c_bus_transport(0, BUS0.init(hardware_i2c::Esp32I2cMaster::new(i2c0)));
         i3c_servo::set_i3c_bus_transport(1, BUS1.init(hardware_i2c::Esp32I2cMaster::new(i2c1)));
         i3c_servo::init_i3c_servo_bus();
-        println!("Two-bus static I2C servo transport registered @ 1 MHz");
+    }
+
+    // Switch internal PHY (GPIO19=D-, GPIO20=D+) to USB-OTG FS composite CDC-ACM.
+    #[cfg(feature = "usb-cdc")]
+    {
+        use esp_hal::usb::otg::{Usb, embassy_usb_device};
+        use static_cell::StaticCell;
+
+        static EP_OUT_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
+
+        let usb = Usb::new_fs(peripherals.USB_FS, peripherals.GPIO20, peripherals.GPIO19);
+        let driver = embassy_usb_device::Driver::new(
+            usb,
+            EP_OUT_BUF.init([0u8; 1024]),
+            embassy_usb_device::Config::default(),
+        );
+        usb_cdc::spawn_usb_cdc(&spawner, driver);
     }
 
     // Arm hardware watchdog (TIMG0 MWDT Stage0 -> ResetSystem after 250 ms).
@@ -121,10 +126,6 @@ async fn main(spawner: Spawner) {
     );
     wdt.set_stage_action(MwdtStage::Stage0, MwdtStageAction::ResetSystem);
     wdt.enable();
-    println!(
-        "Hardware watchdog armed (TIMG0 MWDT {} ms)",
-        HW_WATCHDOG_TIMEOUT_MS
-    );
 
     let cal = [JointCalibration::default(); MAX_JOINTS];
     let mut control = ControlTask::new(DEFAULT_JOINT_COUNT, &cal);

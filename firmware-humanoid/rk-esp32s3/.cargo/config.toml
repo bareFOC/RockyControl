@@ -1,9 +1,10 @@
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor"
+rustflags = ["-C", "link-arg=-nostartfiles"]
+
 [build]
 # ESP32-S3 dual-core Xtensa LX7 (240 MHz) with hardware FPU
 target = "xtensa-esp32s3-none-elf"
-
-[target.xtensa-esp32s3-none-elf]
-runner = "espflash flash --monitor"
 
 [unstable]
 build-std = ["alloc", "core"]

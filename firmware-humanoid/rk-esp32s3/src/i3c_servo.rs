@@ -207,6 +207,18 @@ fn exchange_joints(
             drop(client);
             if write_result.is_err() {
                 write_failed |= 1u64 << joint;
+                // Bail out of this bus immediately on an error when disarmed so a
+                // disconnected/floating bus cannot block all 21 joints and trip WDT.
+                if cmd.torque_mask == 0 {
+                    for j in joint..JOINT_COUNT {
+                        let ep_j = profile.servo_endpoints[j];
+                        if (ep_j.bus_id as usize).min(MAX_I3C_BUSES - 1) == bus_idx {
+                            active[j] = false;
+                            tracker.record_timeout(j);
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -250,6 +262,28 @@ fn exchange_joints(
 fn i3c_write_command(cmd: &RawServoCommand) {
     #[cfg(feature = "passthrough")]
     if PASSTHROUGH_ACTIVE.load(Ordering::Acquire) {
+        critical_section::with(|cs| {
+            I3C_STATE.borrow_ref_mut(cs).last_cmd = *cmd;
+        });
+        return;
+    }
+
+    // When disarmed with no hardware servos responding on floating I2C pins,
+    // back off polling so blocked I2C recovery cycles never starve the
+    // single-threaded Embassy executor / USB-OTG enumeration or trip the WDT.
+    let skip_poll = {
+        use core::sync::atomic::{AtomicU32, Ordering as Ord};
+        static IDLE_SKIP_TICKS: AtomicU32 = AtomicU32::new(0);
+        if cmd.torque_mask == 0 {
+            let t = IDLE_SKIP_TICKS.fetch_add(1, Ord::Relaxed);
+            // Skip the first 2 seconds (400 ticks) completely so USB-OTG
+            // enumeration finishes uninterrupted, then probe once per second.
+            t < 400 || (t % 200 != 0)
+        } else {
+            false
+        }
+    };
+    if skip_poll {
         critical_section::with(|cs| {
             I3C_STATE.borrow_ref_mut(cs).last_cmd = *cmd;
         });

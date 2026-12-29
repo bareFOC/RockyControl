@@ -34,12 +34,13 @@ bareboot-passthrough = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/c
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 embedded-hal = "1.0"
 
-# Espressif ESP32-S3 HAL + Embassy executor (Xtensa LX7 240 MHz)
-esp-hal = { version = "1.0.0-rc.0", features = ["esp32s3", "unstable"] }
-esp-hal-embassy = { version = "0.9", features = ["esp32s3"] }
-esp-alloc = "0.8"
-esp-backtrace = { version = "0.17", features = ["esp32s3", "panic-handler", "println"] }
-esp-println = { version = "0.15", features = ["esp32s3"] }
+# Espressif ESP32-S3 HAL + esp-rtos Embassy executor (Xtensa LX7 240 MHz)
+esp-hal = { version = "1.2.3", features = ["esp32s3", "rt", "unstable"] }
+esp-rtos = { version = "0.4", features = ["embassy", "esp32s3"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
+esp-alloc = { version = "0.11", features = ["esp32s3"] }
+esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }
+esp-println = { version = "0.18", default-features = false, features = ["esp32s3", "jtag-serial"] }
 
 embassy-executor = "0.10"
 embassy-time = "0.5"
