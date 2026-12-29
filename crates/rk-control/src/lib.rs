@@ -623,23 +623,65 @@ impl DirectServoKernel {
             .as_ref()
             .map(|v| (v.header().obs_dim as usize).min(MAX_SKILL_OBS_DIM))
             .unwrap_or(RESIDUAL_OBS_DIM);
+        let history_len = view
+            .as_ref()
+            .map(|v| (v.header().history_len as usize).max(1))
+            .unwrap_or(1);
+        let skill_id = view.as_ref().map(|v| v.header().skill_id).unwrap_or(0);
+        if view.is_some() {
+            self.skill_runtime.set_active_skill_id(skill_id);
+        }
         let act_dim = view
             .as_ref()
             .map(|v| (v.header().act_dim as usize).min(MAX_SKILL_ACT_DIM))
             .unwrap_or(RESIDUAL_ACT_DIM);
 
-        let full_obs = residual_policy::build_observation(
-            self.profile,
-            pelvis_imu,
-            measured_rad,
-            measured_vel_rad_s,
-            &[0.0_f32; RESIDUAL_ACT_DIM],
-            self.uvc.standup_progress(),
-            self.active_mode == ControlMode::Drive,
-        );
+        let active_joints = residual_policy::active_joint_indices(self.profile);
         let mut obs = [0.0_f32; MAX_SKILL_OBS_DIM];
-        let copy_n = obs_dim.min(RESIDUAL_OBS_DIM);
-        obs[..copy_n].copy_from_slice(&full_obs[..copy_n]);
+        if history_len > 1
+            && obs_dim == history_len.saturating_mul(skill_runtime::SKILL_LOCO_FRAME_DIM)
+        {
+            // Exact 76-dim single frame matching `training/train_mjx_locomotion.py`:
+            // grav(3) + gyro(3) + q_err(22) + dq(22) + prev_act(22) + cmd(4)
+            let grav = residual_policy::projected_gravity_from_imu(pelvis_imu);
+            let mut frame = [0.0_f32; skill_runtime::SKILL_LOCO_FRAME_DIM];
+            frame[0] = grav[0];
+            frame[1] = grav[1];
+            frame[2] = grav[2];
+            frame[3] = (pelvis_imu.roll_rate_rad_s / 5.0_f32).clamp(-3.0_f32, 3.0_f32);
+            frame[4] = (pelvis_imu.pitch_rate_rad_s / 5.0_f32).clamp(-3.0_f32, 3.0_f32);
+            frame[5] = (pelvis_imu.yaw_rate_rad_s / 5.0_f32).clamp(-3.0_f32, 3.0_f32);
+            let prev_act = *self.skill_runtime.last_action();
+            for k in 0..RESIDUAL_ACT_DIM {
+                if let Some(j_idx) = active_joints[k] {
+                    let i = j_idx as usize;
+                    if i < self.joint_count {
+                        frame[6 + k] = measured_rad[i];
+                        frame[28 + k] =
+                            (measured_vel_rad_s[i] / 8.0_f32).clamp(-2.0_f32, 2.0_f32);
+                    }
+                }
+                frame[50 + k] = prev_act[k];
+            }
+            frame[72] = self.last_walk_cmd.vx;
+            frame[73] = self.last_walk_cmd.vy;
+            frame[74] = self.last_walk_cmd.yaw_rate;
+            frame[75] = skill_runtime::default_skill_target_height_m(skill_id);
+            self.skill_runtime
+                .push_obs_frame_and_flatten(&frame, history_len, &mut obs[..obs_dim]);
+        } else {
+            let full_obs = residual_policy::build_observation(
+                self.profile,
+                pelvis_imu,
+                measured_rad,
+                measured_vel_rad_s,
+                &[0.0_f32; RESIDUAL_ACT_DIM],
+                self.uvc.standup_progress(),
+                self.active_mode == ControlMode::Drive,
+            );
+            let copy_n = obs_dim.min(RESIDUAL_OBS_DIM);
+            obs[..copy_n].copy_from_slice(&full_obs[..copy_n]);
+        }
 
         let mut action = [0.0_f32; MAX_SKILL_ACT_DIM];
         let mode = self.skill_runtime.step_active(
@@ -649,12 +691,12 @@ impl DirectServoKernel {
             &mut action[..act_dim],
         )?;
 
-        let active_joints = residual_policy::active_joint_indices(self.profile);
         let max_act = view
             .as_ref()
             .map(|v| v.header().max_action_rad.max(0.0_f32))
             .unwrap_or(RESIDUAL_HOLD_MAX_RAD);
         let apply_n = act_dim.min(RESIDUAL_ACT_DIM);
+        self.skill_runtime.set_last_action(&action[..apply_n]);
         let blend = self.skill_runtime.blend_progress().clamp(0.0_f32, 1.0_f32);
         match mode {
             rk_proto::SkillMode::ResidualOnUvc => {
@@ -673,7 +715,8 @@ impl DirectServoKernel {
                     if let Some(j_idx) = active_joints[k] {
                         let i = j_idx as usize;
                         if i < self.joint_count {
-                            let target = action[k].clamp(
+                            let scaled = (action[k] * max_act).clamp(-max_act, max_act);
+                            let target = scaled.clamp(
                                 self.calibration[i].min_rad,
                                 self.calibration[i].max_rad,
                             );
@@ -1151,10 +1194,12 @@ impl DirectServoKernel {
                 || walk.walk_enabled
                 || posture_transition_active
                 || walk.height_offset.abs() > 0.02_f32;
+            let prone_skill_active = self.skill_runtime.is_prone_skill();
             let tilt_exceeded = !posture_transition_active
+                && !prone_skill_active
                 && pelvis_tilt >= self.balance_gains.fall_cutoff_rad;
 
-            if uvc_engaged || tilt_exceeded || self.uvc.phase() == UvcPhase::FallTuck {
+            if uvc_engaged || tilt_exceeded || (!prone_skill_active && self.uvc.phase() == UvcPhase::FallTuck) {
                 let uvc_out = self.uvc.step_with_dcm(
                     dt,
                     pelvis_imu,
@@ -1164,7 +1209,7 @@ impl DirectServoKernel {
                     estimator_telem,
                 );
 
-                if uvc_out.fall_cutoff_ready {
+                if uvc_out.fall_cutoff_ready && !prone_skill_active {
                     // Protective tuck complete -> drop torque & latch TILT_FALL_CUTOFF
                     self.active_mode = ControlMode::EStop;
                     self.park_squat_pending = false;

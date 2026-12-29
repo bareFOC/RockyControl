@@ -426,6 +426,34 @@ pub fn eval_blob_once(
     Ok(view.header)
 }
 
+/// Maximum supported single-frame locomotion observation width (`grav(3)+gyro(3)+q(22)+dq(22)+prev_act(22)+cmd(4)`).
+pub const SKILL_LOCO_FRAME_DIM: usize = 76;
+/// Maximum stacked observation history length held on-device inside [`SkillRuntime`].
+pub const MAX_SKILL_HISTORY_LEN: usize = 8;
+/// Skill IDs trained for prone/belly-down postures where upright `TILT_FALL_CUTOFF` must relax.
+pub const SKILL_ID_CRAWL: u16 = 12;
+pub const SKILL_ID_MILITARY_CRAWL: u16 = 16;
+pub const SKILL_ID_LYING_TO_CRAWL: u16 = 21;
+
+/// Returns the default nominal target height (m) matching `train_mjx_locomotion.py` presets.
+#[inline]
+pub const fn default_skill_target_height_m(skill_id: u16) -> f32 {
+    match skill_id {
+        SKILL_ID_CRAWL | SKILL_ID_LYING_TO_CRAWL => 0.13_f32,
+        SKILL_ID_MILITARY_CRAWL => 0.072_f32,
+        10 => 0.215_f32, // walk_rough
+        11 => 0.165_f32, // crouch
+        13 => 0.220_f32, // jog
+        14 => 0.222_f32, // run
+        15 => 0.172_f32, // fight
+        17 => 0.210_f32, // walk_slippery
+        18 => 0.120_f32, // sit
+        19 => 0.155_f32, // squat_hold
+        20 => 0.220_f32, // stairs_blind
+        _ => 0.210_f32,
+    }
+}
+
 /// Stateful onboard skill policy runtime supporting smooth cross-fade blending,
 /// decimated inference, GRU hidden state, and non-finite output protection.
 #[derive(Clone, Debug)]
@@ -437,6 +465,10 @@ pub struct SkillRuntime {
     prev_out: [f32; MAX_SKILL_ACT_DIM],
     curr_out: [f32; MAX_SKILL_ACT_DIM],
     gru_hidden: [f32; MAX_SKILL_GRU_HIDDEN_DIM],
+    obs_hist: [[f32; SKILL_LOCO_FRAME_DIM]; MAX_SKILL_HISTORY_LEN],
+    obs_hist_primed: bool,
+    last_action: [f32; MAX_SKILL_ACT_DIM],
+    active_skill_id: u16,
     decim_counter: u8,
     fault_code: SkillFaultCode,
     last_inference_us: u16,
@@ -460,6 +492,10 @@ impl SkillRuntime {
             prev_out: [0.0_f32; MAX_SKILL_ACT_DIM],
             curr_out: [0.0_f32; MAX_SKILL_ACT_DIM],
             gru_hidden: [0.0_f32; MAX_SKILL_GRU_HIDDEN_DIM],
+            obs_hist: [[0.0_f32; SKILL_LOCO_FRAME_DIM]; MAX_SKILL_HISTORY_LEN],
+            obs_hist_primed: false,
+            last_action: [0.0_f32; MAX_SKILL_ACT_DIM],
+            active_skill_id: 0,
             decim_counter: 0,
             fault_code: SkillFaultCode::None,
             last_inference_us: 0,
@@ -476,6 +512,10 @@ impl SkillRuntime {
         self.prev_out = [0.0_f32; MAX_SKILL_ACT_DIM];
         self.curr_out = [0.0_f32; MAX_SKILL_ACT_DIM];
         self.gru_hidden = [0.0_f32; MAX_SKILL_GRU_HIDDEN_DIM];
+        self.obs_hist = [[0.0_f32; SKILL_LOCO_FRAME_DIM]; MAX_SKILL_HISTORY_LEN];
+        self.obs_hist_primed = false;
+        self.last_action = [0.0_f32; MAX_SKILL_ACT_DIM];
+        self.active_skill_id = 0;
         self.decim_counter = 0;
         self.fault_code = SkillFaultCode::None;
         self.last_inference_us = 0;
@@ -526,6 +566,80 @@ impl SkillRuntime {
         self.last_inference_us = us;
     }
 
+    #[inline]
+    pub const fn active_skill_id(&self) -> u16 {
+        self.active_skill_id
+    }
+
+    #[inline]
+    pub fn set_active_skill_id(&mut self, skill_id: u16) {
+        self.active_skill_id = skill_id;
+    }
+
+    /// True when the active or targeted skill is an intentional prone/belly-down posture
+    /// (`crawl` / `military_crawl`), relaxing upright `TILT_FALL_CUTOFF`.
+    #[inline]
+    pub const fn is_prone_skill(&self) -> bool {
+        (self.active_slot != SKILL_SLOT_BASELINE || self.target_slot != SKILL_SLOT_BASELINE)
+            && matches!(
+                self.active_skill_id,
+                SKILL_ID_CRAWL | SKILL_ID_MILITARY_CRAWL | SKILL_ID_LYING_TO_CRAWL
+            )
+    }
+
+    #[inline]
+    pub const fn last_action(&self) -> &[f32; MAX_SKILL_ACT_DIM] {
+        &self.last_action
+    }
+
+    #[inline]
+    pub fn set_last_action(&mut self, action: &[f32]) {
+        let n = action.len().min(MAX_SKILL_ACT_DIM);
+        self.last_action = [0.0_f32; MAX_SKILL_ACT_DIM];
+        for k in 0..n {
+            self.last_action[k] = if action[k].is_finite() {
+                action[k].clamp(-1.0_f32, 1.0_f32)
+            } else {
+                0.0_f32
+            };
+        }
+    }
+
+    /// Pushes one single-frame observation into the fixed-capacity ring buffer and flattens
+    /// the last `history_len` frames row-major into `out` (matching `train_mjx_locomotion.py`).
+    ///
+    /// On the first call after reset or skill switch, tiles `frame` across all rows so there
+    /// is no artificial zero-step spike.
+    pub fn push_obs_frame_and_flatten(
+        &mut self,
+        frame: &[f32],
+        history_len: usize,
+        out: &mut [f32],
+    ) {
+        let h = history_len.clamp(1, MAX_SKILL_HISTORY_LEN);
+        let f = frame.len().min(SKILL_LOCO_FRAME_DIM);
+        if !self.obs_hist_primed {
+            for r in 0..h {
+                self.obs_hist[r][..f].copy_from_slice(&frame[..f]);
+            }
+            self.obs_hist_primed = true;
+        } else {
+            for r in 0..(h - 1) {
+                self.obs_hist[r] = self.obs_hist[r + 1];
+            }
+            self.obs_hist[h - 1][..f].copy_from_slice(&frame[..f]);
+        }
+        let mut idx = 0;
+        for r in 0..h {
+            for c in 0..f {
+                if idx < out.len() {
+                    out[idx] = self.obs_hist[r][c];
+                    idx += 1;
+                }
+            }
+        }
+    }
+
     /// Captures the current blended output into `prev_out`.
     fn snapshot_current_output(&mut self) {
         let a = self.blend_progress.clamp(0.0_f32, 1.0_f32);
@@ -547,6 +661,9 @@ impl SkillRuntime {
             if blend_ms == 0 || self.active_slot == SKILL_SLOT_BASELINE && self.target_slot == SKILL_SLOT_BASELINE {
                 self.active_slot = SKILL_SLOT_BASELINE;
                 self.target_slot = SKILL_SLOT_BASELINE;
+                self.active_skill_id = 0;
+                self.obs_hist_primed = false;
+                self.last_action = [0.0_f32; MAX_SKILL_ACT_DIM];
                 self.blend_duration_sec = 0.0_f32;
                 self.blend_progress = 0.0_f32;
                 self.prev_out = [0.0_f32; MAX_SKILL_ACT_DIM];
@@ -569,6 +686,8 @@ impl SkillRuntime {
         self.fault_code = SkillFaultCode::None;
         self.snapshot_current_output();
         self.gru_hidden = [0.0_f32; MAX_SKILL_GRU_HIDDEN_DIM];
+        self.obs_hist_primed = false;
+        self.last_action = [0.0_f32; MAX_SKILL_ACT_DIM];
         self.decim_counter = 0;
         self.target_slot = slot;
         self.blend_duration_sec = (blend_ms as f32) * 0.001_f32;

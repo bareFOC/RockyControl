@@ -86,6 +86,17 @@ pub trait RobotIo {
     /// backends without a flash skill store remain unchanged.
     fn on_skill_upload_event(&mut self, _cmd: &rk_proto::ConfigCmd, _is_drive_mode: bool) {}
 
+    /// Optional hook to sync skill slot state and evaluate an active `.rkskill` blob
+    /// right before servo commands and telemetry are published.
+    fn on_skill_step(
+        &mut self,
+        _control: &mut ControlTask,
+        _dt_sec: f32,
+        _fb: &RawServoFeedback,
+        _servo_cmd: &mut RawServoCommand,
+        _telem: &mut McuToHost,
+    ) {}
+
     /// Takes the freshest pending host command (latest-wins), if any.
     fn take_cmd(&mut self) -> Option<HostToMcu>;
 
@@ -166,6 +177,17 @@ impl<T: RobotIo + ?Sized> RobotIo for &mut T {
         (**self).on_skill_upload_event(cmd, is_drive_mode);
     }
 
+    fn on_skill_step(
+        &mut self,
+        control: &mut ControlTask,
+        dt_sec: f32,
+        fb: &RawServoFeedback,
+        servo_cmd: &mut RawServoCommand,
+        telem: &mut McuToHost,
+    ) {
+        (**self).on_skill_step(control, dt_sec, fb, servo_cmd, telem);
+    }
+
     fn take_cmd(&mut self) -> Option<HostToMcu> {
         (**self).take_cmd()
     }
@@ -208,7 +230,7 @@ pub fn step_control_tick<I: RobotIo>(io: &mut I, control: &mut ControlTask) {
     let fb = io.read_feedback(dt_sec);
 
     let prev_commits = control.kernel().flash_commit_count();
-    let (step, tick) =
+    let (mut step, tick) =
         control.step_recorded(now_ms, dt_sec, cmd.as_ref(), &fb, wire_errors);
 
     if control.kernel().flash_commit_count() != prev_commits {
@@ -216,6 +238,13 @@ pub fn step_control_tick<I: RobotIo>(io: &mut I, control: &mut ControlTask) {
     }
     let skill_rt = control.kernel().skill_runtime();
     io.on_skill_runtime(skill_rt.active_slot(), skill_rt.target_slot());
+    io.on_skill_step(
+        control,
+        dt_sec,
+        &fb,
+        &mut step.servo_cmd,
+        &mut step.telemetry,
+    );
     io.write_command(&step.servo_cmd);
     io.publish_telemetry(step.telemetry);
     io.record_tick(&tick);

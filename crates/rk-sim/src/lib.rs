@@ -4434,52 +4434,9 @@ impl SimRobotIo {
         step_control_tick(self, &mut task);
         self.task = task;
 
-        // Run active `.rkskill` inference (50 Hz decimated) in Drive mode when a non-baseline
-        // slot is selected or cross-fading. BaselineOnly (255) is a strict no-op.
-        let mut telem = self.last_host_rx.take().unwrap_or_default();
-        self.task
-            .kernel_mut()
-            .skill_runtime_mut()
-            .set_slot_mask(self.skill_store.slot_mask());
-        if let Some(fault) = self.pending_skill_fault.take() {
-            self.task
-                .kernel_mut()
-                .skill_runtime_mut()
-                .set_fault_code(fault);
-        }
-        if self.last_cmd_mode == rk_proto::ControlMode::Drive {
-            let baseline = rk_proto::SKILL_SLOT_BASELINE;
-            let tgt = self.task.kernel().skill_runtime().target_slot();
-            let act = self.task.kernel().skill_runtime().active_slot();
-            let blob_slot = if tgt != baseline { tgt } else { act };
-            if blob_slot != baseline {
-                let blob = self.skill_store.slot_blob(blob_slot);
-                let mut desired = telem.applied_target_rad;
-                #[cfg(not(target_arch = "wasm32"))]
-                let t0 = std::time::Instant::now();
-                let res = self.task.kernel_mut().step_active_skill_blob(
-                    blob,
-                    &self.last_imu,
-                    &self.last_feedback_rad,
-                    &self.last_feedback_vel,
-                    dt,
-                    &mut desired,
-                );
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let elapsed_us = t0.elapsed().as_micros().clamp(1, u16::MAX as u128) as u16;
-                    self.task
-                        .kernel_mut()
-                        .skill_runtime_mut()
-                        .set_last_inference_us(elapsed_us);
-                }
-                if res.is_ok() {
-                    telem.applied_target_rad = desired;
-                }
-            }
-        }
-        telem.skill = self.task.kernel().skill_telemetry();
-        telem
+        // `step_control_tick` already executed `on_skill_step` for both `tick()`
+        // and the persistent `step_harness()` / `step_fixed()` path.
+        self.last_host_rx.take().unwrap_or_default()
     }
 
     /// Injects a combat shove angular velocity impulse into the simulated torso.
@@ -4738,6 +4695,59 @@ impl RobotIo for SimRobotIo {
         }
     }
 
+    fn on_skill_step(
+        &mut self,
+        control: &mut ControlTask,
+        dt_sec: f32,
+        fb: &RawServoFeedback,
+        servo_cmd: &mut RawServoCommand,
+        telem: &mut McuToHost,
+    ) {
+        control
+            .kernel_mut()
+            .skill_runtime_mut()
+            .set_slot_mask(self.skill_store.slot_mask());
+        if let Some(fault) = self.pending_skill_fault.take() {
+            control
+                .kernel_mut()
+                .skill_runtime_mut()
+                .set_fault_code(fault);
+        }
+        if self.last_cmd_mode == rk_proto::ControlMode::Drive {
+            let baseline = rk_proto::SKILL_SLOT_BASELINE;
+            let tgt = control.kernel().skill_runtime().target_slot();
+            let act = control.kernel().skill_runtime().active_slot();
+            let blob_slot = if tgt != baseline { tgt } else { act };
+            if blob_slot != baseline {
+                let blob = self.skill_store.slot_blob(blob_slot);
+                let mut desired = telem.applied_target_rad;
+                #[cfg(not(target_arch = "wasm32"))]
+                let t0 = std::time::Instant::now();
+                let res = control.kernel_mut().step_active_skill_blob(
+                    blob,
+                    &fb.imu,
+                    &fb.raw_angle_rad,
+                    &fb.velocity_rad_s,
+                    dt_sec,
+                    &mut desired,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let elapsed_us = t0.elapsed().as_micros().clamp(1, u16::MAX as u128) as u16;
+                    control
+                        .kernel_mut()
+                        .skill_runtime_mut()
+                        .set_last_inference_us(elapsed_us);
+                }
+                if res.is_ok() {
+                    telem.applied_target_rad = desired;
+                    servo_cmd.raw_target_rad = desired;
+                }
+            }
+        }
+        telem.skill = control.kernel().skill_telemetry();
+    }
+
     fn post_tick(&mut self, now_ms: u32) {
         // Same side effect as the RP2350 board hook: the LED mode was refreshed
         // from the kernel's safety snapshot earlier in `step_control_tick`.
@@ -4841,6 +4851,17 @@ impl RobotIo for PersistentIoPtr {
 
     fn record_tick(&mut self, tick: &ControlTick) {
         unsafe { (&mut *self.0).record_tick(tick) }
+    }
+
+    fn on_skill_step(
+        &mut self,
+        control: &mut ControlTask,
+        dt_sec: f32,
+        fb: &RawServoFeedback,
+        servo_cmd: &mut RawServoCommand,
+        telem: &mut McuToHost,
+    ) {
+        unsafe { (&mut *self.0).on_skill_step(control, dt_sec, fb, servo_cmd, telem) }
     }
 
     fn post_tick(&mut self, now_ms: u32) {
