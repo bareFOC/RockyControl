@@ -355,7 +355,7 @@ def build_mjx_env(
     xml_path: Path,
     meta: dict,
     stage: str = "supine",
-    torque_cap_nm: float = 0.90,
+    torque_cap_nm: float = 0.40,
     domain_rand: bool = True,
 ):
     import jax
@@ -569,6 +569,12 @@ def build_mjx_env(
                 roll = 0.0
                 root_z = 0.14
                 init_phase = 0.42
+            elif stage == "crawl":
+                # Crawl-to-stand curriculum: prone 4-point crawl posture -> push up -> stand
+                pitch = 1.35
+                roll = 0.0
+                root_z = 0.12
+                init_phase = 0.42
             else:
                 pitch = -0.5 * math.pi
                 roll = 0.0
@@ -712,6 +718,26 @@ def train(
         up = metrics.get("eval/episode_upright", float("nan"))
         print(f"step={num_steps:9d} | reward={r:8.2f} | success={s:.3f} | {sps:8.0f} steps/s | com_z={cz:.3f} | up={up:.3f}")
 
+    # Compatibility shim for JAX >= 0.12 where jax.device_put_replicated was removed.
+    if not hasattr(jax, "device_put_replicated"):
+        import jax.numpy as _jnp
+
+        def _device_put_replicated(x, devices):
+            mesh = jax.sharding.Mesh(list(devices), ("_dev",))
+            sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("_dev"))
+            return jax.tree_util.tree_map(
+                lambda a: jax.device_put(
+                    _jnp.broadcast_to(
+                        _jnp.asarray(a)[None, ...],
+                        (len(devices),) + _jnp.asarray(a).shape,
+                    ),
+                    sharding,
+                ),
+                x,
+            )
+
+        jax.device_put_replicated = _device_put_replicated  # type: ignore[attr-defined]
+
     try:
         make_inference_fn, params, metrics = ppo.train(
             environment=env,
@@ -775,8 +801,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Print resolved config and exit without importing JAX/MuJoCo")
     parser.add_argument("--xml", type=Path, default=DEFAULT_XML)
     parser.add_argument("--meta", type=Path, default=DEFAULT_META)
-    parser.add_argument("--stage", choices=["squat", "seated", "supine", "mixed"], default="supine")
-    parser.add_argument("--torque-nm", type=float, default=0.90)
+    parser.add_argument("--stage", choices=["squat", "seated", "crawl", "supine", "mixed"], default="supine")
+    parser.add_argument("--torque-nm", type=float, default=0.40)
     parser.add_argument("--timesteps", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)

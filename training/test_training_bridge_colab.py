@@ -79,6 +79,16 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(tb.validate_accelerator("RTX3050"))
         self.assertFalse(tb.validate_accelerator("T4;echo"))
 
+    def test_validate_trainer_and_skill(self) -> None:
+        self.assertTrue(tb.validate_trainer("standup"))
+        self.assertTrue(tb.validate_trainer("locomotion"))
+        self.assertFalse(tb.validate_trainer("unknown"))
+        self.assertIn("crawl", tb.ALLOWED_STAGES)
+        for skill in ("lying_to_crawl", "crawl", "walk_rough", "military_crawl", "fight", "walk_slippery"):
+            self.assertTrue(tb.validate_skill(skill), msg=f"Expected skill '{skill}' to be allowed")
+        self.assertFalse(tb.validate_skill("walk_rough;rm -rf /"))
+        self.assertFalse(tb.validate_skill("nonexistent_skill"))
+
 
 class ParsingTests(unittest.TestCase):
     def test_parse_colab_whoami(self) -> None:
@@ -127,6 +137,46 @@ class ParsingTests(unittest.TestCase):
 
         self.assertIsNone(tb.parse_colab_usage(""))
 
+    def test_parse_progress_line_standup_and_locomotion(self) -> None:
+        legacy = tb.parse_progress_line("step=  1024 | reward=  42.5 | success=0.35 |  1234.0 steps/s", elapsed_s=1.234)
+        self.assertIsNotNone(legacy)
+        assert legacy is not None
+        self.assertEqual(legacy["step"], 1024)
+        self.assertAlmostEqual(legacy["reward"], 42.5)
+        self.assertAlmostEqual(legacy["success"], 0.35)
+        self.assertAlmostEqual(legacy["steps_per_sec"], 1234.0)
+        self.assertAlmostEqual(legacy["elapsed_s"], 1.23)
+        self.assertNotIn("com_z", legacy)
+        self.assertNotIn("upright", legacy)
+        self.assertNotIn("vx", legacy)
+
+        standup = tb.parse_progress_line(
+            "step=  409600 | reward=  180.25 | success=0.812 |    15200 steps/s | com_z=0.198 | up=0.941"
+        )
+        assert standup is not None
+        self.assertAlmostEqual(standup["com_z"], 0.198)
+        self.assertAlmostEqual(standup["upright"], 0.941)
+        self.assertNotIn("vx", standup)
+
+        loco = tb.parse_progress_line(
+            "step=   2048 | reward=   55.10 | success=0.625 |     9800 steps/s | com_z=0.132 | up=0.880 | vx=+0.175"
+        )
+        assert loco is not None
+        self.assertEqual(loco["step"], 2048)
+        self.assertAlmostEqual(loco["com_z"], 0.132)
+        self.assertAlmostEqual(loco["upright"], 0.880)
+        self.assertAlmostEqual(loco["vx"], 0.175)
+
+        with_nan = tb.parse_progress_line(
+            "step=   100 | reward=     nan | success=nan |      100 steps/s | com_z=nan | up=0.500 | vx=-0.050"
+        )
+        assert with_nan is not None
+        self.assertEqual(with_nan["reward"], 0.0)
+        self.assertEqual(with_nan["success"], 0.0)
+        self.assertNotIn("com_z", with_nan)
+        self.assertAlmostEqual(with_nan["upright"], 0.500)
+        self.assertAlmostEqual(with_nan["vx"], -0.050)
+
 
 class ScriptAndProbeTests(unittest.TestCase):
     def test_build_colab_exec_script(self) -> None:
@@ -148,6 +198,41 @@ class ScriptAndProbeTests(unittest.TestCase):
         self.assertIn("--no-dr", script)
         self.assertIn("--dry-run", script)
         self.assertIn("rocky_standup_stage_a.pkl", script)
+
+    def test_build_colab_exec_script_locomotion(self) -> None:
+        script = tb.build_colab_exec_script(
+            trainer="locomotion",
+            skill="lying_to_crawl",
+            preset="cloud-t4",
+            stage="supine",
+            torque_nm=0.40,
+            timesteps=4096,
+            seed=11,
+            no_dr=False,
+            dry_run=True,
+            episode_len=500,
+            remote_out_path="/content/RockyControl/training/checkpoints/cloud/rocky_loco_lying_to_crawl_cloud-t4.pkl",
+        )
+        self.assertIn("train_mjx_locomotion.py", script)
+        self.assertIn("--skill", script)
+        self.assertIn("lying_to_crawl", script)
+        self.assertIn("--episode-len", script)
+        self.assertIn("500", script)
+        self.assertIn("rocky_loco_lying_to_crawl_cloud-t4.pkl", script)
+
+        with self.assertRaises(ValueError):
+            tb.build_colab_exec_script(
+                trainer="locomotion",
+                skill="bad_skill",
+                preset="cloud-t4",
+                stage="supine",
+                torque_nm=0.40,
+                timesteps=1024,
+                seed=1,
+                no_dr=False,
+                dry_run=True,
+                remote_out_path="/tmp/out.pkl",
+            )
 
     def test_probe_colab_status_unauthenticated(self) -> None:
         who_fail = subprocess.CompletedProcess(
@@ -348,6 +433,9 @@ class BridgeStateAndHttpTests(unittest.TestCase):
                     self.assertTrue(data["ok"])
                     self.assertIn("colab", data)
                     self.assertFalse(data["colab"]["available"])
+                    self.assertIn("crawl", data["allowed_stages"])
+                    self.assertEqual(data["allowed_trainers"], ["standup", "locomotion"])
+                    self.assertIn("lying_to_crawl", data["allowed_skills"])
 
             def post_json(path: str, body: dict) -> tuple[int, dict]:
                 req = Request(
@@ -383,6 +471,98 @@ class BridgeStateAndHttpTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_local_standup_crawl_stage_and_backward_compat(self) -> None:
+        state = self._make_state()
+        fake = FakeProc(
+            ["step=   512 | reward=  12.00 | success=0.250 |    400 steps/s | com_z=0.115 | up=0.720"],
+            returncode=0,
+        )
+        with mock.patch("training_bridge.subprocess.Popen", return_value=fake) as mpopen:
+            code, payload = state.start_training(
+                {
+                    "backend": "local",
+                    "preset": "cpu-smoke",
+                    "stage": "crawl",
+                    "timesteps": 512,
+                    "dry_run": True,
+                }
+            )
+            self.assertEqual(code, 202)
+            self.assertEqual(payload["active_config"]["trainer"], "standup")
+            self.assertIsNone(payload["active_config"]["skill"])
+            self.assertEqual(payload["active_config"]["stage"], "crawl")
+            cmd = mpopen.call_args.args[0]
+            self.assertIn(str(tb.TRAINER_SCRIPT), cmd)
+            self.assertIn("--stage", cmd)
+            self.assertIn("crawl", cmd)
+            self.assertFalse(mpopen.call_args.kwargs["shell"])
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if state.status_payload()["job_state"] == "succeeded":
+                    break
+                time.sleep(0.02)
+            st = state.status_payload()
+            self.assertEqual(st["job_state"], "succeeded")
+            self.assertEqual(len(st["metrics"]), 1)
+            self.assertAlmostEqual(st["metrics"][0]["com_z"], 0.115)
+            self.assertAlmostEqual(st["metrics"][0]["upright"], 0.720)
+
+    def test_local_locomotion_launch_and_validation(self) -> None:
+        state = self._make_state()
+        # Reject unknown trainer, unknown skill, skill with standup, bad episode_len
+        code, _ = state.start_training({"backend": "local", "trainer": "bogus"})
+        self.assertEqual(code, 400)
+        code, _ = state.start_training({"backend": "local", "trainer": "locomotion", "skill": "teleport"})
+        self.assertEqual(code, 400)
+        code, _ = state.start_training({"backend": "local", "trainer": "standup", "skill": "crawl"})
+        self.assertEqual(code, 400)
+        code, _ = state.start_training({"backend": "local", "trainer": "locomotion", "skill": "crawl", "episode_len": 5})
+        self.assertEqual(code, 400)
+
+        fake = FakeProc(
+            ["step=  1024 | reward=  34.50 | success=0.500 |   1500 steps/s | com_z=0.125 | up=0.810 | vx=+0.110"],
+            returncode=0,
+        )
+        with mock.patch("training_bridge.subprocess.Popen", return_value=fake) as mpopen:
+            # Omit `trainer` — should infer locomotion from `skill`.
+            code, payload = state.start_training(
+                {
+                    "backend": "local",
+                    "preset": "cpu-smoke",
+                    "skill": "lying_to_crawl",
+                    "timesteps": 1024,
+                    "episode_len": 500,
+                    "dry_run": True,
+                }
+            )
+            self.assertEqual(code, 202)
+            cfg = payload["active_config"]
+            self.assertEqual(cfg["trainer"], "locomotion")
+            self.assertEqual(cfg["skill"], "lying_to_crawl")
+            self.assertEqual(cfg["stage"], "lying_to_crawl")
+            self.assertEqual(cfg["episode_len"], 500)
+            cmd = mpopen.call_args.args[0]
+            self.assertIn(str(tb.LOCO_TRAINER_SCRIPT), cmd)
+            self.assertIn("--skill", cmd)
+            self.assertIn("lying_to_crawl", cmd)
+            self.assertIn("--episode-len", cmd)
+            self.assertIn("500", cmd)
+            self.assertNotIn("--stage", cmd)
+            self.assertFalse(mpopen.call_args.kwargs["shell"])
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if state.status_payload()["job_state"] == "succeeded":
+                    break
+                time.sleep(0.02)
+            st = state.status_payload()
+            self.assertEqual(st["job_state"], "succeeded")
+            self.assertEqual(len(st["metrics"]), 1)
+            self.assertAlmostEqual(st["metrics"][0]["com_z"], 0.125)
+            self.assertAlmostEqual(st["metrics"][0]["upright"], 0.810)
+            self.assertAlmostEqual(st["metrics"][0]["vx"], 0.110)
 
 
 if __name__ == "__main__":

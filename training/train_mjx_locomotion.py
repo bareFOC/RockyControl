@@ -51,11 +51,11 @@ DEFAULT_HISTORY_LEN = 5
 COMMAND_DIM = 4  # [vx, vy, vyaw, target_height]
 ACT_DIM = 22
 DEFAULT_HIDDEN_DIM = 128
-DEFAULT_TORQUE_NM = 0.90
+DEFAULT_TORQUE_NM = 0.40
 CMD_RESAMPLE_STEPS = 250
 HUMAN_LIKE_GAIT_SKILLS = ("walk_rough", "jog", "run", "stairs_blind", "walk_slippery")
 FLIGHT_GAIT_SKILLS = ("jog", "run")
-PRONE_CRAWL_SKILLS = ("crawl", "military_crawl")
+PRONE_CRAWL_SKILLS = ("crawl", "military_crawl", "lying_to_crawl")
 FOOT_CONTACT_THRESHOLD_M = 0.010
 FOOT_BOX_HALF_Z_M = 0.0124955
 TOE_BOX_HALF_Z_M = 0.006
@@ -265,6 +265,27 @@ SKILL_PRESETS: Dict[str, SkillPreset] = {
             ("torque", -0.005),
         ),
     ),
+    "lying_to_crawl": SkillPreset(
+        name="lying_to_crawl",
+        skill_id=21,
+        description="Transition from lying (supine/prone/side) into stable 4-point crawl posture",
+        max_action_rad=1.10,
+        init_root_z_m=0.065,
+        init_pitch_rad=1.35,  # Target prone crawl orientation; reset() randomizes lying start
+        cmd_vx_range=(0.0, 0.0),
+        cmd_vy_range=(0.0, 0.0),
+        cmd_vyaw_range=(0.0, 0.0),
+        cmd_target_height_range=(0.11, 0.15),
+        reward_weights=(
+            ("lin_vel_track", 0.5),
+            ("ang_vel_track", 0.5),
+            ("height_track", 3.5),
+            ("orientation", 3.0),
+            ("action_rate", -0.01),
+            ("action_mag", -0.002),
+            ("torque", -0.005),
+        ),
+    ),
     "fight": SkillPreset(
         name="fight",
         skill_id=15,
@@ -451,6 +472,16 @@ SKILL_NOMINAL_POSES: Dict[str, Tuple[Tuple[str, str, float], ...]] = {
         ("l_shoulder_roll", "r_shoulder_roll", 0.20),
         ("l_elbow_pitch", "r_elbow_pitch", -0.20),
     ),
+    "lying_to_crawl": (
+        ("l_hip_pitch", "r_hip_pitch", -1.10),
+        ("l_knee_pitch", "r_knee_pitch", 0.90),
+        ("l_ankle_pitch", "r_ankle_pitch", -0.35),
+        ("l_hip_roll", "r_hip_roll", 0.08),
+        ("l_ankle_roll", "r_ankle_roll", -0.08),
+        ("l_shoulder_pitch", "r_shoulder_pitch", -1.15),
+        ("l_shoulder_roll", "r_shoulder_roll", 0.20),
+        ("l_elbow_pitch", "r_elbow_pitch", -0.20),
+    ),
     # Bent-knee wide athletic guard stance.
     "fight": (
         ("l_hip_pitch", "r_hip_pitch", -0.55),
@@ -515,6 +546,7 @@ SKILL_NOMINAL_SINGLE_JOINTS: Dict[str, Tuple[Tuple[str, float], ...]] = {
     "run": (("waist_pitch", 0.08),),
     "crouch": (("waist_pitch", 0.25),),
     "crawl": (("waist_pitch", -0.15),),
+    "lying_to_crawl": (("waist_pitch", -0.15),),
     "fight": (("waist_pitch", 0.12),),
     "military_crawl": (("waist_pitch", -0.08),),
     "walk_slippery": (("waist_pitch", 0.04),),
@@ -531,6 +563,7 @@ SKILL_TARGET_GRAVITY: Dict[str, Tuple[float, float, float]] = {
     "run": (0.08, 0.0, -0.996),
     "crouch": (0.08, 0.0, -0.996),
     "crawl": (0.96, 0.0, -0.26),
+    "lying_to_crawl": (0.96, 0.0, -0.26),
     "fight": (0.06, 0.0, -0.998),
     "military_crawl": (0.99, 0.0, -0.10),
     "walk_slippery": (0.0, 0.0, -1.0),
@@ -1035,7 +1068,16 @@ def build_locomotion_env(
             d = mjx.make_data(self._mjx_model)
 
             yaw = jax.random.uniform(k_yaw, minval=-math.pi, maxval=math.pi)
-            if domain_rand:
+            if skill.name == "lying_to_crawl":
+                k_mode, k_rp = jax.random.split(k_rp)
+                choice = jax.random.randint(k_mode, (), 0, 4)
+                # 0: supine (-pi/2 pitch), 1: prone (+pi/2 pitch), 2: left side (+pi/2 roll), 3: right side (-pi/2 roll)
+                base_pitch = jp.where(choice == 0, -0.5 * math.pi, jp.where(choice == 1, 0.5 * math.pi, 0.0))
+                base_roll = jp.where(choice == 2, 0.5 * math.pi, jp.where(choice == 3, -0.5 * math.pi, 0.0))
+                rp_jit = jax.random.uniform(k_rp, (2,), minval=-0.06, maxval=0.06) if domain_rand else jp.zeros((2,), dtype=jp.float32)
+                roll = base_roll + rp_jit[0]
+                pitch = base_pitch + rp_jit[1]
+            elif domain_rand:
                 rp_jit = jax.random.uniform(k_rp, (2,), minval=-0.06, maxval=0.06)
                 roll = rp_jit[0]
                 pitch = skill.init_pitch_rad + rp_jit[1]
@@ -1343,6 +1385,26 @@ def train_locomotion(
         up = float(metrics.get("eval/episode_upright", float("nan")))
         vx = float(metrics.get("eval/episode_vx", float("nan")))
         print(format_progress_line(num_steps, r, s, sps, cz, up, vx), flush=True)
+
+    # Compatibility shim for JAX >= 0.12 where jax.device_put_replicated was removed.
+    if not hasattr(jax, "device_put_replicated"):
+        import jax.numpy as _jnp
+
+        def _device_put_replicated(x, devices):
+            mesh = jax.sharding.Mesh(list(devices), ("_dev",))
+            sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("_dev"))
+            return jax.tree_util.tree_map(
+                lambda a: jax.device_put(
+                    _jnp.broadcast_to(
+                        _jnp.asarray(a)[None, ...],
+                        (len(devices),) + _jnp.asarray(a).shape,
+                    ),
+                    sharding,
+                ),
+                x,
+            )
+
+        jax.device_put_replicated = _device_put_replicated  # type: ignore[attr-defined]
 
     try:
         _make_inference_fn, params, metrics = ppo.train(

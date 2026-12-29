@@ -5,8 +5,9 @@ Runs on the user's Fedora NVIDIA GPU machine (inside the same `.venv` as JAX/MuJ
 so Rocky Studio's browser/desktop UI can:
   - Detect NVIDIA GPU model, VRAM, driver, JAX CUDA status, and non-interactive
     `google-colab-cli` session/usage status (`GET /health`)
-  - Launch/stop `training/train_mjx_standup.py` safely with allow-listed args on
-    either the `local` or `colab` backend (`POST /train/start`, `/train/stop`)
+  - Launch/stop `training/train_mjx_standup.py` or `training/train_mjx_locomotion.py`
+    safely with allow-listed args on either the `local` or `colab` backend
+    (`POST /train/start`, `/train/stop`)
   - Manage named Google Colab GPU sessions (`POST /colab/session/new`, `/colab/session/stop`)
   - Poll live parsed progress metrics and bounded console logs (`GET /status`)
   - Run `training/audit_torque.py` and return the structured report (`POST /audit`)
@@ -42,14 +43,18 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TRAINING_DIR = REPO_ROOT / "training"
 TRAINER_SCRIPT = TRAINING_DIR / "train_mjx_standup.py"
+LOCO_TRAINER_SCRIPT = TRAINING_DIR / "train_mjx_locomotion.py"
 AUDIT_SCRIPT = TRAINING_DIR / "audit_torque.py"
 AUDIT_OUT = TRAINING_DIR / "torque_audit_report.json"
 
 sys.path.insert(0, str(TRAINING_DIR))
 import train_mjx_standup as trainer_cfg  # noqa: E402
+import train_mjx_locomotion as loco_cfg  # noqa: E402
 
 ALLOWED_PRESETS = ["auto", *trainer_cfg.PRESETS.keys()]
-ALLOWED_STAGES = ["squat", "seated", "supine", "mixed"]
+ALLOWED_TRAINERS = ["standup", "locomotion"]
+ALLOWED_STAGES = ["squat", "seated", "crawl", "supine", "mixed"]
+ALLOWED_SKILLS = list(loco_cfg.SKILL_PRESETS.keys())
 ALLOWED_BACKENDS = ["local", "colab"]
 ALLOWED_ACCELERATORS = ["T4", "L4", "G4", "H100", "A100"]
 DEFAULT_COLAB_SESSION = "rocky-train"
@@ -67,9 +72,55 @@ HARDWARE_RE = re.compile(r"\b(T4|L4|G4|H100|A100|V5E1|V6E1|CPU)\b", re.IGNORECAS
 VARIANT_RE = re.compile(r"\b(GPU|TPU|CPU)\b", re.IGNORECASE)
 
 PROGRESS_RE = re.compile(
-    r"step=\s*(\d+)\s*\|\s*reward=\s*([+-]?\d+(?:\.\d+)?|nan)\s*\|\s*success=\s*([+-]?\d+(?:\.\d+)?|nan)(?:\s*\|\s*(\d+(?:\.\d+)?)\s*steps/s)?",
+    r"step=\s*(\d+)\s*\|\s*reward=\s*([+-]?\d+(?:\.\d+)?|nan)\s*\|\s*success=\s*([+-]?\d+(?:\.\d+)?|nan)"
+    r"(?:\s*\|\s*(\d+(?:\.\d+)?)\s*steps/s)?"
+    r"(?:\s*\|\s*com_z=\s*([+-]?\d+(?:\.\d+)?|nan))?"
+    r"(?:\s*\|\s*up=\s*([+-]?\d+(?:\.\d+)?|nan))?"
+    r"(?:\s*\|\s*vx=\s*([+-]?\d+(?:\.\d+)?|nan))?",
     re.IGNORECASE,
 )
+
+
+def _parse_optional_float(raw: Optional[str]) -> Optional[float]:
+    if raw is None or raw.lower() == "nan":
+        return None
+    return float(raw)
+
+
+def parse_progress_line(line: str, elapsed_s: float = 0.0) -> Optional[Dict[str, Any]]:
+    """Parse a progress line from `train_mjx_standup.py` or `train_mjx_locomotion.py`."""
+    m = PROGRESS_RE.search(line)
+    if m is None:
+        return None
+    step = int(m.group(1))
+    reward = float(m.group(2)) if m.group(2).lower() != "nan" else 0.0
+    success = float(m.group(3)) if m.group(3).lower() != "nan" else 0.0
+    sps = float(m.group(4)) if m.group(4) is not None else 0.0
+    point: Dict[str, Any] = {
+        "step": step,
+        "reward": reward,
+        "success": success,
+        "steps_per_sec": sps,
+        "elapsed_s": round(elapsed_s, 2),
+    }
+    com_z = _parse_optional_float(m.group(5))
+    upright = _parse_optional_float(m.group(6))
+    vx = _parse_optional_float(m.group(7))
+    if com_z is not None:
+        point["com_z"] = com_z
+    if upright is not None:
+        point["upright"] = upright
+    if vx is not None:
+        point["vx"] = vx
+    return point
+
+
+def validate_trainer(trainer: str) -> bool:
+    return isinstance(trainer, str) and trainer in ALLOWED_TRAINERS
+
+
+def validate_skill(skill: str) -> bool:
+    return isinstance(skill, str) and skill in ALLOWED_SKILLS
 
 
 def validate_backend(backend: str) -> bool:
@@ -399,7 +450,19 @@ def resolve_colab_preset(preset: str, accelerator: str) -> str:
     return preset
 
 
-def cloud_checkpoint_filename(stage: str) -> str:
+def cloud_checkpoint_filename(
+    stage: str,
+    *,
+    trainer: str = "standup",
+    skill: Optional[str] = None,
+    preset: Optional[str] = None,
+) -> str:
+    if trainer == "locomotion":
+        if not skill:
+            raise ValueError("skill is required when trainer='locomotion'")
+        if preset:
+            return f"rocky_loco_{skill}_{preset}.pkl"
+        return f"rocky_loco_{skill}.pkl"
     return "rocky_standup_stage_a.pkl" if stage == "supine" else "rocky_standup_stage_b.pkl"
 
 
@@ -413,22 +476,51 @@ def build_colab_exec_script(
     no_dr: bool,
     dry_run: bool,
     remote_out_path: str,
+    trainer: str = "standup",
+    skill: Optional[str] = None,
+    episode_len: Optional[int] = None,
 ) -> str:
     """Generate the self-contained Python script executed on Colab via `colab exec -f`."""
-    trainer_args = [
-        "--preset",
-        preset,
-        "--stage",
-        stage,
-        "--torque-nm",
-        f"{torque_nm:.3f}",
-        "--timesteps",
-        str(timesteps),
-        "--seed",
-        str(seed),
-        "--out",
-        remote_out_path,
-    ]
+    if not validate_trainer(trainer):
+        raise ValueError(f"Invalid trainer '{trainer}'. Allowed: {ALLOWED_TRAINERS}")
+    if trainer == "locomotion":
+        if not skill or not validate_skill(skill):
+            raise ValueError(f"Invalid skill '{skill}'. Allowed: {ALLOWED_SKILLS}")
+        script_name = "train_mjx_locomotion.py"
+        trainer_args = [
+            "--skill",
+            skill,
+            "--preset",
+            preset,
+            "--torque-nm",
+            f"{torque_nm:.3f}",
+            "--timesteps",
+            str(timesteps),
+            "--seed",
+            str(seed),
+            "--out",
+            remote_out_path,
+        ]
+    else:
+        if stage not in ALLOWED_STAGES:
+            raise ValueError(f"Invalid stage '{stage}'. Allowed: {ALLOWED_STAGES}")
+        script_name = "train_mjx_standup.py"
+        trainer_args = [
+            "--preset",
+            preset,
+            "--stage",
+            stage,
+            "--torque-nm",
+            f"{torque_nm:.3f}",
+            "--timesteps",
+            str(timesteps),
+            "--seed",
+            str(seed),
+            "--out",
+            remote_out_path,
+        ]
+    if episode_len is not None:
+        trainer_args.extend(["--episode-len", str(episode_len)])
     if no_dr:
         trainer_args.append("--no-dr")
     if dry_run:
@@ -470,7 +562,7 @@ except ImportError:
         check=True,
     )
 
-trainer_script = os.path.join(REPO_DIR, "training", "train_mjx_standup.py")
+trainer_script = os.path.join(REPO_DIR, "training", {script_name!r})
 cmd = [sys.executable, "-u", trainer_script] + {args_json}
 print(f"[colab] Launching: {{' '.join(cmd)}}", flush=True)
 
@@ -594,7 +686,9 @@ class BridgeState:
                 "job_state": self.job_state,
                 "audit_running": self.audit_running,
                 "allowed_presets": ALLOWED_PRESETS,
+                "allowed_trainers": ALLOWED_TRAINERS,
                 "allowed_stages": ALLOWED_STAGES,
+                "allowed_skills": ALLOWED_SKILLS,
                 "allowed_backends": ALLOWED_BACKENDS,
             }
 
@@ -759,16 +853,44 @@ class BridgeState:
         preset = str(raw.get("preset", "auto"))
         if preset not in ALLOWED_PRESETS:
             return 400, {"error": f"Invalid preset '{preset}'. Allowed: {ALLOWED_PRESETS}"}
+
+        raw_trainer = raw.get("trainer")
+        raw_skill = raw.get("skill")
+        if raw_trainer is None:
+            trainer = "locomotion" if raw_skill is not None else "standup"
+        else:
+            trainer = str(raw_trainer)
+        if not validate_trainer(trainer):
+            return 400, {"error": f"Invalid trainer '{trainer}'. Allowed: {ALLOWED_TRAINERS}"}
+
+        skill: Optional[str] = None
+        if trainer == "locomotion":
+            skill = str(raw_skill) if raw_skill is not None else "walk_rough"
+            if not validate_skill(skill):
+                return 400, {"error": f"Invalid skill '{skill}'. Allowed: {ALLOWED_SKILLS}"}
+        elif raw_skill is not None:
+            return 400, {"error": "Field 'skill' is only valid when trainer='locomotion'."}
+
         stage = str(raw.get("stage", "supine"))
-        if stage not in ALLOWED_STAGES:
+        if trainer == "standup" and stage not in ALLOWED_STAGES:
             return 400, {"error": f"Invalid stage '{stage}'. Allowed: {ALLOWED_STAGES}"}
 
         try:
-            torque_nm = float(raw.get("torque_nm", 0.90))
+            torque_nm = float(raw.get("torque_nm", 0.40))
             timesteps = int(raw.get("timesteps", 0))
             seed = int(raw.get("seed", 42))
         except (TypeError, ValueError):
             return 400, {"error": "torque_nm, timesteps, and seed must be numeric."}
+
+        raw_episode_len = raw.get("episode_len")
+        episode_len: Optional[int] = None
+        if raw_episode_len is not None:
+            try:
+                episode_len = int(raw_episode_len)
+            except (TypeError, ValueError):
+                return 400, {"error": "episode_len must be an integer."}
+            if not (10 <= episode_len <= 10_000):
+                return 400, {"error": "episode_len must be in [10, 10000]."}
 
         if not (0.05 <= torque_nm <= 5.0):
             return 400, {"error": "torque_nm must be in [0.05, 5.0]."}
@@ -778,6 +900,8 @@ class BridgeState:
             return 400, {"error": "seed must be in [0, 2147483647]."}
         no_dr = bool(raw.get("no_dr", False))
         dry_run = bool(raw.get("dry_run", False))
+
+        display_stage = skill if trainer == "locomotion" and skill is not None else stage
 
         if backend == "colab":
             session = str(raw.get("session", self.default_colab_session))
@@ -798,9 +922,18 @@ class BridgeState:
             effective_steps = (
                 timesteps
                 if timesteps > 0
-                else (resolved.default_timesteps_supine if stage == "supine" else resolved.default_timesteps_mixed)
+                else (
+                    resolved.default_timesteps_supine
+                    if (trainer == "standup" and stage == "supine")
+                    else resolved.default_timesteps_mixed
+                )
             )
-            ckpt_name = cloud_checkpoint_filename(stage)
+            ckpt_name = cloud_checkpoint_filename(
+                stage,
+                trainer=trainer,
+                skill=skill,
+                preset=resolved.name if trainer == "locomotion" else None,
+            )
             out_path = TRAINING_DIR / "checkpoints" / "cloud" / ckpt_name
             remote_out_path = f"{REMOTE_REPO_DIR}/training/checkpoints/cloud/{ckpt_name}"
             script_src = build_colab_exec_script(
@@ -812,15 +945,20 @@ class BridgeState:
                 no_dr=no_dr,
                 dry_run=dry_run,
                 remote_out_path=remote_out_path,
+                trainer=trainer,
+                skill=skill,
+                episode_len=episode_len,
             )
             active_config: Dict[str, Any] = {
                 "backend": "colab",
+                "trainer": trainer,
+                "skill": skill,
                 "session": session,
                 "accelerator": accelerator,
                 "preset": resolved.name,
                 "requested_preset": preset,
                 "scope": "cloud",
-                "stage": stage,
+                "stage": display_stage,
                 "torque_nm": torque_nm,
                 "timesteps": effective_steps,
                 "seed": seed,
@@ -830,6 +968,8 @@ class BridgeState:
                 "remote_out_path": remote_out_path,
                 "downloaded_path": None,
             }
+            if episode_len is not None:
+                active_config["episode_len"] = episode_len
             temp_script_path: Optional[str] = None
             with self._lock:
                 if self.job_state == "running" and self.proc is not None and self.proc.poll() is None:
@@ -873,27 +1013,53 @@ class BridgeState:
         effective_steps = (
             timesteps
             if timesteps > 0
-            else (resolved.default_timesteps_supine if stage == "supine" else resolved.default_timesteps_mixed)
+            else (
+                resolved.default_timesteps_supine
+                if (trainer == "standup" and stage == "supine")
+                else resolved.default_timesteps_mixed
+            )
         )
-        out_path = trainer_cfg.default_checkpoint_path(resolved, stage)
-
-        cmd = [
-            sys.executable,
-            "-u",
-            str(TRAINER_SCRIPT),
-            "--preset",
-            preset,
-            "--stage",
-            stage,
-            "--torque-nm",
-            f"{torque_nm:.3f}",
-            "--timesteps",
-            str(effective_steps),
-            "--seed",
-            str(seed),
-            "--out",
-            str(out_path),
-        ]
+        if trainer == "locomotion":
+            assert skill is not None
+            out_path = loco_cfg.default_checkpoint_path(resolved, loco_cfg.SKILL_PRESETS[skill])
+            cmd = [
+                sys.executable,
+                "-u",
+                str(LOCO_TRAINER_SCRIPT),
+                "--skill",
+                skill,
+                "--preset",
+                preset,
+                "--torque-nm",
+                f"{torque_nm:.3f}",
+                "--timesteps",
+                str(effective_steps),
+                "--seed",
+                str(seed),
+                "--out",
+                str(out_path),
+            ]
+        else:
+            out_path = trainer_cfg.default_checkpoint_path(resolved, stage)
+            cmd = [
+                sys.executable,
+                "-u",
+                str(TRAINER_SCRIPT),
+                "--preset",
+                preset,
+                "--stage",
+                stage,
+                "--torque-nm",
+                f"{torque_nm:.3f}",
+                "--timesteps",
+                str(effective_steps),
+                "--seed",
+                str(seed),
+                "--out",
+                str(out_path),
+            ]
+        if episode_len is not None:
+            cmd.extend(["--episode-len", str(episode_len)])
         if no_dr:
             cmd.append("--no-dr")
         if dry_run:
@@ -901,10 +1067,12 @@ class BridgeState:
 
         active_config = {
             "backend": "local",
+            "trainer": trainer,
+            "skill": skill,
             "preset": resolved.name,
             "requested_preset": preset,
             "scope": resolved.scope,
-            "stage": stage,
+            "stage": display_stage,
             "torque_nm": torque_nm,
             "timesteps": effective_steps,
             "seed": seed,
@@ -912,6 +1080,8 @@ class BridgeState:
             "dry_run": dry_run,
             "out_path": str(out_path),
         }
+        if episode_len is not None:
+            active_config["episode_len"] = episode_len
 
         with self._lock:
             if self.job_state == "running" and self.proc is not None and self.proc.poll() is None:
@@ -1006,22 +1176,10 @@ class BridgeState:
             line = raw_line.rstrip("\r\n")
             with self._lock:
                 self.logs.append(line)
-                m = PROGRESS_RE.search(line)
-                if m is not None:
-                    elapsed = max(0.0, time.monotonic() - (self.started_at or time.monotonic()))
-                    step = int(m.group(1))
-                    reward = float(m.group(2)) if m.group(2).lower() != "nan" else 0.0
-                    success = float(m.group(3)) if m.group(3).lower() != "nan" else 0.0
-                    sps = float(m.group(4)) if m.group(4) is not None else 0.0
-                    self.metrics.append(
-                        {
-                            "step": step,
-                            "reward": reward,
-                            "success": success,
-                            "steps_per_sec": sps,
-                            "elapsed_s": round(elapsed, 2),
-                        }
-                    )
+                elapsed = max(0.0, time.monotonic() - (self.started_at or time.monotonic()))
+                point = parse_progress_line(line, elapsed_s=elapsed)
+                if point is not None:
+                    self.metrics.append(point)
         code = proc.wait()
 
         download_args: Optional[Tuple[str, str, str]] = None
