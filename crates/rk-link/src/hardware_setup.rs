@@ -558,8 +558,8 @@ pub fn read_bridge_health_blocking(endpoint: &str) -> Result<BridgeHealthSnapsho
         .xfer(OP_GET_INFO, 0, 0, 0, 0, &[], 400)
         .ok()
         .and_then(|(_, st, _, pl)| {
-            if st == 0 && pl.len() >= 4 {
-                Some(u32::from_le_bytes([pl[0], pl[1], pl[2], pl[3]]))
+            if st == 0 && pl.len() >= 11 {
+                Some(u32::from_le_bytes([pl[7], pl[8], pl[9], pl[10]]))
             } else {
                 None
             }
@@ -580,7 +580,13 @@ fn read_ascii_reg(link: &mut PtLink, bus_id: u8, addr: u8, reg: u16, len: u8) ->
     match link.read_reg(bus_id, addr, reg, len) {
         Ok(bytes) => {
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+            let clean: String = bytes[..end]
+                .iter()
+                .copied()
+                .filter(|&b| (0x20..=0x7E).contains(&b))
+                .map(|b| b as char)
+                .collect();
+            clean.trim().to_string()
         }
         Err(_) => String::new(),
     }
@@ -725,19 +731,31 @@ impl PtLink {
     }
 
     fn read_reg(&mut self, bus: u8, node: u8, reg: u16, len: u8) -> Result<Vec<u8>, String> {
-        let (_, st, _, pl) = self.xfer(
-            OP_READ,
-            bus,
-            node,
-            ((reg >> 8) & 0xFF) as u8,
-            (reg & 0xFF) as u8,
-            &[len],
-            400,
-        )?;
-        if st != 0 {
-            return Err(format!("OP_READ reg=0x{reg:04X} status=0x{st:02X}"));
+        let req = vec![0u8; len as usize];
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match self.xfer(
+                OP_READ,
+                bus,
+                node,
+                ((reg >> 8) & 0xFF) as u8,
+                (reg & 0xFF) as u8,
+                &req,
+                350,
+            ) {
+                Ok((_, 0, _, pl)) if pl.len() == len as usize => return Ok(pl),
+                Ok((_, st, _, _)) => {
+                    last_err = format!("OP_READ reg=0x{reg:04X} status=0x{st:02X}");
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
         }
-        Ok(pl)
+        Err(last_err)
     }
 
     fn xfer(

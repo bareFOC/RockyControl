@@ -8,8 +8,7 @@
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rk_link::hardware_setup::{
-    DEFAULT_PASSTHROUGH_UDP_ENDPOINT, HardwareCommand, HardwareEndpointKind, HardwareTab,
-    normalize_passthrough_endpoint,
+    HardwareCommand, HardwareTab, normalize_passthrough_endpoint,
 };
 
 use crate::{RockyStudioApp, theme};
@@ -34,107 +33,53 @@ impl RockyStudioApp {
                 .stroke(Stroke::new(1.0, border))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_width(sidebar_w - 24.0);
-                    ui.set_min_height(avail_h - 24.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(sidebar_w - 24.0);
+                        ui.set_min_height(avail_h - 24.0);
 
-                    ui.label(
-                        RichText::new("Hardware Setup")
-                            .strong()
-                            .size(15.0)
-                            .color(theme::ink_primary()),
-                    );
-                    ui.label(
-                        RichText::new("bareboot-passthrough v1.1")
-                            .size(11.0)
-                            .color(theme::ink_muted()),
-                    );
-                    ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Hardware Setup")
+                                .strong()
+                                .size(15.0)
+                                .color(theme::ink_primary()),
+                        );
+                        ui.add_space(6.0);
 
-                    // Transport toggle: USB if02 | Wi-Fi :7779
-                    ui.label(
-                        RichText::new("Passthrough Link")
-                            .size(11.5)
-                            .strong()
-                            .color(theme::ink_secondary()),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let usb_sel = self.hardware.endpoint_kind == HardwareEndpointKind::UsbSerial;
-                        if ui
-                            .selectable_label(usb_sel, "USB if02")
-                            .clicked()
-                        {
-                            self.hardware.endpoint_kind = HardwareEndpointKind::UsbSerial;
-                            self.hardware.refresh_ports();
-                            if let Some(p) = self.hardware.detected_ports.first() {
-                                self.hardware.endpoint = p.clone();
-                            }
+                        // Single source of truth: reuse the active robot connection from Home.
+                        if self.connected {
+                            ui.label(
+                                RichText::new(format!("Link: {}", short_endpoint(&self.hardware.endpoint)))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(24, 134, 75)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Not connected — pair on Home")
+                                    .size(11.5)
+                                    .color(theme::ink_muted()),
+                            );
                         }
-                        let wifi_sel = self.hardware.endpoint_kind == HardwareEndpointKind::WifiUdp;
-                        if ui
-                            .selectable_label(wifi_sel, "Wi-Fi :7779")
-                            .clicked()
-                        {
-                            self.hardware.endpoint_kind = HardwareEndpointKind::WifiUdp;
-                            if !self.hardware.endpoint.starts_with("udp://") {
-                                self.hardware.endpoint =
-                                    DEFAULT_PASSTHROUGH_UDP_ENDPOINT.to_string();
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    if self.hardware.endpoint_kind == HardwareEndpointKind::UsbSerial {
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.small_button("Refresh Ports").clicked() {
-                                self.hardware.refresh_ports();
-                                if let Some(p) = self.hardware.detected_ports.first() {
-                                    self.hardware.endpoint = p.clone();
-                                }
+                            ui.label(
+                                RichText::new("Bus")
+                                    .size(11.5)
+                                    .color(theme::ink_secondary()),
+                            );
+                            ui.add(egui::DragValue::new(&mut self.hardware.bus_id).range(0..=15));
+                            let can_scan = !self.hardware.busy;
+                            if ui
+                                .add_enabled(can_scan, egui::Button::new("Scan Bus"))
+                                .clicked()
+                            {
+                                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+                                let bus_id = self.hardware.bus_id;
+                                self.hardware.dispatch(HardwareCommand::ScanBoards {
+                                    endpoint: ep,
+                                    bus_id,
+                                });
                             }
                         });
-                        if !self.hardware.detected_ports.is_empty() {
-                            egui::ComboBox::from_id_salt("hw_usb_port_combo")
-                                .width(sidebar_w - 30.0)
-                                .selected_text(short_endpoint(&self.hardware.endpoint))
-                                .show_ui(ui, |ui| {
-                                    for port in &self.hardware.detected_ports {
-                                        ui.selectable_value(
-                                            &mut self.hardware.endpoint,
-                                            port.clone(),
-                                            short_endpoint(port),
-                                        );
-                                    }
-                                });
-                        }
-                    }
-
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.hardware.endpoint)
-                            .desired_width(sidebar_w - 30.0)
-                            .hint_text("udp://192.168.4.1:7779 or /dev/ttyACM1"),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Bus")
-                                .size(11.5)
-                                .color(theme::ink_secondary()),
-                        );
-                        ui.add(egui::DragValue::new(&mut self.hardware.bus_id).range(0..=15));
-                        let can_scan = !self.hardware.busy;
-                        if ui
-                            .add_enabled(can_scan, egui::Button::new("Scan Bus"))
-                            .clicked()
-                        {
-                            let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
-                            let bus_id = self.hardware.bus_id;
-                            self.hardware.dispatch(HardwareCommand::ScanBoards {
-                                endpoint: ep,
-                                bus_id,
-                            });
-                        }
-                    });
 
                     ui.add_space(14.0);
                     ui.separator();
@@ -201,6 +146,7 @@ impl RockyStudioApp {
                             );
                         });
                     }
+                    });
                 });
 
             // ── Main Content Pane ───────────────────────────────────────────
@@ -208,6 +154,7 @@ impl RockyStudioApp {
                 .fill(canvas_bg)
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
+                    ui.vertical(|ui| {
                     let content_w = ui.available_width().max(320.0);
                     ui.set_min_width(content_w);
 
@@ -231,6 +178,7 @@ impl RockyStudioApp {
                             HardwareTab::HealthPower => self.render_hw_health_tab(ui),
                             HardwareTab::FirmwareOta => self.render_hw_firmware_tab(ui),
                         }
+                    });
                     });
                 });
         });
@@ -439,7 +387,7 @@ impl RockyStudioApp {
             if ui
                 .add_enabled(
                     !self.hardware.busy,
-                    egui::Button::new("Bridge → Download Mode"),
+                    egui::Button::new("Bridge to Download"),
                 )
                 .clicked()
             {

@@ -542,6 +542,12 @@ impl RockyStudioApp {
         {
             self.discovery_auto_connected_addr = Some(addr.clone());
             self.pair_sheet_open = false;
+            let host = addr.split(':').next().unwrap_or(addr.as_str());
+            self.hardware.endpoint_kind = rk_link::hardware_setup::HardwareEndpointKind::WifiUdp;
+            self.hardware.endpoint = format!(
+                "udp://{host}:{}",
+                rk_link::hardware_setup::DEFAULT_PASSTHROUGH_UDP_PORT
+            );
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.connect_udp_endpoint(&addr, TransportKind::WifiUdp);
