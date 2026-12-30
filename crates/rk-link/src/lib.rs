@@ -1,6 +1,7 @@
 //! Layer 4 — `RobotTransport` trait & Stage 1 Sim / Stage 2 Serial backends (`rk-link`).
 
 pub mod discovery;
+pub mod hardware_setup;
 pub mod skill_upload;
 
 pub use discovery::{

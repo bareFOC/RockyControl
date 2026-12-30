@@ -11,6 +11,7 @@ mod action_studio;
 mod calibration_tab;
 mod control_screen;
 mod dashboard_screen;
+mod hardware_screen;
 mod mcp_bridge;
 mod mcp_drawer;
 mod responsive;
@@ -119,6 +120,7 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppScreen {
     Dashboard,
+    Hardware,
     Control,
     Train,
 }
@@ -320,6 +322,10 @@ pub struct RockyStudioApp {
     pub(crate) scan_started_at_sec: Option<f64>,
     pub(crate) discovery_auto_connected_addr: Option<String>,
     pub(crate) discovery_now_ms: u64,
+    /// When true, the DJI-style Nearby Robots pairing bottom sheet is visible over Dashboard.
+    pub(crate) pair_sheet_open: bool,
+    /// Integrated `bareConfig`-style hardware commissioning workbench state.
+    pub hardware: rk_link::hardware_setup::HardwareSetupState,
     pub mcp: McpUiState,
     /// Native-only consumer half of the HTTP→egui MCP bridge (desktop only).
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -439,6 +445,8 @@ impl RockyStudioApp {
             scan_started_at_sec: None,
             discovery_auto_connected_addr: None,
             discovery_now_ms: 0,
+            pair_sheet_open: false,
+            hardware: rk_link::hardware_setup::HardwareSetupState::default(),
             mcp: McpUiState::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             mcp_bridge_rx: None,
@@ -533,6 +541,7 @@ impl RockyStudioApp {
             && self.discovery_auto_connected_addr.as_deref() != Some(addr.as_str())
         {
             self.discovery_auto_connected_addr = Some(addr.clone());
+            self.pair_sheet_open = false;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.connect_udp_endpoint(&addr, TransportKind::WifiUdp);
@@ -1137,6 +1146,7 @@ impl RockyStudioApp {
             .frame(egui::Frame::new().fill(theme::bg_canvas()))
             .show(ui, |ui| match self.active_screen {
                 AppScreen::Dashboard => self.render_dashboard_screen(ui),
+                AppScreen::Hardware => self.render_hardware_screen(ui),
                 AppScreen::Control => self.render_control_screen(ui),
                 AppScreen::Train => self.render_train_screen(ui),
             });

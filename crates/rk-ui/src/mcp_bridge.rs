@@ -562,6 +562,87 @@ impl McpHost for RockyStudioApp {
         }
     }
 
+    fn hw_scan_bus(&mut self, endpoint: Option<&str>, bus_id: u8) -> Result<serde_json::Value, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (endpoint, bus_id);
+            Err("hw_scan_bus is not available in browser WASM.".to_string())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ep = endpoint
+                .map(rk_link::hardware_setup::normalize_passthrough_endpoint)
+                .unwrap_or_else(|| {
+                    rk_link::hardware_setup::normalize_passthrough_endpoint(&self.hardware.endpoint)
+                });
+            let rows = rk_link::hardware_setup::scan_boards_blocking(&ep, bus_id)?;
+            let boards: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|r| {
+                    let slots: Vec<serde_json::Value> = r
+                        .mag_slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            serde_json::json!({
+                                "slot": i,
+                                "active": s.active,
+                                "norm_mt": s.norm_mt,
+                                "bx_mt": s.bx_mt,
+                                "by_mt": s.by_mt,
+                                "bz_mt": s.bz_mt,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "addr": format!("0x{:02X}", r.addr),
+                        "board_name": r.board_name,
+                        "joint_names": r.joint_names,
+                        "sensor_map": r.sensor_map,
+                        "active_sensor_count": r.active_sensor_count,
+                        "mag_slots": slots,
+                        "status": r.status_note,
+                    })
+                })
+                .collect();
+            self.hardware.boards = rows;
+            Ok(serde_json::json!({
+                "endpoint": ep,
+                "bus_id": bus_id,
+                "board_count": boards.len(),
+                "boards": boards,
+            }))
+        }
+    }
+
+    fn hw_board_health(&mut self, endpoint: Option<&str>) -> Result<serde_json::Value, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = endpoint;
+            Err("hw_board_health is not available in browser WASM.".to_string())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ep = endpoint
+                .map(rk_link::hardware_setup::normalize_passthrough_endpoint)
+                .unwrap_or_else(|| {
+                    rk_link::hardware_setup::normalize_passthrough_endpoint(&self.hardware.endpoint)
+                });
+            let snap = rk_link::hardware_setup::read_bridge_health_blocking(&ep)?;
+            let out = serde_json::json!({
+                "endpoint": ep,
+                "fw_version": format!("0x{:08X}", snap.fw_version),
+                "reset_reason": snap.reset_reason,
+                "boot_failures": snap.boot_failures,
+                "control_ticks": snap.control_ticks,
+                "max_step_us": snap.max_step_us,
+                "crash_len": snap.crash_len,
+            });
+            self.hardware.bridge_health = Some(snap);
+            Ok(out)
+        }
+    }
+
     fn list_devices(&self) -> serde_json::Value {
         let devices: Vec<serde_json::Value> = self
             .discovery
@@ -640,6 +721,7 @@ impl McpHost for RockyStudioApp {
     fn active_screen_name(&self) -> &'static str {
         match self.active_screen {
             AppScreen::Dashboard => "dashboard",
+            AppScreen::Hardware => "hardware",
             AppScreen::Control => "control",
             AppScreen::Train => "train",
         }
@@ -648,6 +730,7 @@ impl McpHost for RockyStudioApp {
     fn navigate_screen(&mut self, screen: &str) -> Result<(), String> {
         let target = match screen {
             "dashboard" => AppScreen::Dashboard,
+            "hardware" => AppScreen::Hardware,
             "control" => AppScreen::Control,
             "train" => {
                 self.open_train_screen();

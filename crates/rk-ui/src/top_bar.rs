@@ -46,6 +46,7 @@ impl RockyStudioApp {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let is_home = self.active_screen == AppScreen::Dashboard;
+                    let is_hw = self.active_screen == AppScreen::Hardware;
                     let is_train = self.active_screen == AppScreen::Train;
                     let is_teach = self.active_screen == AppScreen::Control
                         && self.model.requested_mode == ControlMode::Teach;
@@ -84,6 +85,33 @@ impl RockyStudioApp {
                         self.viewport
                             .orbit
                             .apply_preset(rk_viewport::CameraPreset::Front);
+                    }
+
+                    let hw_fg = if is_hw {
+                        Color32::WHITE
+                    } else {
+                        theme::ink_secondary()
+                    };
+                    if theme::icon_button(
+                        ui,
+                        "Hardware",
+                        hw_fg,
+                        if is_hw {
+                            theme::accent_primary()
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                        Stroke::NONE,
+                        Vec2::new(seg_w + 12.0, seg_h),
+                        CornerRadius::same(6),
+                        12.5,
+                        13.0,
+                        theme::paint_tools_icon,
+                    )
+                    .on_hover_text("Hardware setup (Boards & Sensors, Joints & Zero, Health, OTA)")
+                    .clicked()
+                    {
+                        self.active_screen = AppScreen::Hardware;
                     }
 
                     let train_fg = if is_train {

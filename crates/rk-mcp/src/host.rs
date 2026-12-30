@@ -116,6 +116,14 @@ pub trait McpHost {
         })
     }
 
+    fn hw_scan_bus(&mut self, _endpoint: Option<&str>, _bus_id: u8) -> Result<serde_json::Value, String> {
+        Err("hw_scan_bus is not supported on this host backend.".to_string())
+    }
+
+    fn hw_board_health(&mut self, _endpoint: Option<&str>) -> Result<serde_json::Value, String> {
+        Err("hw_board_health is not supported on this host backend.".to_string())
+    }
+
     /// Sends a Wi-Fi provisioning request (`auto` / `ap` / `sta` / `off`) using the
     /// shared `rk_fw_core::ble_prov` contract. Returns explicit async state
     /// (`"pairing"` | `"ready"` | `"failed"`).

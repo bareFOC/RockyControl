@@ -91,33 +91,31 @@ async fn main(spawner: Spawner) {
     bench_sim::run_all();
     Timer::after(Duration::from_millis(250)).await;
 
-    // Two native hardware I2C buses avoiding USB pins (GPIO19/20) and UART0 (GPIO43/44):
-    //   Bus 0 = Lower Body (`I2C0`: GPIO8 SCL / GPIO9 SDA)
-    //   Bus 1 = Upper Body (`I2C1`: GPIO10 SCL / GPIO11 SDA)
+    // Hardware I2C servo bus avoiding USB pins (GPIO19/20) and UART0 (GPIO43/44):
+    //   Bus 0 (`I2C0`): GPIO40 (SCL), GPIO41 (SDA)
+    //   Pull-up power rail: GPIO39 driven HIGH as push-pull output.
     #[cfg(feature = "i2c-servo-bus")]
     {
+        use esp_hal::gpio::{Level, Output, OutputConfig};
         use esp_hal::i2c::master::{BusTimeout, Config, I2c};
         use esp_hal::time::Rate;
         use static_cell::StaticCell;
 
+        let i2c_pullup = Output::new(peripherals.GPIO39, Level::High, OutputConfig::default());
+        core::mem::forget(i2c_pullup);
+
         let config = Config::default()
-            .with_frequency(Rate::from_khz(1_000))
+            .with_frequency(Rate::from_khz(400))
             .with_timeout(BusTimeout::BusCycles(20));
 
         static BUS0: StaticCell<hardware_i2c::Esp32I2cMaster> = StaticCell::new();
-        static BUS1: StaticCell<hardware_i2c::Esp32I2cMaster> = StaticCell::new();
 
         let i2c0 = I2c::new(peripherals.I2C0, config)
             .expect("configure I2C0 servo bus")
-            .with_scl(peripherals.GPIO8)
-            .with_sda(peripherals.GPIO9);
-        let i2c1 = I2c::new(peripherals.I2C1, config)
-            .expect("configure I2C1 servo bus")
-            .with_scl(peripherals.GPIO10)
-            .with_sda(peripherals.GPIO11);
+            .with_scl(peripherals.GPIO40)
+            .with_sda(peripherals.GPIO41);
 
         i3c_servo::set_i3c_bus_transport(0, BUS0.init(hardware_i2c::Esp32I2cMaster::new(i2c0)));
-        i3c_servo::set_i3c_bus_transport(1, BUS1.init(hardware_i2c::Esp32I2cMaster::new(i2c1)));
         i3c_servo::init_i3c_servo_bus();
     }
 

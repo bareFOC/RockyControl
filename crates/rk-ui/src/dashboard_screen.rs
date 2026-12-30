@@ -74,6 +74,11 @@ impl RockyStudioApp {
                     ui.add_space(24.0);
                 });
             });
+
+        // DJI-style modal bottom sheet for discovering and pairing a new nearby robot
+        if self.pair_sheet_open {
+            self.render_pairing_bottom_sheet(ui);
+        }
     }
 
     fn render_active_session_banner(&mut self, ui: &mut egui::Ui) {
@@ -200,6 +205,7 @@ impl RockyStudioApp {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let scan_label = if scanning { "Stop" } else { "Rescan" };
                         let scan_btn = egui::Button::new(
                             RichText::new(scan_label)
@@ -224,13 +230,30 @@ impl RockyStudioApp {
                                 theme::accent_primary()
                             },
                         ))
-                        .min_size(Vec2::new(76.0, 32.0))
+                        .min_size(Vec2::new(72.0, 32.0))
                         .corner_radius(CornerRadius::same(16));
                         if ui.add(scan_btn).clicked() {
                             if scanning {
                                 self.discovery.stop_scan();
                                 self.scan_started_at_sec = None;
                             } else {
+                                self.scan_started_at_sec = Some(ui.input(|i| i.time));
+                                self.discovery.start_scan();
+                            }
+                        }
+
+                        let pair_btn = egui::Button::new(
+                            RichText::new("Pair Sheet")
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme::accent_primary())
+                        .min_size(Vec2::new(82.0, 32.0))
+                        .corner_radius(CornerRadius::same(16));
+                        if ui.add(pair_btn).clicked() {
+                            self.pair_sheet_open = true;
+                            if !self.discovery.is_scanning() {
                                 self.scan_started_at_sec = Some(ui.input(|i| i.time));
                                 self.discovery.start_scan();
                             }
@@ -285,52 +308,7 @@ impl RockyStudioApp {
                         ui.add_space(6.0);
                     }
                     if let Some(dev) = pair_req {
-                        match dev.medium {
-                            LinkMedium::Ble => {
-                                let ssid = (!self.sta_ssid_input.trim().is_empty())
-                                    .then_some(self.sta_ssid_input.trim());
-                                let pass = (!self.sta_pass_input.is_empty())
-                                    .then_some(self.sta_pass_input.as_str());
-                                self.discovery.request_pair(
-                                    &dev.id,
-                                    self.wifi_hint,
-                                    ssid,
-                                    pass,
-                                );
-                            }
-                            LinkMedium::WifiUdp => {
-                                if let Some(addr) = dev.udp_addr() {
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    {
-                                        self.connect_udp_endpoint(&addr, TransportKind::WifiUdp);
-                                    }
-                                    #[cfg(target_arch = "wasm32")]
-                                    {
-                                        let _ = addr;
-                                    }
-                                }
-                            }
-                            LinkMedium::UsbNetUdp => {
-                                let addr = dev
-                                    .udp_addr()
-                                    .unwrap_or_else(|| "10.42.0.2:7777".to_string());
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    self.connect_udp_endpoint(
-                                        &addr,
-                                        TransportKind::UsbNetworkingUdp,
-                                    );
-                                }
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    let _ = addr;
-                                }
-                            }
-                            LinkMedium::UsbSerial => {
-                                self.selected_transport_ui = TransportKind::UsbSerialStage2;
-                                self.connect_active_transport();
-                            }
-                        }
+                        self.trigger_device_connect(&dev);
                     }
                 }
 
@@ -467,6 +445,240 @@ impl RockyStudioApp {
                         });
                 }
             });
+    }
+
+    fn render_pairing_bottom_sheet(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let scrim_col = Color32::from_black_alpha(140);
+
+        // 1. Dimmed backdrop scrim (click outside the sheet to dismiss)
+        let mut close_requested = false;
+        egui::Area::new(egui::Id::unique("rocky_pair_sheet_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(&ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, 0.0, scrim_col);
+                if resp.clicked() {
+                    close_requested = true;
+                }
+            });
+
+        // 2. Rounded bottom sheet anchored at the bottom with safe-area padding
+        let sheet_w = screen.width().min(600.0).max(300.0);
+        let sheet_x = screen.center().x - sheet_w * 0.5;
+        let max_sheet_h = (screen.height() * 0.62).max(260.0);
+        let bottom_pad = 22.0_f32;
+        let scanning = self.discovery.is_scanning();
+        let pair_state = self.discovery.pair_state().clone();
+        let devices: Vec<DiscoveredDevice> = self.discovery.devices().to_vec();
+        let now_sec = ctx.input(|i| i.time);
+        let scan_elapsed = self
+            .scan_started_at_sec
+            .map(|s| (now_sec - s).max(0.0))
+            .unwrap_or(0.0);
+
+        let mut pair_req: Option<DiscoveredDevice> = None;
+
+        egui::Area::new(egui::Id::unique("rocky_pair_sheet"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -bottom_pad))
+            .show(&ctx, |ui| {
+                let _ = sheet_x;
+                egui::Frame::new()
+                    .fill(theme::bg_panel())
+                    .corner_radius(CornerRadius {
+                        nw: 20,
+                        ne: 20,
+                        sw: 16,
+                        se: 16,
+                    })
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 20,
+                        top: 12,
+                        bottom: 20,
+                    })
+                    .stroke(Stroke::new(1.2, theme::border_strong()))
+                    .show(ui, |ui| {
+                        ui.set_width((sheet_w - 40.0).max(260.0));
+                        ui.set_max_height(max_sheet_h);
+
+                        // Drag handle pill
+                        ui.vertical_centered(|ui| {
+                            let (handle, _) = ui.allocate_exact_size(
+                                Vec2::new(42.0, 5.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                handle,
+                                3.0,
+                                theme::border_strong(),
+                            );
+                        });
+                        ui.add_space(10.0);
+
+                        // Header row: title + scanning pulse + Rescan/Stop + Close
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Connect a Nearby Robot")
+                                    .strong()
+                                    .size(17.5)
+                                    .color(theme::ink_primary()),
+                            );
+                            if scanning {
+                                ui.add_space(4.0);
+                                let pulse = (0.45 + 0.55 * (now_sec * 4.5).sin().abs()) as f32;
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                                ui.painter().circle_filled(
+                                    dot_rect.center(),
+                                    4.0,
+                                    theme::accent_primary().gamma_multiply(pulse),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Close").size(12.5))
+                                            .min_size(Vec2::new(62.0, 32.0))
+                                            .corner_radius(CornerRadius::same(16)),
+                                    )
+                                    .clicked()
+                                {
+                                    close_requested = true;
+                                }
+                                let scan_lbl = if scanning { "Stop" } else { "Rescan" };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(scan_lbl)
+                                                .strong()
+                                                .size(12.5)
+                                                .color(theme::accent_primary()),
+                                        )
+                                        .fill(theme::accent_primary_soft())
+                                        .stroke(Stroke::new(1.0, theme::accent_primary()))
+                                        .min_size(Vec2::new(72.0, 32.0))
+                                        .corner_radius(CornerRadius::same(16)),
+                                    )
+                                    .clicked()
+                                {
+                                    if scanning {
+                                        self.discovery.stop_scan();
+                                        self.scan_started_at_sec = None;
+                                    } else {
+                                        self.scan_started_at_sec = Some(now_sec);
+                                        self.discovery.start_scan();
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Tap any discovered robot below to pair over BLE and hand off to Wi-Fi UDP automatically.",
+                            )
+                            .size(12.5)
+                            .color(theme::ink_secondary()),
+                        );
+                        ui.add_space(12.0);
+
+                        // Permission hint banner
+                        if let Some(hint) = self.discovery.permission_hint() {
+                            egui::Frame::new()
+                                .fill(theme::accent_drive_soft())
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .stroke(Stroke::new(1.0, theme::accent_drive()))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(hint).size(12.0).color(theme::ink_primary()),
+                                    );
+                                });
+                            ui.add_space(10.0);
+                        }
+
+                        // Inline 3-step pairing progress strip
+                        if pair_state.is_active_strip() {
+                            self.render_pair_progress_strip(ui, &pair_state);
+                            ui.add_space(10.0);
+                        }
+
+                        // Scrollable discovered devices list
+                        if devices.is_empty() {
+                            self.render_empty_discovery_state(ui, scanning, scan_elapsed);
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("rocky_pair_sheet_devices")
+                                .max_height((max_sheet_h - 160.0).max(120.0))
+                                .show(ui, |ui| {
+                                    for dev in &devices {
+                                        if self.render_discovered_device_row(
+                                            ui,
+                                            dev,
+                                            pair_state.is_busy(),
+                                        ) {
+                                            pair_req = Some(dev.clone());
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if let Some(dev) = pair_req {
+            self.trigger_device_connect(&dev);
+        }
+        if close_requested {
+            self.pair_sheet_open = false;
+        }
+    }
+
+    fn trigger_device_connect(&mut self, dev: &DiscoveredDevice) {
+        match dev.medium {
+            LinkMedium::Ble => {
+                let ssid = (!self.sta_ssid_input.trim().is_empty())
+                    .then_some(self.sta_ssid_input.trim());
+                let pass = (!self.sta_pass_input.is_empty())
+                    .then_some(self.sta_pass_input.as_str());
+                self.discovery
+                    .request_pair(&dev.id, self.wifi_hint, ssid, pass);
+            }
+            LinkMedium::WifiUdp => {
+                if let Some(addr) = dev.udp_addr() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.connect_udp_endpoint(&addr, TransportKind::WifiUdp);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = addr;
+                    }
+                }
+            }
+            LinkMedium::UsbNetUdp => {
+                let addr = dev
+                    .udp_addr()
+                    .unwrap_or_else(|| "10.42.0.2:7777".to_string());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.connect_udp_endpoint(&addr, TransportKind::UsbNetworkingUdp);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = addr;
+                }
+            }
+            LinkMedium::UsbSerial => {
+                self.selected_transport_ui = TransportKind::UsbSerialStage2;
+                self.connect_active_transport();
+            }
+        }
     }
 
     fn render_pair_progress_strip(&mut self, ui: &mut egui::Ui, state: &PairState) {

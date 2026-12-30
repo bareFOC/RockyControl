@@ -91,6 +91,31 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "hw_scan_bus",
+            "Scan Connected Boards & Sensors",
+            "Scans a downstream actuator bus over bareboot-passthrough (USB if02 or Wi-Fi UDP :7779) and returns board names, joint names, REG_SENSOR_MAP, active Hall sensor counts, and |B| norms.",
+            object(
+                json!({
+                    "endpoint": { "type": "string", "description": "Optional passthrough endpoint (e.g. /dev/ttyACM1 or udp://192.168.4.1:7779)" },
+                    "bus_id": integer("Downstream bus index (0..=15, default 0)"),
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "hw_board_health",
+            "Read Bridge Health",
+            "Reads BUS_LOCAL diagnostics (fw_version, reset_reason, boot_failures, control_ticks, max_step_us, crash_len) over bareboot-passthrough.",
+            object(
+                json!({
+                    "endpoint": { "type": "string", "description": "Optional passthrough endpoint (e.g. /dev/ttyACM1 or udp://192.168.4.1:7779)" },
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
             "robot_wifi_provision",
             "Provision Robot Wi-Fi",
             "Selects Wi-Fi mode (auto, ap, sta, or off) and optional SSID/password/channel using the shared rk_fw_core::ble_prov contract. Returns explicit async state: pairing | ready | failed.",

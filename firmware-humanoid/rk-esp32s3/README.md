@@ -43,8 +43,8 @@ Excluded from `firmware-humanoid/Cargo.toml` so default workspace builds stay un
 | Function | Peripheral | Pins |
 |---|---|---|
 | USB-OTG FS / Flashing | `USB_FS` / USB-Serial-JTAG | `GPIO19` (D−), `GPIO20` (D+) |
-| Servo Bus 0 (Lower Body) | `I2C0` @ 1 MHz Fm+ | `GPIO8` (SCL), `GPIO9` (SDA) |
-| Servo Bus 1 (Upper Body) | `I2C1` @ 1 MHz Fm+ | `GPIO10` (SCL), `GPIO11` (SDA) |
+| Servo Bus 0 | `I2C0` @ 400 kHz Fm | `GPIO40` (SCL), `GPIO41` (SDA) |
+| Servo Bus Pull-Up Power | GPIO output (HIGH) | `GPIO39` |
 | Status LED | GPIO output | `GPIO2` (override `status_led_pin!`) |
 
 ## Flash Partition Plan (4 MiB Embedded Flash)

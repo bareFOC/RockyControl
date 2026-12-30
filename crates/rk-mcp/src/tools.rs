@@ -842,6 +842,25 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                 let payload = self.host.list_devices();
                 self.ok_json(name, "list_devices", payload)
             }
+            "hw_scan_bus" => {
+                let endpoint = args.get("endpoint").and_then(Value::as_str);
+                let bus_id = args
+                    .get("bus_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(15) as u8;
+                match self.host.hw_scan_bus(endpoint, bus_id) {
+                    Ok(payload) => self.ok_json(name, "hw_scan_bus", payload),
+                    Err(e) => self.err_result(name, "hw_scan_bus", e),
+                }
+            }
+            "hw_board_health" => {
+                let endpoint = args.get("endpoint").and_then(Value::as_str);
+                match self.host.hw_board_health(endpoint) {
+                    Ok(payload) => self.ok_json(name, "hw_board_health", payload),
+                    Err(e) => self.err_result(name, "hw_board_health", e),
+                }
+            }
             "robot_wifi_provision" => {
                 let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");
                 let ssid = args.get("ssid").and_then(Value::as_str);
