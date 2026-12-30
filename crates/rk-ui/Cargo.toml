@@ -16,6 +16,7 @@ rk-mcp.workspace = true
 
 egui.workspace = true
 egui_plot.workspace = true
+bareconfig-panels.workspace = true
 craft-ui.workspace = true
 craft-keymap.workspace = true
 gilrs.workspace = true

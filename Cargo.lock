@@ -170,6 +170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bareconfig-panels"
+version = "0.1.0"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "barefoc-master"
 version = "0.1.0"
 source = "git+https://github.com/bareFOC/barefoc-master.git?rev=6c3d27634505b017e7a074738751edf55dffaf80#6c3d27634505b017e7a074738751edf55dffaf80"
@@ -3025,6 +3032,7 @@ dependencies = [
 name = "rk-ui"
 version = "0.1.0"
 dependencies = [
+ "bareconfig-panels",
  "craft-keymap",
  "craft-ui",
  "egui",

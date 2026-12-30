@@ -1,15 +1,19 @@
 //! Integrated `bareConfig`-style Hardware commissioning screen.
 //!
-//! Layout:
-//! - Left sidebar: compact transport selector (USB `if02` / Wi-Fi UDP `:7779`),
-//!   bus ID, `Scan Bus`, and the 4 workbench tabs:
-//!   `Boards & Sensors`, `Joints & Zero`, `Health & Power`, `Firmware (OTA)`.
-//! - Main pane: the active tab backed by `rk_link::hardware_setup::HardwareSetupState`.
+//! Renders the **exact same** 4 shared panel functions from `bareconfig-panels`
+//! (`Boards & Sensors`, `Joints & Zero`, `Health & Power`, `Firmware (OTA)`) while
+//! keeping advanced FOC bench tools (oscilloscope, vector scope, hex inspector,
+//! traffic sniffer, BSP pin editor, SWD bootloader flasher) exclusively in `bareConfig`.
+//!
+//! Connection is inherited automatically from **Home** (single active robot link).
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rk_link::hardware_setup::{
-    HardwareCommand, HardwareTab, normalize_passthrough_endpoint,
+use bareconfig_panels::{
+    BoardSensorView, BridgeHealthView, MagSlotView, PanelAction, PanelPalette, PanelState,
+    render_boards_sensors_panel, render_firmware_ota_panel, render_health_power_panel,
+    render_joints_zero_panel,
 };
+use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use rk_link::hardware_setup::{HardwareCommand, HardwareTab, normalize_passthrough_endpoint};
 
 use crate::{RockyStudioApp, theme};
 
@@ -17,7 +21,8 @@ impl RockyStudioApp {
     pub(crate) fn render_hardware_screen(&mut self, ui: &mut egui::Ui) {
         self.hardware.poll();
         if self.hardware.busy {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         }
 
         let panel_bg = theme::bg_panel();
@@ -48,9 +53,12 @@ impl RockyStudioApp {
                         // Single source of truth: reuse the active robot connection from Home.
                         if self.connected {
                             ui.label(
-                                RichText::new(format!("Link: {}", short_endpoint(&self.hardware.endpoint)))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(24, 134, 75)),
+                                RichText::new(format!(
+                                    "Link: {}",
+                                    short_endpoint(&self.hardware.endpoint)
+                                ))
+                                .size(11.5)
+                                .color(Color32::from_rgb(24, 134, 75)),
                             );
                         } else {
                             ui.label(
@@ -81,381 +89,224 @@ impl RockyStudioApp {
                             }
                         });
 
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(8.0);
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(8.0);
 
-                    // Sidebar workbench tabs
-                    for tab in HardwareTab::ALL {
-                        let active = self.hardware.active_tab == tab;
-                        let fill = if active {
-                            theme::accent_primary()
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let fg = if active {
-                            Color32::WHITE
-                        } else {
-                            theme::ink_primary()
-                        };
-                        let btn = egui::Button::new(RichText::new(tab.label()).size(13.0).color(fg))
+                        for tab in HardwareTab::ALL {
+                            let active = self.hardware.active_tab == tab;
+                            let fill = if active {
+                                theme::accent_primary()
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if active {
+                                Color32::WHITE
+                            } else {
+                                theme::ink_primary()
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(tab.label()).size(13.0).color(fg),
+                            )
                             .fill(fill)
                             .corner_radius(CornerRadius::same(7))
                             .min_size(Vec2::new(sidebar_w - 28.0, 34.0));
-                        if ui.add(btn).clicked() {
-                            self.hardware.active_tab = tab;
-                            if tab == HardwareTab::HealthPower
-                                && !self.hardware.busy
-                                && self.hardware.bridge_health.is_none()
-                            {
-                                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
-                                self.hardware
-                                    .dispatch(HardwareCommand::ReadBridgeHealth { endpoint: ep });
+                            if ui.add(btn).clicked() {
+                                self.hardware.active_tab = tab;
+                                if tab == HardwareTab::HealthPower
+                                    && !self.hardware.busy
+                                    && self.hardware.bridge_health.is_none()
+                                {
+                                    let ep =
+                                        normalize_passthrough_endpoint(&self.hardware.endpoint);
+                                    self.hardware
+                                        .dispatch(HardwareCommand::ReadBridgeHealth { endpoint: ep });
+                                }
                             }
+                            ui.add_space(4.0);
                         }
-                        ui.add_space(4.0);
-                    }
 
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("Boards: {}", self.hardware.boards.len()))
-                            .size(11.5)
-                            .color(theme::ink_secondary()),
-                    );
-                    let total_sensors: usize = self
-                        .hardware
-                        .boards
-                        .iter()
-                        .map(|b| b.active_sensor_count as usize)
-                        .sum();
-                    ui.label(
-                        RichText::new(format!("Active Hall sensors: {total_sensors}"))
-                            .size(11.5)
-                            .color(theme::ink_secondary()),
-                    );
-                    if self.hardware.busy {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Working…")
-                                    .size(11.5)
-                                    .color(theme::accent_primary()),
-                            );
-                        });
-                    }
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Boards: {}", self.hardware.boards.len()))
+                                .size(11.5)
+                                .color(theme::ink_secondary()),
+                        );
+                        let total_sensors: usize = self
+                            .hardware
+                            .boards
+                            .iter()
+                            .map(|b| b.active_sensor_count as usize)
+                            .sum();
+                        ui.label(
+                            RichText::new(format!("Active Hall sensors: {total_sensors}"))
+                                .size(11.5)
+                                .color(theme::ink_secondary()),
+                        );
+                        if self.hardware.busy {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Working…")
+                                        .size(11.5)
+                                        .color(theme::accent_primary()),
+                                );
+                            });
+                        }
                     });
                 });
 
-            // ── Main Content Pane ───────────────────────────────────────────
+            // ── Main Content Pane (delegated verbatim to bareconfig-panels) ─
             egui::Frame::new()
                 .fill(canvas_bg)
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
-                    let content_w = ui.available_width().max(320.0);
-                    ui.set_min_width(content_w);
+                        let content_w = ui.available_width().max(320.0);
+                        ui.set_min_width(content_w);
 
-                    // Status banner
-                    let banner_color = if self.hardware.last_error.is_some() {
-                        Color32::from_rgb(185, 45, 45)
-                    } else {
-                        theme::ink_secondary()
-                    };
-                    ui.label(
-                        RichText::new(&self.hardware.status_message)
-                            .size(12.5)
-                            .color(banner_color),
-                    );
-                    ui.add_space(10.0);
+                        let banner_color = if self.hardware.last_error.is_some() {
+                            Color32::from_rgb(185, 45, 45)
+                        } else {
+                            theme::ink_secondary()
+                        };
+                        ui.label(
+                            RichText::new(&self.hardware.status_message)
+                                .size(12.5)
+                                .color(banner_color),
+                        );
+                        ui.add_space(10.0);
 
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                        match self.hardware.active_tab {
-                            HardwareTab::BoardsSensors => self.render_hw_boards_tab(ui),
-                            HardwareTab::JointsZero => self.render_hw_joints_tab(ui),
-                            HardwareTab::HealthPower => self.render_hw_health_tab(ui),
-                            HardwareTab::FirmwareOta => self.render_hw_firmware_tab(ui),
+                        let board_views: Vec<BoardSensorView> = self
+                            .hardware
+                            .boards
+                            .iter()
+                            .map(|r| BoardSensorView {
+                                addr: r.addr,
+                                board_name: r.board_name.clone(),
+                                joint_names: r.joint_names.clone(),
+                                sensor_map: r.sensor_map,
+                                mag_slots: r.mag_slots.map(|m| MagSlotView {
+                                    norm_mt: m.norm_mt,
+                                    active: m.active,
+                                }),
+                                active_sensor_count: r.active_sensor_count,
+                                status_note: r.status_note.clone(),
+                            })
+                            .collect();
+                        let health_view = self.hardware.bridge_health.as_ref().map(|h| {
+                            BridgeHealthView {
+                                fw_version: h.fw_version,
+                                reset_reason: h.reset_reason,
+                                boot_failures: h.boot_failures,
+                                control_ticks: h.control_ticks,
+                                max_step_us: h.max_step_us,
+                                crash_len: h.crash_len,
+                            }
+                        });
+                        let palette = PanelPalette {
+                            ink_primary: theme::ink_primary(),
+                            ink_secondary: theme::ink_secondary(),
+                            ink_muted: theme::ink_muted(),
+                            ok_green: Color32::from_rgb(24, 134, 75),
+                        };
+
+                        let mut action = None;
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut pstate = PanelState {
+                                    boards: &board_views,
+                                    selected_node: self.hardware.selected_node,
+                                    busy: self.hardware.busy,
+                                    edit_joint_slot: &mut self.hardware.edit_joint_slot,
+                                    edit_joint_name: &mut self.hardware.edit_joint_name,
+                                    edit_sensor_map: &mut self.hardware.edit_sensor_map,
+                                    bridge_health: health_view.as_ref(),
+                                    firmware_path: &mut self.hardware.firmware_path,
+                                    palette,
+                                };
+                                action = match self.hardware.active_tab {
+                                    HardwareTab::BoardsSensors => {
+                                        render_boards_sensors_panel(ui, &mut pstate)
+                                    }
+                                    HardwareTab::JointsZero => {
+                                        render_joints_zero_panel(ui, &mut pstate)
+                                    }
+                                    HardwareTab::HealthPower => {
+                                        render_health_power_panel(ui, &mut pstate)
+                                    }
+                                    HardwareTab::FirmwareOta => {
+                                        render_firmware_ota_panel(ui, &mut pstate)
+                                    }
+                                };
+                            });
+
+                        if let Some(act) = action {
+                            self.handle_hardware_panel_action(act);
                         }
                     });
-                    });
                 });
         });
     }
 
-    fn render_hw_boards_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Connected Boards & Sensors");
-        ui.add_space(6.0);
-
-        if self.hardware.boards.is_empty() {
-            ui.label(
-                RichText::new("No boards scanned yet. Pick USB if02 or Wi-Fi :7779 and click Scan Bus.")
-                    .color(theme::ink_muted()),
-            );
-            return;
-        }
-
-        let mut clicked_node: Option<u8> = None;
-        egui::Grid::new("hw_boards_sensor_grid")
-            .striped(true)
-            .spacing([14.0, 8.0])
-            .show(ui, |ui| {
-                for h in [
-                    "Addr",
-                    "Board",
-                    "Joints",
-                    "Sensor Map",
-                    "S0..S3 |B| (mT)",
-                    "Active",
-                    "Status",
-                ] {
-                    ui.label(RichText::new(h).strong().color(theme::ink_primary()));
-                }
-                ui.end_row();
-
-                for row in &self.hardware.boards {
-                    let sel = self.hardware.selected_node == Some(row.addr);
-                    if ui
-                        .selectable_label(sel, format!("0x{:02X}", row.addr))
-                        .clicked()
-                    {
-                        clicked_node = Some(row.addr);
-                    }
-                    ui.label(if row.board_name.is_empty() {
-                        "—"
-                    } else {
-                        &row.board_name
-                    });
-                    let jlist: Vec<&str> = row
-                        .joint_names
-                        .iter()
-                        .filter(|s| !s.is_empty())
-                        .map(String::as_str)
-                        .collect();
-                    ui.label(if jlist.is_empty() {
-                        "—".to_string()
-                    } else {
-                        jlist.join(", ")
-                    });
-                    ui.label(match row.sensor_map {
-                        Some(m) => format!("[{},{},{},{}]", m[0], m[1], m[2], m[3]),
-                        None => "—".to_string(),
-                    });
-                    let mag_txt: Vec<String> = row
-                        .mag_slots
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            if s.active {
-                                format!("S{i}:{:.1}", s.norm_mt)
-                            } else {
-                                format!("S{i}:—")
-                            }
-                        })
-                        .collect();
-                    ui.label(RichText::new(mag_txt.join("  ")).monospace().size(11.5));
-                    let count_color = if row.active_sensor_count > 0 {
-                        Color32::from_rgb(24, 134, 75)
-                    } else {
-                        theme::ink_muted()
-                    };
-                    ui.label(
-                        RichText::new(format!("{}", row.active_sensor_count))
-                            .strong()
-                            .color(count_color),
-                    );
-                    ui.label(&row.status_note);
-                    ui.end_row();
-                }
-            });
-
-        if let Some(addr) = clicked_node {
-            self.hardware.select_node(addr);
-        }
-    }
-
-    fn render_hw_joints_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Joints, Sensor Map & NVM Save");
-        ui.add_space(6.0);
-
-        let Some(addr) = self.hardware.selected_node else {
-            ui.label(
-                RichText::new("Scan the bus and select a board row first.").color(theme::ink_muted()),
-            );
-            return;
-        };
-        ui.label(RichText::new(format!("Selected Node: 0x{addr:02X}")).strong());
-        ui.add_space(8.0);
-
-        // Joint slot name editor
-        ui.horizontal(|ui| {
-            ui.label("Joint slot:");
-            for s in 0u8..4 {
-                if ui
-                    .selectable_label(self.hardware.edit_joint_slot == s, format!("J{s}"))
-                    .clicked()
+    fn handle_hardware_panel_action(&mut self, action: PanelAction) {
+        let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+        let bus_id = self.hardware.bus_id;
+        match action {
+            PanelAction::SelectNode(addr) => {
+                self.hardware.select_node(addr);
+            }
+            PanelAction::SelectJointSlot(slot) => {
+                if let Some(addr) = self.hardware.selected_node
+                    && let Some(row) = self.hardware.boards.iter().find(|r| r.addr == addr)
                 {
-                    self.hardware.edit_joint_slot = s;
-                    if let Some(row) = self.hardware.boards.iter().find(|r| r.addr == addr) {
-                        self.hardware.edit_joint_name = row.joint_names[s as usize].clone();
-                    }
+                    self.hardware.edit_joint_name = row.joint_names[slot as usize].clone();
                 }
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Name (max 11 chars):");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.hardware.edit_joint_name)
-                    .desired_width(180.0),
-            );
-            if ui
-                .add_enabled(!self.hardware.busy, egui::Button::new("Write Name"))
-                .clicked()
-            {
-                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+            PanelAction::WriteJointName { addr, slot, name } => {
                 self.hardware.dispatch(HardwareCommand::SetJointName {
                     endpoint: ep,
-                    bus_id: self.hardware.bus_id,
+                    bus_id,
                     addr,
-                    slot: self.hardware.edit_joint_slot,
-                    name: self.hardware.edit_joint_name.clone(),
+                    slot,
+                    name,
                 });
             }
-        });
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label("REG_SENSOR_MAP [M0..M3 -> slot]:");
-            for i in 0..4 {
-                ui.add(egui::DragValue::new(&mut self.hardware.edit_sensor_map[i]).range(0..=3));
-            }
-            if ui
-                .add_enabled(!self.hardware.busy, egui::Button::new("Write Map"))
-                .clicked()
-            {
-                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+            PanelAction::WriteSensorMap { addr, map } => {
                 self.hardware.dispatch(HardwareCommand::SetSensorMap {
                     endpoint: ep,
-                    bus_id: self.hardware.bus_id,
+                    bus_id,
                     addr,
-                    map: self.hardware.edit_sensor_map,
+                    map,
                 });
             }
-        });
-
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.hardware.busy, egui::Button::new("Save to NVM"))
-                .clicked()
-            {
-                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+            PanelAction::SaveConfigNvm { addr } => {
                 self.hardware.dispatch(HardwareCommand::SaveConfigNvm {
                     endpoint: ep,
-                    bus_id: self.hardware.bus_id,
+                    bus_id,
                     addr,
                 });
             }
-            if ui
-                .add_enabled(!self.hardware.busy, egui::Button::new("Reboot Node"))
-                .clicked()
-            {
-                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+            PanelAction::RebootNode { addr } => {
                 self.hardware.dispatch(HardwareCommand::RebootApp {
                     endpoint: ep,
-                    bus_id: self.hardware.bus_id,
+                    bus_id,
                     addr,
                 });
             }
-        });
-    }
-
-    fn render_hw_health_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Bridge & Power Health");
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.hardware.busy, egui::Button::new("Refresh Health"))
-                .clicked()
-            {
-                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+            PanelAction::RefreshBridgeHealth => {
                 self.hardware
                     .dispatch(HardwareCommand::ReadBridgeHealth { endpoint: ep });
             }
-            if ui
-                .add_enabled(
-                    !self.hardware.busy,
-                    egui::Button::new("Bridge to Download"),
-                )
-                .clicked()
-            {
-                let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
+            PanelAction::RebootBridgeDownload => {
                 self.hardware
                     .dispatch(HardwareCommand::RebootBridgeDownload { endpoint: ep });
             }
-        });
-        ui.add_space(10.0);
-
-        if let Some(snap) = &self.hardware.bridge_health {
-            egui::Grid::new("hw_bridge_health_grid")
-                .striped(true)
-                .spacing([18.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Firmware Version");
-                    ui.label(format!("0x{:08X}", snap.fw_version));
-                    ui.end_row();
-                    ui.label("Last Reset Reason");
-                    ui.label(format!("{}", snap.reset_reason));
-                    ui.end_row();
-                    ui.label("Consecutive Boot Failures");
-                    ui.label(format!("{}", snap.boot_failures));
-                    ui.end_row();
-                    ui.label("Control Ticks");
-                    ui.label(format!("{}", snap.control_ticks));
-                    ui.end_row();
-                    ui.label("Max Control Step");
-                    ui.label(format!("{} µs", snap.max_step_us));
-                    ui.end_row();
-                    ui.label("Crash Dump Length");
-                    ui.label(format!("{} B", snap.crash_len));
-                    ui.end_row();
-                });
-        } else {
-            ui.label(
-                RichText::new("Click Refresh Health to read BUS_LOCAL diagnostics from the bridge MCU.")
-                    .color(theme::ink_muted()),
-            );
         }
-    }
-
-    fn render_hw_firmware_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Firmware Update (BareBoot OTA)");
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "Torque must be OFF (Teach mode) before flashing. BareBoot OTA executes safely over the active passthrough link (USB if02 or Wi-Fi UDP :7779).",
-            )
-            .color(theme::ink_secondary()),
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label("Firmware .bin:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.hardware.firmware_path)
-                    .desired_width(320.0)
-                    .hint_text("/path/to/fishyservo-app.bin"),
-            );
-        });
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "Note: Full BareBoot chunked flashing uses bareconfig-core::services::flash; use standalone bareConfig for first-time SWD bootloader bring-up.",
-            )
-            .size(11.5)
-            .color(theme::ink_muted()),
-        );
     }
 }
 
