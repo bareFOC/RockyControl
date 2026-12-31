@@ -19,8 +19,8 @@ members = [
     "apps/rk-android",
 ]
 exclude = [
-    "firmware-humanoid/rk-rp2350",
     "firmware-humanoid/rk-esp32p4",
+    "firmware-humanoid/rk-esp32s3",
 ]
 
 [workspace.package]

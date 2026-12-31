@@ -1,4 +1,4 @@
-//! Shared firmware configuration constants for Rocky MCU targets (RP2350, ESP32-P4, ESP32-S3).
+//! Shared firmware configuration constants for Rocky MCU targets (ESP32-S3, ESP32-P4).
 
 /// Control loop tick rate in Hertz (200 Hz -> 5 ms deterministic period).
 pub const CONTROL_LOOP_HZ: u32 = 200;
@@ -21,7 +21,6 @@ pub const USB_PID_NCM: u16 = 0x524E; // "RN" — Rocky Studio CDC-NCM USB Ethern
 pub const USB_MANUFACTURER: &str = "Rocky Robotics";
 pub const USB_PRODUCT_CDC: &str = "Rocky MCU Link (USB CDC-ACM)";
 pub const USB_PRODUCT_NCM: &str = "Rocky MCU Link (USB Ethernet NCM)";
-pub const USB_SERIAL_RP2350: &str = "ROCKY-RP2350-001";
 pub const USB_SERIAL_ESP32P4: &str = "ROCKY-ESP32P4-001";
 pub const USB_SERIAL_ESP32S3: &str = "ROCKY-ESP32S3-001";
 

@@ -8,7 +8,6 @@
 pub enum BoardKind {
     Esp32S3,
     Esp32P4C6,
-    Rp2350,
     Unknown,
 }
 
@@ -20,8 +19,6 @@ impl BoardKind {
             Self::Esp32S3
         } else if upper.starts_with("ROCKY-ESP32P4") || upper.contains("ESP32-P4") {
             Self::Esp32P4C6
-        } else if upper.starts_with("ROCKY-RP2350") || upper.contains("RP2350") {
-            Self::Rp2350
         } else {
             Self::Unknown
         }
@@ -31,7 +28,6 @@ impl BoardKind {
         match self {
             Self::Esp32S3 => "ESP32-S3",
             Self::Esp32P4C6 => "P4+C6",
-            Self::Rp2350 => "RP2350",
             Self::Unknown => "MCU",
         }
     }
@@ -262,17 +258,6 @@ impl MockDiscoveryProvider {
                 last_seen_ms: 0,
                 remembered: true,
             },
-            DiscoveredDevice {
-                id: "/dev/serial/by-id/ROCKY-RP2350-001".to_string(),
-                name: "ROCKY-RP2350-001".to_string(),
-                board: BoardKind::Rp2350,
-                medium: LinkMedium::UsbNetUdp,
-                rssi_dbm: None,
-                ipv4: Some([10, 42, 0, 2]),
-                ctrl_port: 7777,
-                last_seen_ms: 0,
-                remembered: false,
-            },
         ];
         sort_discovered_devices(&mut devices);
         Self {
@@ -405,7 +390,6 @@ mod tests {
     fn board_kind_infers_from_prefix() {
         assert_eq!(BoardKind::from_name("ROCKY-ESP32S3-001"), BoardKind::Esp32S3);
         assert_eq!(BoardKind::from_name("ROCKY-ESP32P4-002"), BoardKind::Esp32P4C6);
-        assert_eq!(BoardKind::from_name("ROCKY-RP2350-001"), BoardKind::Rp2350);
         assert_eq!(BoardKind::from_name("SomeOtherBoard"), BoardKind::Unknown);
     }
 

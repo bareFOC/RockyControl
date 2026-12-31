@@ -4749,7 +4749,7 @@ impl RobotIo for SimRobotIo {
     }
 
     fn post_tick(&mut self, now_ms: u32) {
-        // Same side effect as the RP2350 board hook: the LED mode was refreshed
+        // Same side effect as the MCU board hook: the LED mode was refreshed
         // from the kernel's safety snapshot earlier in `step_control_tick`.
         // This is intentionally outside `record_tick`, so replay stays bit-exact.
         self.post_tick_calls = self.post_tick_calls.saturating_add(1);

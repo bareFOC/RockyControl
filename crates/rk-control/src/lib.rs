@@ -937,7 +937,7 @@ impl DirectServoKernel {
                 ConfigCmd::SkillUploadBegin { .. }
                 | ConfigCmd::SkillUploadChunk { .. }
                 | ConfigCmd::SkillUploadCommit { .. } => {
-                    // Actual Flash staging/commit lives in `rk-fw-core` / `rk-rp2350`.
+                    // Actual Flash staging/commit lives in `rk-fw-core` / board crates (`rk-esp32s3`, `rk-esp32p4`).
                 }
                 ConfigCmd::CommitFlash => {
                     self.flash_commit_count = self.flash_commit_count.saturating_add(1);

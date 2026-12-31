@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "rk-fw-core",
     "rk-profile-humanoid",
-    "rk-rp2350",
 ]
 # ESP32-P4 and ESP32-S3 require the Espressif esp-hal toolchains
 # (`riscv32imafc-unknown-none-elf` / `xtensa-esp32s3-none-elf`), so they remain

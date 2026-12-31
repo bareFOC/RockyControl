@@ -6,8 +6,8 @@ use rk_proto::{MODEL_CHUNK_BYTES, ModelFormat, ModelInfo, ModelRequest, ModelRes
 
 use crate::{RockyStudioApp, theme};
 
-/// RP2350 Pico 2 reference flash capacity (4 MiB) for footprint budgeting readout.
-const RP2350_FLASH_BYTES: f32 = 4.0 * 1024.0 * 1024.0;
+/// Reference MCU flash capacity (4 MiB) for footprint budgeting readout.
+const MCU_FLASH_BYTES: f32 = 4.0 * 1024.0 * 1024.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct McuModelSyncState {
@@ -34,7 +34,7 @@ impl McuModelSyncState {
 }
 
 impl RockyStudioApp {
-    /// Queries `ModelInfo` from the active transport (Sim MCU or physical RP2350 UDP :7778).
+    /// Queries `ModelInfo` from the active transport (Sim MCU or physical ESP32 UDP :7778).
     pub fn query_mcu_model_info(&mut self) {
         self.mcu_sync.queried_once = true;
         match self.transport.exchange_model(ModelRequest::GetInfo) {
@@ -412,12 +412,12 @@ impl RockyStudioApp {
             theme::section_heading(ui, "MCU Onboard Kinematics Flash");
             theme::muted_caption(
                 ui,
-                "Streams 256 B COBS chunks from RP2350 / ESP32-P4 XIP flash so Rocky Studio loads the exact hardware model automatically.",
+                "Streams 256 B COBS chunks from ESP32-S3 / ESP32-P4 XIP flash so Rocky Studio loads the exact hardware model automatically.",
             );
             ui.add_space(6.0);
 
             if let Some(info) = self.mcu_sync.remote_info {
-                let flash_pct = (info.total_bytes as f32 / RP2350_FLASH_BYTES) * 100.0;
+                let flash_pct = (info.total_bytes as f32 / MCU_FLASH_BYTES) * 100.0;
                 let chunks = (info.total_bytes as usize).div_ceil(MODEL_CHUNK_BYTES);
                 let in_sync = matches!(
                     self.model.bundle.source,

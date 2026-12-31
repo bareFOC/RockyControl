@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-/// Default UDP port for BareBoot passthrough on `rk-esp32s3` / `rk-rp2350`.
+/// Default UDP port for BareBoot passthrough on `rk-esp32s3` / `rk-esp32p4`.
 pub const DEFAULT_PASSTHROUGH_UDP_PORT: u16 = 7779;
 /// Default SoftAP Wi-Fi passthrough endpoint.
 pub const DEFAULT_PASSTHROUGH_UDP_ENDPOINT: &str = "udp://192.168.4.1:7779";

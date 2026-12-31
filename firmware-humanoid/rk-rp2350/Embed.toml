@@ -1,8 +1,0 @@
-[default.general]
-chip = "RP235x"
-
-[default.rtt]
-enabled = true
-
-[default.gdb]
-enabled = false

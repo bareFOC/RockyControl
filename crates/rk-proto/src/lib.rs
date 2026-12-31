@@ -2,7 +2,7 @@
 //! Layer 0 — Shared Wire Protocol (`rk-proto`).
 //!
 //! Strictly `#![no_std]` with fixed-capacity `f32` arrays and `postcard` COBS framing
-//! shared identically across RP2350 MCU, Native Desktop, and Browser WASM.
+//! shared identically across ESP32-S3 / ESP32-P4 MCUs, Native Desktop, and Browser WASM.
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};

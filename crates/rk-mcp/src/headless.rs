@@ -158,7 +158,7 @@ impl McpHost for HeadlessHost {
                 self.transport = Box::new(udp);
                 self.connected = true;
                 self.screen = "control";
-                Ok("Connected RP2350 USB-Net UDP -> 10.42.0.2:7777 (Teach mode).".to_string())
+                Ok("Connected MCU USB-Net UDP -> 10.42.0.2:7777 (Teach mode).".to_string())
             }
             _ => Err(format!("Transport '{}' is not available in this build.", kind.label())),
         }

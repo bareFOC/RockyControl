@@ -3,7 +3,7 @@ name = "rk-fw-core"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Board-agnostic no_std Embassy humanoid firmware core (shared across RP2350 and ESP32-P4)"
+description = "Board-agnostic no_std Embassy humanoid firmware core (shared across ESP32-S3 and ESP32-P4)"
 
 [features]
 # `bench-plant` is enabled by default for host tests; board crates depend with

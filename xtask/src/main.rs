@@ -6,7 +6,7 @@
 //!   cargo run -p xtask -- no-std          # no_std core crates
 //!   cargo run -p xtask -- test            # host tests
 //!   cargo run -p xtask -- wasm            # WASM cross-check
-//!   cargo run -p xtask -- firmware        # firmware-core tests + RP2350 matrix
+//!   cargo run -p xtask -- firmware        # shared firmware-core tests
 //!   cargo run -p xtask -- experiments     # committed MCP headless experiments
 
 mod codegen;
@@ -14,9 +14,6 @@ mod codegen;
 use std::path::Path;
 
 use craft_xtask::runner::{self, RunOptions, Step};
-
-const RP2350_MANIFEST: &str = "firmware-humanoid/rk-rp2350/Cargo.toml";
-const THUMB_TARGET: &str = "thumbv8m.main-none-eabihf";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -97,67 +94,6 @@ fn run_gate(cmd: &str) -> Result<(), runner::Error> {
             runner::run(
                 c,
                 log.command("cargo test --manifest-path firmware-humanoid/Cargo.toml -p rk-fw-core"),
-            )
-        }));
-
-        // Default bench bring-up build (USB CDC-ACM + loopback servo plant).
-        steps.push(Step::new("rp2350-default-check", |log| {
-            let mut c = runner::cargo(&root);
-            c.args([
-                "check",
-                "--manifest-path",
-                RP2350_MANIFEST,
-                "--target",
-                THUMB_TARGET,
-            ]);
-            runner::run(
-                c,
-                log.command(&format!(
-                    "cargo check --manifest-path {RP2350_MANIFEST} --target {THUMB_TARGET}"
-                )),
-            )
-        }));
-
-        // USB-Net + real servo bus + LSM6DSV IMU: the feature set closest to the
-        // intended v1 hardware. The crate spells the IMU feature `imu-lsm6dsv`.
-        steps.push(Step::new("rp2350-hardware-features-check", |log| {
-            let mut c = runner::cargo(&root);
-            c.args([
-                "check",
-                "--manifest-path",
-                RP2350_MANIFEST,
-                "--target",
-                THUMB_TARGET,
-                "--no-default-features",
-                "--features",
-                "usb-net,i3c-servo-bus,imu-lsm6dsv,robot-humanoid",
-            ]);
-            runner::run(
-                c,
-                log.command(&format!(
-                    "cargo check --manifest-path {RP2350_MANIFEST} --target {THUMB_TARGET} --no-default-features --features usb-net,i3c-servo-bus,imu-lsm6dsv,robot-humanoid"
-                )),
-            )
-        }));
-
-        // Keep the legacy UDP-bench cross-check used by README and CI.
-        steps.push(Step::new("rp2350-usb-net-check", |log| {
-            let mut c = runner::cargo(&root);
-            c.args([
-                "check",
-                "--manifest-path",
-                RP2350_MANIFEST,
-                "--target",
-                THUMB_TARGET,
-                "--no-default-features",
-                "--features",
-                "usb-net,bench-loopback,robot-humanoid",
-            ]);
-            runner::run(
-                c,
-                log.command(&format!(
-                    "cargo check --manifest-path {RP2350_MANIFEST} --target {THUMB_TARGET} --no-default-features --features usb-net,bench-loopback,robot-humanoid"
-                )),
             )
         }));
     }

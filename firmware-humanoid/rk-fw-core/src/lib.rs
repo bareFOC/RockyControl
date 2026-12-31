@@ -2,7 +2,7 @@
 //! Board-agnostic `#![no_std]` Rocky Humanoid MCU firmware core (`rk-fw-core`).
 //!
 //! Shared identically between:
-//! - `firmware-humanoid/rk-rp2350` (Raspberry Pi RP2350 Cortex-M33F + `embassy-rp` + `embassy-usb`)
+//! - `firmware-humanoid/rk-esp32s3` (Espressif ESP32-S3 Xtensa LX7 + `esp-hal` + `embassy-usb`)
 //! - `firmware-humanoid/rk-esp32p4` (Espressif ESP32-P4 RISC-V + `esp-hal` + `embassy-usb`)
 
 pub mod ble_prov;
