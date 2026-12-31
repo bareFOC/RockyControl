@@ -1,6 +1,6 @@
 //! RP2350 bus-passthrough server (`--features passthrough`).
 //!
-//! Bridges `bareboot-passthrough`'s v1.1 [`PassthroughServer`] to
+//! Bridges `bareboot-passthrough`'s v2 [`PassthroughServer`] to
 //! `i3c_simplefoc`'s PIO I3C buses so `bareConfig` can scan, configure, and
 //! calibrate servos over the 2nd USB CDC-ACM port
 //! (`--features usb-cdc,passthrough`) or UDP `:7779`

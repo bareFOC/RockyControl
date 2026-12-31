@@ -1,6 +1,6 @@
 //! Shared bus-passthrough adapter (`--features passthrough`).
 //!
-//! Bridges `bareboot-passthrough`'s v1.1 [`PassthroughServer`] to Rocky's
+//! Bridges `bareboot-passthrough`'s v2 [`PassthroughServer`] to Rocky's
 //! [`PioI3c`] bus boundary so both RP2350 and ESP32-P4 expose the exact same
 //! safety-gated protocol (`OP_ENTER` requires `all_disarmed()`, watchdog/exit
 //! broadcasts `REG_TORQUE_ENABLE = 0` and restores normal 200 Hz control).

@@ -2,7 +2,7 @@
 //!
 //! Mirrors `rk-rp2350/src/usb_cdc.rs`:
 //! - **Interface 0+1 (`CdcAcmClass` #0):** RockyControl `postcard` COBS telemetry/command link.
-//! - **Interface 2+3 (`CdcAcmClass` #1, `--features passthrough`):** BareFOC v1.1 bus passthrough
+//! - **Interface 2+3 (`CdcAcmClass` #1, `--features passthrough`):** BareFOC v2 bus passthrough
 //!   for `bareConfig` without interrupting `ControlTask`.
 //!
 //! # Hands-Free Flashing (1200-baud touch)

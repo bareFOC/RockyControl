@@ -1,4 +1,4 @@
-//! Hardware commissioning & sensor discovery client over `bareboot-passthrough` v1.1.
+//! Hardware commissioning & sensor discovery client over `bareboot-passthrough` v2.
 //!
 //! Talks to both:
 //! - USB composite CDC-ACM passthrough (`if02`, e.g. `/dev/serial/by-id/usb-...-if02` or `/dev/ttyACM1`)
@@ -32,10 +32,10 @@ pub const REG_MAG_SLOT3: u16 = 0x03B0;
 pub const REG_REBOOT_APP: u16 = 0x03D0; // write 0xA5
 pub const CMD_REBOOT_APP: u8 = 0xA5;
 
-/// `bareboot-passthrough` v1.1 wire constants.
+/// `bareboot-passthrough` v2 wire constants (9-byte header with 2-byte LE length).
 pub const PT_SYNC: u8 = 0xA5;
-pub const PT_VERSION: u8 = 0x01;
-pub const PT_HEADER_LEN: usize = 8;
+pub const PT_VERSION: u8 = 0x02;
+pub const PT_HEADER_LEN: usize = 9;
 pub const OP_PING: u8 = 0x01;
 pub const OP_ENTER: u8 = 0x02;
 pub const OP_EXIT: u8 = 0x03;
@@ -152,9 +152,10 @@ pub fn crc16_ccitt(data: &[u8]) -> u16 {
     crc
 }
 
-/// Encodes one `bareboot-passthrough` v1.1 frame.
+/// Encodes one `bareboot-passthrough` v2 frame (`sync, ver, op, bus, node, hi, lo, len_lo, len_hi`).
 pub fn encode_pt_frame(op: u8, bus: u8, node: u8, hi: u8, lo: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PT_HEADER_LEN + payload.len() + 2);
+    let len_bytes = (payload.len() as u16).to_le_bytes();
     out.push(PT_SYNC);
     out.push(PT_VERSION);
     out.push(op);
@@ -162,14 +163,15 @@ pub fn encode_pt_frame(op: u8, bus: u8, node: u8, hi: u8, lo: u8, payload: &[u8]
     out.push(node);
     out.push(hi);
     out.push(lo);
-    out.push(payload.len() as u8);
+    out.push(len_bytes[0]);
+    out.push(len_bytes[1]);
     out.extend_from_slice(payload);
     let crc = crc16_ccitt(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
 }
 
-/// Decodes the first valid `bareboot-passthrough` v1.1 frame from `buf`, returning
+/// Decodes the first valid `bareboot-passthrough` v2 frame from `buf`, returning
 /// `(opcode, status, flags, payload, consumed_bytes)`.
 pub fn try_decode_pt_frame(buf: &[u8]) -> Option<(u8, u8, u8, Vec<u8>, usize)> {
     let mut start = 0usize;
@@ -181,13 +183,13 @@ pub fn try_decode_pt_frame(buf: &[u8]) -> Option<(u8, u8, u8, Vec<u8>, usize)> {
         if buf.len() < idx + PT_HEADER_LEN {
             return None;
         }
-        let plen = buf[idx + 7] as usize;
+        let plen = u16::from_le_bytes([buf[idx + 7], buf[idx + 8]]) as usize;
         let total = idx + PT_HEADER_LEN + plen + 2;
         if buf.len() < total {
             return None;
         }
         let frame = &buf[idx..total];
-        let got_crc = u16::from_le_bytes([frame[total - idx - 2], frame[total - idx - 1]]);
+        let got_crc = u16::from_le_bytes([frame[frame.len() - 2], frame[frame.len() - 1]]);
         if crc16_ccitt(&frame[..frame.len() - 2]) == got_crc {
             return Some((
                 frame[2],

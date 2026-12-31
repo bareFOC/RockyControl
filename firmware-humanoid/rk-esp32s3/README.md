@@ -11,7 +11,7 @@ Excluded from `firmware-humanoid/Cargo.toml` so default workspace builds stay un
   - On boot, prints a short banner over **USB-Serial-JTAG** (`303a:1001`), waits `250 ms`, then switches `GPIO19`/`GPIO20` to **USB-OTG FS (`USB_FS` / DWC2)**.
   - Enumerates as composite dual CDC-ACM (`1209:524b`, serial `ROCKY-ESP32S3-001`):
     - `if00` — RockyControl `postcard` COBS telemetry/command link (~170 Hz)
-    - `if02` — BareFOC v1.1 passthrough (`--features passthrough`) + `BUS_LOCAL` diagnostics
+    - `if02` — BareFOC v2 passthrough (`--features passthrough`) + `BUS_LOCAL` diagnostics
 - **Hands-free flashing (`1200`-baud touch):**
   - Opening **either** `if00` or `if02` at `1200` baud sets `LPWR.option1.force_download_boot` and calls `esp_hal::system::software_reset()`.
   - **Do NOT clear `LPWR.usb_conf.{sw_hw_usb_phy_sel, sw_usb_phy_sel}`** while `USB_FS` is active — verified 3/3 on hardware that clearing them hangs without dropping D+. Leaving them set cleanly disconnects into ROM USB-OTG CDC-ACM **`303a:0009`**.

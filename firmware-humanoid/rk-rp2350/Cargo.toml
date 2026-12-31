@@ -38,7 +38,7 @@ rk-control = { path = "../../crates/rk-control", default-features = false }
 rk-fw-core = { path = "../rk-fw-core", default-features = false }
 rk-multibus = { path = "../../crates/rk-multibus", default-features = false, optional = true }
 rk-profile-humanoid = { path = "../rk-profile-humanoid" }
-# Shared v1.1 passthrough codec/server; single source of truth with rk-multibus.
+# Shared v2 passthrough codec/server; single source of truth with rk-multibus.
 bareboot-passthrough = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/crates/bareboot-passthrough", default-features = false, optional = true }
 embedded-hal = "1.0"
 

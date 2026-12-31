@@ -1,6 +1,6 @@
 //! ESP32-S3 bus-passthrough server (`--features passthrough`).
 //!
-//! Bridges `bareboot-passthrough`'s v1.1 [`PassthroughServer`] to `i3c_servo`'s
+//! Bridges `bareboot-passthrough`'s v2 [`PassthroughServer`] to `i3c_servo`'s
 //! static I2C actuator buses so `bareConfig` can scan, configure, and calibrate
 //! servos over the 2nd USB CDC-ACM interface of the composite USB-OTG FS device
 //! (mirroring `rk-rp2350`).

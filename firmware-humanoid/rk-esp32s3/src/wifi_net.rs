@@ -3,7 +3,7 @@
 //! Uses `esp-radio` + `embassy-net` to expose the exact same UDP ports as `rk-rp2350`
 //! (`usb_net.rs`) and `rk-link` (`UdpTransport`):
 //! - **UDP `:7777`** — `postcard` COBS-framed `HostToMcu` / `McuToHost` (`HOST_LINK_MAILBOX`)
-//! - **UDP `:7779`** — `bareboot-passthrough` v1.1 frames + `BUS_LOCAL` diagnostics
+//! - **UDP `:7779`** — `bareboot-passthrough` v2 frames + `BUS_LOCAL` diagnostics
 //!
 //! Mode switches (`StartAp`, `ConnectSta`, `StopWifi`) arrive from the BLE GATT
 //! provisioning server (`crate::ble_prov`) via a shared `embassy_sync` channel so
