@@ -103,6 +103,11 @@ pub trait RobotIo {
     /// Returns `(rx_crc_errors, rx_version_mismatches)` from the wire transport.
     fn wire_error_counts(&self) -> (u16, u16);
 
+    /// Bitmask of joints that responded cleanly on the real servo bus.
+    fn online_mask(&self) -> u64 {
+        0
+    }
+
     /// Reads one servo + IMU feedback snapshot.
     fn read_feedback(&mut self, dt_sec: f32) -> RawServoFeedback;
 
@@ -194,6 +199,10 @@ impl<T: RobotIo + ?Sized> RobotIo for &mut T {
 
     fn wire_error_counts(&self) -> (u16, u16) {
         (**self).wire_error_counts()
+    }
+
+    fn online_mask(&self) -> u64 {
+        (**self).online_mask()
     }
 
     fn read_feedback(&mut self, dt_sec: f32) -> RawServoFeedback {

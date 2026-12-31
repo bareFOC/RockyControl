@@ -81,6 +81,21 @@ impl RockyStudioApp {
             theme::section_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let online = (self.model.latest_telemetry.online_mask & (1u64 << sel)) != 0;
+                    ui.label(
+                        RichText::new(if online { "●" } else { "○" })
+                            .size(13.0)
+                            .color(if online {
+                                Color32::from_rgb(34, 197, 94)
+                            } else {
+                                Color32::from_rgb(130, 138, 150)
+                            }),
+                    )
+                    .on_hover_text(if online {
+                        "Servo online & mirroring"
+                    } else {
+                        "Servo offline / unmapped"
+                    });
                     ui.label(
                         RichText::new(format!("#{:02} {}", sel, jmeta.label))
                             .strong()

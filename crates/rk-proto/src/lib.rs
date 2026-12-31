@@ -1059,6 +1059,9 @@ pub struct McuToHost {
     pub rx_version_mismatches: u16,
     /// Cumulative per-joint I3C servo bus timeout events.
     pub i3c_timeout_count: u16,
+    /// Bitmask of joints (`0..MAX_JOINTS`) that replied cleanly on the real servo bus.
+    #[serde(default)]
+    pub online_mask: u64,
     /// Onboard neural skill runtime & upload telemetry.
     #[serde(default)]
     pub skill: SkillTelemetry,
@@ -1085,6 +1088,7 @@ impl Default for McuToHost {
             rx_crc_errors: 0,
             rx_version_mismatches: 0,
             i3c_timeout_count: 0,
+            online_mask: 0,
             skill: SkillTelemetry::default(),
         }
     }

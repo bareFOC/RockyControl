@@ -579,12 +579,59 @@ impl RockyStudioApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Tap any discovered robot below to pair over BLE and hand off to Wi-Fi UDP automatically.",
+                                "Choose Wi-Fi mode (STA keeps your current network & internet), then tap Connect on your robot.",
                             )
                             .size(12.5)
                             .color(theme::ink_secondary()),
                         );
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
+
+                        // STA-first Wi-Fi mode chooser directly in the Pair Sheet
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(theme::segmented_button(
+                                    "Current Wi-Fi (STA)",
+                                    self.wifi_hint != WifiHint::Ap,
+                                    theme::accent_primary(),
+                                    Vec2::new(0.0, 32.0),
+                                ))
+                                .clicked()
+                            {
+                                self.wifi_hint = WifiHint::Sta;
+                            }
+                            if ui
+                                .add(theme::segmented_button(
+                                    "Robot Hotspot (AP)",
+                                    self.wifi_hint == WifiHint::Ap,
+                                    theme::accent_primary(),
+                                    Vec2::new(0.0, 32.0),
+                                ))
+                                .clicked()
+                            {
+                                self.wifi_hint = WifiHint::Ap;
+                            }
+                        });
+                        if self.wifi_hint != WifiHint::Ap {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                ui.label(RichText::new("SSID:").size(12.0).color(theme::ink_secondary()));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.sta_ssid_input)
+                                        .hint_text("Same Wi-Fi as tablet")
+                                        .desired_width(170.0),
+                                );
+                                ui.label(RichText::new("Pass:").size(12.0).color(theme::ink_secondary()));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.sta_pass_input)
+                                        .password(true)
+                                        .hint_text("WPA2 password")
+                                        .desired_width(150.0),
+                                );
+                            });
+                        }
+                        ui.add_space(10.0);
 
                         // Permission hint banner
                         if let Some(hint) = self.discovery.permission_hint() {
@@ -642,6 +689,13 @@ impl RockyStudioApp {
     fn trigger_device_connect(&mut self, dev: &DiscoveredDevice) {
         match dev.medium {
             LinkMedium::Ble => {
+                // STA-first: if no SSID is configured and AP wasn't explicitly selected,
+                // open the Pair Sheet so the user clarifies STA vs AP instead of silently
+                // disconnecting the tablet from its current Wi-Fi network.
+                if self.wifi_hint != WifiHint::Ap && self.sta_ssid_input.trim().is_empty() {
+                    self.pair_sheet_open = true;
+                    return;
+                }
                 let ssid = (!self.sta_ssid_input.trim().is_empty())
                     .then_some(self.sta_ssid_input.trim());
                 let pass = (!self.sta_pass_input.is_empty())
@@ -1096,9 +1150,10 @@ impl RockyStudioApp {
                             imu_available: telem.imu.available,
                             imu_pitch_rad: telem.imu.pitch_rad,
                             imu_roll_rad: telem.imu.roll_rad,
-                            fall_event_active: self.fall_event_active
-                                || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
-                                    && telem.imu.available),
+                            fall_event_active: telem.active_mode != ControlMode::Teach
+                                && (self.fall_event_active
+                                    || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
+                                        && telem.imu.available)),
                             world_offset: telem.world_offset(),
                             world_yaw_rad: telem.imu.yaw_rad,
                             world_valid: telem.estimator.valid_mask & estimator_valid::WORLD != 0,

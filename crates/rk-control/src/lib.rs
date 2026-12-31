@@ -303,6 +303,7 @@ pub struct DirectServoKernel {
     fall_orientation: u8,
     /// Cumulative MCU wire drop counters forwarded into `McuToHost`.
     rx_crc_errors: u16,
+    online_mask: u64,
     rx_version_mismatches: u16,
     // P3 running overlay: SLIP template + scalar CBF safety shield. The flag
     // is OFF by default so every v1 build keeps its exact walking/balance path.
@@ -375,6 +376,7 @@ impl DirectServoKernel {
             park_squat_pending: false,
             fall_orientation: fall_orientation::UNKNOWN,
             rx_crc_errors: 0,
+            online_mask: 0,
             rx_version_mismatches: 0,
             running_enabled: false,
             slip: SlipController::new(SlipConfig::from_nominal_height(
@@ -398,6 +400,10 @@ impl DirectServoKernel {
     pub fn set_wire_error_counts(&mut self, rx_crc_errors: u16, rx_version_mismatches: u16) {
         self.rx_crc_errors = rx_crc_errors;
         self.rx_version_mismatches = rx_version_mismatches;
+    }
+
+    pub fn set_online_mask(&mut self, mask: u64) {
+        self.online_mask = mask;
     }
 
     pub const fn profile(&self) -> &'static RobotProfile {
@@ -1604,6 +1610,7 @@ impl DirectServoKernel {
             rx_crc_errors: self.rx_crc_errors,
             rx_version_mismatches: self.rx_version_mismatches,
             i3c_timeout_count: feedback.i3c_timeout_count,
+            online_mask: self.online_mask,
             skill: self.skill_telemetry(),
         };
 

@@ -181,22 +181,30 @@ impl TorqueConstants {
     }
 }
 
-/// Hardware I3C bus + node address for one actuator.
+/// Hardware I2C/I3C bus + node address + motor channel for one actuator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ServoEndpoint {
-    /// I3C bus index (`0..4`).
+    /// Bus index (`0..4`).
     pub bus_id: u8,
-    /// BareFOC node address on that bus.
+    /// 7-bit node address on that bus (`0` = unmapped / skipped).
     pub node_addr: u8,
+    /// Motor channel slot (`0..3`) selected via `MB_MOTOR_SELECT` (`0x0158`).
+    pub motor_ch: u8,
 }
 
 impl ServoEndpoint {
-    /// Default single-bus endpoint (`bus_id = 0`, `node_addr = 0x20 + joint`).
+    /// Default single-bus endpoint (`bus_id = 0`, `node_addr = 0x20 + joint`, `motor_ch = 0`).
     pub const fn default_for_joint(joint: usize) -> Self {
         Self {
             bus_id: 0,
             node_addr: JOINT_NODE_BASE.saturating_add(joint as u8),
+            motor_ch: 0,
         }
+    }
+
+    /// Returns true if this joint is mapped to a physical servo node.
+    pub const fn is_mapped(self) -> bool {
+        self.node_addr != 0
     }
 }
 
@@ -362,6 +370,7 @@ pub const fn default_endpoints() -> [ServoEndpoint; MAX_JOINTS] {
     let mut out = [ServoEndpoint {
         bus_id: 0,
         node_addr: 0,
+        motor_ch: 0,
     }; MAX_JOINTS];
     let mut i = 0;
     while i < MAX_JOINTS {

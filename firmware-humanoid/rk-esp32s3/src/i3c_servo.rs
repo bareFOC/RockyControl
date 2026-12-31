@@ -16,9 +16,7 @@ use critical_section::Mutex;
 use rk_control::{RawServoCommand, RawServoFeedback};
 use rk_fw_core::servo_bus::{SERVO_BUS_SLOT, ServoBusHooks};
 use rk_multibus::{
-    ControlTableClient, I2cTransport, JOINT_NODE_BASE, JointFeedback, MAX_I2C_WRITE_FRAME,
-    MAX_SERVO_JOINTS, MultibusBusTracker, PioError, PioI3c, PioI3cBus, ShadowWriter,
-    read_joint_feedback, write_joint_command_shadow,
+    JointFeedback, MAX_SERVO_JOINTS, MultibusBusTracker, PioError, PioI3c, ShadowWriter,
 };
 
 /// Maximum number of independent servo buses supported by the ESP32-S3 adapter.
@@ -97,14 +95,6 @@ const JOINT_COUNT: usize = {
     }
 };
 
-struct PioRef<'a, P: PioI3c + ?Sized>(&'a mut P);
-
-impl<P: PioI3c + ?Sized> PioI3c for PioRef<'_, P> {
-    fn transaction(&mut self, address: u8, tx: &[u8], rx: &mut [u8]) -> Result<(), PioError> {
-        self.0.transaction(address, tx, rx)
-    }
-}
-
 struct NoHardwareTransport;
 
 impl PioI3c for NoHardwareTransport {
@@ -171,92 +161,152 @@ pub fn set_i3c_bus_transport(
     });
 }
 
-/// Pipelined per-bus ordering: all writes on a bus, then all feedback reads.
+/// Verified FishyServo MultiBus register offsets (single source: `HardwareConfig.md`
+/// and `bareConfig/crates/core/src/engine/registers.rs`).
+///
+/// NOTE: Do NOT write `CommandBlock` to `0x012C` — on flashed FishyServo firmware,
+/// `0x012C` is `MB_ZERO_OFFSET` (mechanical zero calibration).
+const MB_TARGET: u16 = 0x0004;
+const MB_ENABLE: u16 = 0x000C;
+const MB_ANGLE: u16 = 0x001C;
+const MB_VELOCITY: u16 = 0x0028;
+const MB_CURRENT_Q: u16 = 0x0068;
+const MB_PRESENT_BUS_VOLTAGE: u16 = 0x0118;
+const MB_PRESENT_TEMPERATURE: u16 = 0x011C;
+const MB_MOTOR_SELECT: u16 = 0x0158;
+
+/// Live bitmask of joints that responded cleanly on the most recent scan.
+static ONLINE_MASK_LO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ONLINE_MASK_HI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Returns the latest 64-bit mask of online joints (`0..MAX_JOINTS`).
+pub fn online_mask() -> u64 {
+    let lo = ONLINE_MASK_LO.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    let hi = ONLINE_MASK_HI.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    lo | (hi << 32)
+}
+
+fn mb_write_u8(bus: &mut dyn PioI3c, addr: u8, reg: u16, val: u8) -> Result<(), PioError> {
+    let reg_be = reg.to_be_bytes();
+    let frame = [reg_be[0], reg_be[1], val];
+    bus.transaction(addr, &frame, &mut [])
+}
+
+fn mb_write_f32(bus: &mut dyn PioI3c, addr: u8, reg: u16, val: f32) -> Result<(), PioError> {
+    let reg_be = reg.to_be_bytes();
+    let v = val.to_le_bytes();
+    let frame = [reg_be[0], reg_be[1], v[0], v[1], v[2], v[3]];
+    bus.transaction(addr, &frame, &mut [])
+}
+
+fn mb_read_f32(bus: &mut dyn PioI3c, addr: u8, reg: u16) -> Result<f32, PioError> {
+    let reg_be = reg.to_be_bytes();
+    let mut rx = [0u8; 4];
+    bus.transaction(addr, &reg_be, &mut rx)?;
+    Ok(f32::from_le_bytes(rx))
+}
+
+/// Grouped-by-`node_addr` FishyServo MultiBus exchange.
+///
+/// Mirrors **all mapped joints** in both `Teach` (torque off) and `Drive` (torque on):
+/// - Skips unmapped joints (`node_addr == 0`) silently.
+/// - Switches `MB_MOTOR_SELECT` (`0x0158`) per channel on each board.
+/// - Writes `MB_ENABLE` (0 in `Teach`, 1 in `Drive`) and `MB_TARGET` in `Drive`.
+/// - Reads `MB_ANGLE`, `MB_VELOCITY`, and `MB_CURRENT_Q` (mA) into `tracker`.
+/// - Tracks and returns `(replied_count, online_mask)`.
 fn exchange_joints(
     buses: &mut [&mut dyn PioI3c; MAX_I3C_BUSES],
     cmd: &RawServoCommand,
     tracker: &mut MultibusBusTracker,
-    shadow: &mut ShadowWriter<MAX_SERVO_JOINTS>,
+    _shadow: &mut ShadowWriter<MAX_SERVO_JOINTS>,
     profile: &rk_robot_profile::RobotProfile,
-) {
-    let mut write_failed = 0u64;
+) -> (u32, u64) {
+    let mut replied_count = 0u32;
+    let mut online_mask = 0u64;
 
-    for bus_idx in 0..MAX_I3C_BUSES {
-        let mut active = [false; MAX_SERVO_JOINTS];
+    // Group transactions by (bus_idx, node_addr) so we touch each board cleanly.
+    let mut visited_nodes = [(0u8, 0u8); MAX_SERVO_JOINTS];
+    let mut visited_len = 0usize;
 
-        // Phase 1: write every command on this bus
-        for joint in 0..JOINT_COUNT {
-            let ep = profile.servo_endpoints[joint];
-            if (ep.bus_id as usize).min(MAX_I3C_BUSES - 1) != bus_idx {
-                continue;
-            }
-            active[joint] = true;
-            let _seq = tracker.next_seq();
-            let node_addr = if ep.node_addr != 0 {
-                ep.node_addr
-            } else {
-                JOINT_NODE_BASE.saturating_add(joint as u8)
-            };
-            let mut bus = PioI3cBus::new(PioRef(buses[bus_idx]));
-            let mut client = ControlTableClient::new(
-                node_addr,
-                I2cTransport::<_, MAX_I2C_WRITE_FRAME>::new(&mut bus),
-            );
-            let write_result =
-                write_joint_command_shadow(shadow, &mut client, joint, cmd, &profile.torque_constants);
-            drop(client);
-            if write_result.is_err() {
-                write_failed |= 1u64 << joint;
-                // Bail out of this bus immediately on an error when disarmed so a
-                // disconnected/floating bus cannot block all 21 joints and trip WDT.
-                if cmd.torque_mask == 0 {
-                    for j in joint..JOINT_COUNT {
-                        let ep_j = profile.servo_endpoints[j];
-                        if (ep_j.bus_id as usize).min(MAX_I3C_BUSES - 1) == bus_idx {
-                            active[j] = false;
-                            tracker.record_timeout(j);
-                        }
-                    }
-                    break;
-                }
-            }
+    for first_j in 0..JOINT_COUNT {
+        let ep0 = profile.servo_endpoints[first_j];
+        if !ep0.is_mapped() {
+            continue;
+        }
+        let bus_idx = (ep0.bus_id as usize).min(MAX_I3C_BUSES - 1);
+        let node_addr = ep0.node_addr;
+        let key = (bus_idx as u8, node_addr);
+        if visited_nodes[..visited_len].contains(&key) {
+            continue;
+        }
+        if visited_len < visited_nodes.len() {
+            visited_nodes[visited_len] = key;
+            visited_len += 1;
         }
 
-        // Phase 2: read every feedback frame on this bus
-        for joint in 0..JOINT_COUNT {
-            if !active[joint] {
+        let bus = &mut *buses[bus_idx];
+        let mut node_failed = false;
+
+        // Read board-level bus voltage once per board if online.
+        let _bus_v = mb_read_f32(bus, node_addr, MB_PRESENT_BUS_VOLTAGE);
+        if _bus_v.is_err() {
+            node_failed = true;
+        }
+
+        for joint in first_j..JOINT_COUNT {
+            let ep = profile.servo_endpoints[joint];
+            if !ep.is_mapped()
+                || (ep.bus_id as usize).min(MAX_I3C_BUSES - 1) != bus_idx
+                || ep.node_addr != node_addr
+            {
                 continue;
             }
-            let ep = profile.servo_endpoints[joint];
-            let node_addr = if ep.node_addr != 0 {
-                ep.node_addr
-            } else {
-                JOINT_NODE_BASE.saturating_add(joint as u8)
-            };
-            let mut bus = PioI3cBus::new(PioRef(buses[bus_idx]));
-            let mut client = ControlTableClient::new(
-                node_addr,
-                I2cTransport::<_, MAX_I2C_WRITE_FRAME>::new(&mut bus),
-            );
-            let mut decoded = RawServoFeedback::default();
-            let read_result = read_joint_feedback(&mut client, joint, &mut decoded);
-            drop(client);
-
-            if (write_failed & (1u64 << joint)) != 0 || read_result.is_err() {
+            if node_failed {
                 tracker.record_timeout(joint);
-            } else {
-                tracker.record_reply(
-                    joint,
-                    JointFeedback {
-                        position_rad: decoded.raw_angle_rad[joint],
-                        velocity_rad_s: decoded.velocity_rad_s[joint],
-                        current_amps: (decoded.current_ma[joint] as f32) * 0.001_f32,
-                        temperature_c: decoded.temp_c[joint] as f32,
-                    },
-                );
+                continue;
             }
+
+            let _seq = tracker.next_seq();
+            if mb_write_u8(bus, node_addr, MB_MOTOR_SELECT, ep.motor_ch).is_err() {
+                node_failed = true;
+                tracker.record_timeout(joint);
+                continue;
+            }
+
+            let torque_on = ((cmd.torque_mask >> joint) & 1) != 0;
+            if torque_on {
+                let _ = mb_write_f32(bus, node_addr, MB_TARGET, cmd.raw_target_rad[joint]);
+                let _ = mb_write_u8(bus, node_addr, MB_ENABLE, 1);
+            } else {
+                let _ = mb_write_u8(bus, node_addr, MB_ENABLE, 0);
+            }
+
+            let angle = match mb_read_f32(bus, node_addr, MB_ANGLE) {
+                Ok(v) if v.is_finite() => v,
+                _ => {
+                    tracker.record_timeout(joint);
+                    continue;
+                }
+            };
+            let velocity = mb_read_f32(bus, node_addr, MB_VELOCITY).unwrap_or(0.0);
+            let current_ma = mb_read_f32(bus, node_addr, MB_CURRENT_Q).unwrap_or(0.0);
+            let temp_c = mb_read_f32(bus, node_addr, MB_PRESENT_TEMPERATURE).unwrap_or(28.0);
+
+            replied_count += 1;
+            online_mask |= 1u64 << joint;
+            tracker.record_reply(
+                joint,
+                JointFeedback {
+                    position_rad: angle,
+                    velocity_rad_s: velocity,
+                    current_amps: current_ma * 0.001_f32,
+                    temperature_c: temp_c,
+                },
+            );
         }
     }
+
+    (replied_count, online_mask)
 }
 
 fn i3c_write_command(cmd: &RawServoCommand) {
@@ -268,17 +318,24 @@ fn i3c_write_command(cmd: &RawServoCommand) {
         return;
     }
 
-    // When disarmed with no hardware servos responding on floating I2C pins,
-    // back off polling so blocked I2C recovery cycles never starve the
-    // single-threaded Embassy executor / USB-OTG enumeration or trip the WDT.
+    // Adaptive Teach-mode polling for smooth digital-clone pose mirroring:
+    // - Wait 2 s (400 ticks) after boot so USB-OTG enumeration finishes cleanly.
+    // - If servos are online, poll at 50 Hz (every 4 ticks) for fluid pose mirroring.
+    // - If no servos replied on the last scan, back off to 1 Hz (every 200 ticks)
+    //   so floating/unplugged I2C pins never starve the executor or trip the WDT.
+    static LAST_ONLINE_COUNT: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
     let skip_poll = {
         use core::sync::atomic::{AtomicU32, Ordering as Ord};
         static IDLE_SKIP_TICKS: AtomicU32 = AtomicU32::new(0);
         if cmd.torque_mask == 0 {
             let t = IDLE_SKIP_TICKS.fetch_add(1, Ord::Relaxed);
-            // Skip the first 2 seconds (400 ticks) completely so USB-OTG
-            // enumeration finishes uninterrupted, then probe once per second.
-            t < 400 || (t % 200 != 0)
+            let stride = if LAST_ONLINE_COUNT.load(Ord::Relaxed) > 0 {
+                4 // 50 Hz live digital-clone mirroring
+            } else {
+                200 // 1 Hz gentle probe when no servos are attached
+            };
+            t < 400 || (t % stride != 0)
         } else {
             false
         }
@@ -320,13 +377,16 @@ fn i3c_write_command(cmd: &RawServoCommand) {
         t2.as_deref_mut().map_or(s2 as &mut dyn PioI3c, |t| t),
         t3.as_deref_mut().map_or(s3 as &mut dyn PioI3c, |t| t),
     ];
-    exchange_joints(
+    let (online_count, mask) = exchange_joints(
         &mut buses,
         cmd,
         &mut tracker,
         &mut shadow,
         rk_profile_humanoid::PROFILE,
     );
+    LAST_ONLINE_COUNT.store(online_count, core::sync::atomic::Ordering::Relaxed);
+    ONLINE_MASK_LO.store(mask as u32, core::sync::atomic::Ordering::Relaxed);
+    ONLINE_MASK_HI.store((mask >> 32) as u32, core::sync::atomic::Ordering::Relaxed);
 
     let fb = tracker.snapshot();
 

@@ -656,6 +656,30 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::Edits,
         ),
         tool(
+            "auto_map_joint",
+            "Auto-Map Moved Joint via Motion-Diff",
+            "Matches an observed before/after luma motion mask against URDF forward-projected sweeps (`KinematicRig::candidate_sweeps`) to identify which joint moved and its sign without ML or OpenCV. Accepts either raw `before_y`/`after_y` luma arrays (length `width * height`) or `simulate_joint` + `simulate_sign` to test against a synthetic projection of the current rig pose.",
+            object(
+                json!({
+                    "width": integer("Frame width in pixels (default 96)"),
+                    "height": integer("Frame height in pixels (default 96)"),
+                    "camera_view": { "type": "string", "enum": ["front", "side"], "description": "Camera preset (default front)" },
+                    "camera_distance_m": { "type": "number", "description": "Camera distance from robot origin in meters (default 0.75)" },
+                    "delta_rad": { "type": "number", "description": "Candidate joint nudge angle in radians (default 0.26, ~15 deg)" },
+                    "threshold": integer("Luma pixel diff threshold 0..=255 (default 20)"),
+                    "sweep_radius_px": { "type": "number", "description": "Projected link sweep thickness in pixels (default 4.0)" },
+                    "min_motion_pixels": integer("Minimum active pixels before matching (default 8)"),
+                    "top_k": integer("Number of ranked candidates to return (default 5)"),
+                    "before_y": { "type": "array", "items": { "type": "integer" }, "description": "Before-nudge grayscale luma plane (`width * height` bytes)." },
+                    "after_y": { "type": "array", "items": { "type": "integer" }, "description": "After-nudge grayscale luma plane (`width * height` bytes)." },
+                    "simulate_joint": string("Optional joint name or alias to synthesize an observed sweep for self-test."),
+                    "simulate_sign": integer("Optional sign (+1 or -1) used with simulate_joint (default +1).")
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
             "experiment_list",
             "List Committed Experiments",
             "Lists the committed deterministic experiment fixtures (walk_nominal, walk_shove, fall_recover) with descriptions. Available in both the native CLI and GUI bridge.",

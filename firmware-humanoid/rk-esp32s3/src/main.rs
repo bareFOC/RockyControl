@@ -170,6 +170,8 @@ async fn main(spawner: Spawner) {
         let cmd = HOST_LINK_MAILBOX.take_rx_cmd();
         let wire_errors = HOST_LINK_MAILBOX.wire_error_counts();
         let fb = SERVO_BUS_SLOT.read_feedback(CONTROL_DT_SEC);
+        #[cfg(feature = "i2c-servo-bus")]
+        control.kernel_mut().set_online_mask(i3c_servo::online_mask());
 
         let step_start = Instant::now();
         let out = control.step(now_ms, CONTROL_DT_SEC, cmd.as_ref(), &fb, wire_errors);

@@ -1970,6 +1970,145 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                 };
                 self.run_experiment_script(name, script)
             }
+            "auto_map_joint" => {
+                let width = args.get("width").and_then(Value::as_u64).unwrap_or(96) as u32;
+                let height = args.get("height").and_then(Value::as_u64).unwrap_or(96) as u32;
+                let view = args.get("camera_view").and_then(Value::as_str).unwrap_or("front");
+                let dist_m = args
+                    .get("camera_distance_m")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.75) as f32;
+                let delta_rad = args
+                    .get("delta_rad")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.26) as f32;
+                let threshold = args
+                    .get("threshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .min(255) as u8;
+                let sweep_radius_px = args
+                    .get("sweep_radius_px")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(4.0) as f32;
+                let min_motion_pixels = args
+                    .get("min_motion_pixels")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8) as usize;
+                let top_k = args
+                    .get("top_k")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .max(1) as usize;
+
+                let model = self.host.model();
+                let center_z = model.rig.bounds_center()[2];
+                let camera = if view == "side" {
+                    rk_model::PinholeCamera::side_view(dist_m, center_z, width, height)
+                } else {
+                    rk_model::PinholeCamera::front_view(dist_m, center_z, width, height)
+                };
+                let sweeps = model
+                    .rig
+                    .candidate_sweeps(&model.latest_telemetry.measured_rad, delta_rad);
+
+                let observed = if let Some(sim_name) = args.get("simulate_joint").and_then(Value::as_str) {
+                    let Some(jmeta) = model.rig.find_joint_with_alias(sim_name) else {
+                        return self.err_result(
+                            name,
+                            "unknown joint",
+                            format!("unknown simulate_joint `{sim_name}`"),
+                        );
+                    };
+                    let sim_sign: i8 = if args.get("simulate_sign").and_then(Value::as_i64).unwrap_or(1) < 0 {
+                        -1
+                    } else {
+                        1
+                    };
+                    let Some(sw) = sweeps
+                        .iter()
+                        .find(|s| s.joint_index == jmeta.index && s.sign == sim_sign)
+                    else {
+                        return self.err_result(
+                            name,
+                            "missing sweep",
+                            format!("no candidate sweep for `{sim_name}`"),
+                        );
+                    };
+                    rk_model::MotionMask::from_projected_sweep(
+                        &camera,
+                        &sw.before_pts,
+                        &sw.after_pts,
+                        sweep_radius_px,
+                    )
+                } else {
+                    let parse_plane = |key: &str| -> Option<Vec<u8>> {
+                        args.get(key)?
+                            .as_array()?
+                            .iter()
+                            .map(|v| v.as_u64().map(|n| n.min(255) as u8))
+                            .collect()
+                    };
+                    let (Some(before_y), Some(after_y)) = (parse_plane("before_y"), parse_plane("after_y")) else {
+                        return self.err_result(
+                            name,
+                            "missing frames",
+                            "provide both `before_y` and `after_y` luma planes, or `simulate_joint`",
+                        );
+                    };
+                    let Some(mask) = rk_model::MotionMask::from_luma_diff(
+                        &before_y, &after_y, width, height, threshold,
+                    ) else {
+                        return self.err_result(
+                            name,
+                            "invalid frame dimensions",
+                            format!("expected {} bytes for {width}x{height} luma planes", (width as usize) * (height as usize)),
+                        );
+                    };
+                    mask
+                };
+
+                let report = rk_model::match_moved_joint(
+                    &observed,
+                    &camera,
+                    &sweeps,
+                    sweep_radius_px,
+                    min_motion_pixels,
+                );
+                let top_candidates: Vec<Value> = report
+                    .candidates
+                    .iter()
+                    .take(top_k)
+                    .map(|c| {
+                        let jname = model
+                            .rig
+                            .joints
+                            .iter()
+                            .find(|j| j.index == c.joint_index)
+                            .map(|j| j.name.as_str())
+                            .unwrap_or("unknown");
+                        json!({
+                            "joint_index": c.joint_index,
+                            "joint_name": jname,
+                            "sign": c.sign,
+                            "score": c.score,
+                            "iou": c.iou,
+                            "centroid_dist_px": c.centroid_dist_px,
+                        })
+                    })
+                    .collect();
+                let best = top_candidates.first().cloned().unwrap_or(Value::Null);
+                self.ok_json(
+                    name,
+                    "motion-diff joint match complete",
+                    json!({
+                        "best": best,
+                        "confidence": report.confidence,
+                        "observed_pixels": report.observed_pixels,
+                        "candidates": top_candidates,
+                    }),
+                )
+            }
             "experiment_list" => {
                 let experiments: Vec<Value> = EXPERIMENT_FIXTURES
                     .iter()

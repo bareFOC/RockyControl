@@ -8,6 +8,7 @@
 
 pub mod bundle;
 pub mod kinematics;
+pub mod motion_match;
 pub mod samples;
 pub mod studio;
 
@@ -15,6 +16,9 @@ pub use bundle::{AssetBundle, BUNDLED_URDF_XML, BundleDiagnostics, ModelSource};
 pub use k::nalgebra;
 pub use kinematics::{
     JointKind, JointMeta, KinematicRig, LimbGroup, LinkSummary, LinkVisual, UpAxis, VisualShape,
+};
+pub use motion_match::{
+    CandidateSweep, JointMatch, MatchReport, MotionMask, PinholeCamera, match_moved_joint,
 };
 pub use studio::{
     ActionMove, CalibrationFile, Keyframe, MAX_STUDIO_EVENTS, PlaybackState, StudioEvent,

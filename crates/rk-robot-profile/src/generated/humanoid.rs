@@ -273,43 +273,45 @@ const MAX_VELOCITY_RAD_S: [f32; MAX_JOINTS] = [
     8.0_f32,
 ];
 
+// Verified single-bus (I2C0) FishyServo multi-channel mapping from HardwareConfig.md.
+// Unmapped / pending-recovery joints use node_addr = 0 and are skipped silently.
 const SERVO_ENDPOINTS: [ServoEndpoint; MAX_JOINTS] = [
-    ServoEndpoint { bus_id: 1, node_addr: 0x30 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x10 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x11 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x12 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x13 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x14 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x15 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x16 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x20 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x21 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x22 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x23 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x24 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x25 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x26 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x31 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x32 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x34 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x35 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x36 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x40 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x41 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x42 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x43 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x50 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x51 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x52 },
-    ServoEndpoint { bus_id: 1, node_addr: 0x53 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x3C },
-    ServoEndpoint { bus_id: 0, node_addr: 0x3D },
-    ServoEndpoint { bus_id: 0, node_addr: 0x3E },
-    ServoEndpoint { bus_id: 0, node_addr: 0x3F },
-    ServoEndpoint { bus_id: 0, node_addr: 0x40 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x41 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x42 },
-    ServoEndpoint { bus_id: 0, node_addr: 0x43 },
+    ServoEndpoint { bus_id: 0, node_addr: 0x23, motor_ch: 0 }, // 0: waist_yaw (Hip M0)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 1: r_hip_pitch (0x20 pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 2: r_hip_roll (0x20 pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 3: r_hip_yaw (0x20 pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 4: r_knee_upper (0x20 pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 5: r_ankle_roll (0x21 2-DOF pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 6: r_ankle_pitch (0x21 2-DOF pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 7: r_toe_pitch (0x21 pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 8: l_hip_pitch (unmapped)
+    ServoEndpoint { bus_id: 0, node_addr: 0x24, motor_ch: 0 }, // 9: l_hip_roll (L_UpperLeg M0)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 10: l_hip_yaw (0x24 M1 S2 check)
+    ServoEndpoint { bus_id: 0, node_addr: 0x24, motor_ch: 2 }, // 11: l_knee_upper (L_UpperLeg M2)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 12: l_ankle_roll (0x27 2-DOF pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 13: l_ankle_pitch (0x27 2-DOF pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 14: l_toe_pitch (0x27 M1 pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 15: waist_roll (0x26 coupled pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 16: waist_pitch (0x26 coupled pending)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 17: head_roll (unmapped)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 18: head_pitch (unmapped)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },    // 19: head_yaw (unmapped)
+    ServoEndpoint { bus_id: 0, node_addr: 0x22, motor_ch: 1 }, // 20: r_shoulder_pitch (Chest M1)
+    ServoEndpoint { bus_id: 0, node_addr: 0x25, motor_ch: 0 }, // 21: r_shoulder_roll (R_UpperArm M0)
+    ServoEndpoint { bus_id: 0, node_addr: 0x25, motor_ch: 1 }, // 22: r_shoulder_yaw (R_UpperArm M1)
+    ServoEndpoint { bus_id: 0, node_addr: 0x25, motor_ch: 2 }, // 23: r_elbow_upper (R_UpperArm M2)
+    ServoEndpoint { bus_id: 0, node_addr: 0x22, motor_ch: 0 }, // 24: l_shoulder_pitch (Chest M0)
+    ServoEndpoint { bus_id: 0, node_addr: 0x28, motor_ch: 1 }, // 25: l_shoulder_roll (L_UpperArm M1)
+    ServoEndpoint { bus_id: 0, node_addr: 0x28, motor_ch: 0 }, // 26: l_shoulder_yaw (L_UpperArm M0)
+    ServoEndpoint { bus_id: 0, node_addr: 0x28, motor_ch: 2 }, // 27: l_elbow_upper (L_UpperArm M2)
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
+    ServoEndpoint { bus_id: 0, node_addr: 0, motor_ch: 0 },
 ];
 
 const DEFAULT_LIMITS: [[f32; 2]; MAX_JOINTS] = [

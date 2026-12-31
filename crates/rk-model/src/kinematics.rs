@@ -850,6 +850,60 @@ impl KinematicRig {
         Some(out)
     }
 
+    /// Generates predicted 3D link-origin sweeps (`+delta_rad` and `-delta_rad`) for
+    /// every actuated joint relative to `base_angles`, for use with
+    /// [`crate::motion_match::match_moved_joint`].
+    pub fn candidate_sweeps(
+        &self,
+        base_angles: &[f32; MAX_JOINTS],
+        delta_rad: f32,
+    ) -> Vec<crate::motion_match::CandidateSweep> {
+        let delta = delta_rad.abs().max(1e-3_f32);
+        let base_map = self.compute_link_transforms(base_angles);
+        let mut link_names: Vec<&str> = base_map.keys().map(String::as_str).collect();
+        link_names.sort_unstable();
+        let base_pts: Vec<[f32; 3]> = link_names
+            .iter()
+            .map(|n| {
+                let t = base_map[*n].translation.vector;
+                [t.x, t.y, t.z]
+            })
+            .collect();
+
+        let mut sweeps = Vec::with_capacity(self.joints.len() * 2);
+        for j in &self.joints {
+            for sign in [1_i8, -1_i8] {
+                let mut nudged = *base_angles;
+                nudged[j.index] = (base_angles[j.index] + (sign as f32) * delta)
+                    .clamp(j.default_min_rad, j.default_max_rad);
+                let after_map = self.compute_link_transforms(&nudged);
+                let mut before_pts = Vec::new();
+                let mut after_pts = Vec::new();
+                for (name, bp) in link_names.iter().zip(base_pts.iter()) {
+                    let Some(iso) = after_map.get(*name) else {
+                        continue;
+                    };
+                    let t = iso.translation.vector;
+                    let ap = [t.x, t.y, t.z];
+                    let d2 = (ap[0] - bp[0]).powi(2)
+                        + (ap[1] - bp[1]).powi(2)
+                        + (ap[2] - bp[2]).powi(2);
+                    if d2 > 1e-8_f32 {
+                        before_pts.push(*bp);
+                        after_pts.push(ap);
+                    }
+                }
+                sweeps.push(crate::motion_match::CandidateSweep {
+                    joint_index: j.index,
+                    sign,
+                    before_pts,
+                    after_pts,
+                });
+            }
+        }
+        sweeps
+    }
+
     pub fn default_calibration(&self) -> Vec<JointCalibration> {
         self.joints
             .iter()
