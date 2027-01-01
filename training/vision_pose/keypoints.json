@@ -1,0 +1,49 @@
+{
+  "name": "rocky_mk1_20kp",
+  "num_keypoints": 20,
+  "kpt_shape": [20, 3],
+  "flip_idx": [0, 1, 2, 3, 4, 5, 9, 10, 11, 6, 7, 8, 16, 17, 18, 19, 12, 13, 14, 15],
+  "keypoints": [
+    {"id": 0,  "name": "head_crown",  "body": "Head_1",           "offset": [0.003,  0.000,  0.052], "occ_margin_m": 0.035, "group": "head"},
+    {"id": 1,  "name": "head_front",  "body": "Head_1",           "offset": [0.031,  0.000,  0.024], "occ_margin_m": 0.035, "group": "head"},
+    {"id": 2,  "name": "neck",        "body": "Neck_1",           "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.045, "group": "torso"},
+    {"id": 3,  "name": "chest",       "body": "Chest_1",          "offset": [0.000,  0.000,  0.028], "occ_margin_m": 0.055, "group": "torso"},
+    {"id": 4,  "name": "waist",       "body": "Backbone_1",       "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.050, "group": "torso"},
+    {"id": 5,  "name": "pelvis",      "body": "base_link",        "offset": [0.000,  0.000,  0.275], "occ_margin_m": 0.055, "group": "torso"},
+    {"id": 6,  "name": "r_shoulder",  "body": "Shoulder_Right_1", "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.040, "group": "r_arm"},
+    {"id": 7,  "name": "r_elbow",     "body": "Elbow_Right_1",    "offset": [0.000,  0.000, -0.010], "occ_margin_m": 0.035, "group": "r_arm"},
+    {"id": 8,  "name": "r_wrist",     "body": "Hand_Right_1",     "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.035, "group": "r_arm"},
+    {"id": 9,  "name": "l_shoulder",  "body": "Shoulder_Left_1",  "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.040, "group": "l_arm"},
+    {"id": 10, "name": "l_elbow",     "body": "Elbow_Left_1",     "offset": [0.000,  0.000, -0.010], "occ_margin_m": 0.035, "group": "l_arm"},
+    {"id": 11, "name": "l_wrist",     "body": "Hand_Left_1",      "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.035, "group": "l_arm"},
+    {"id": 12, "name": "r_hip",       "body": "Hip_Right_1",      "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.045, "group": "r_leg"},
+    {"id": 13, "name": "r_knee",      "body": "Knee_Right_1",     "offset": [0.000,  0.000, -0.010], "occ_margin_m": 0.040, "group": "r_leg"},
+    {"id": 14, "name": "r_ankle",     "body": "Ankle_1",          "offset": [-0.003, 0.000,  0.000], "occ_margin_m": 0.035, "group": "r_leg"},
+    {"id": 15, "name": "r_toe",       "body": "Toe_1",            "offset": [0.006, -0.013,  0.000], "occ_margin_m": 0.030, "group": "r_leg"},
+    {"id": 16, "name": "l_hip",       "body": "Hip_Left_1",       "offset": [0.000,  0.000,  0.000], "occ_margin_m": 0.045, "group": "l_leg"},
+    {"id": 17, "name": "l_knee",      "body": "Knee_Left_1",      "offset": [0.000,  0.000, -0.010], "occ_margin_m": 0.040, "group": "l_leg"},
+    {"id": 18, "name": "l_ankle",     "body": "Ankle_Left_1",     "offset": [-0.003, 0.000,  0.000], "occ_margin_m": 0.035, "group": "l_leg"},
+    {"id": 19, "name": "l_toe",       "body": "Toe_Left_1",       "offset": [0.006,  0.013,  0.000], "occ_margin_m": 0.030, "group": "l_leg"}
+  ],
+  "skeleton": [
+    [0, 1], [0, 2], [1, 2], [2, 3], [3, 4], [4, 5],
+    [3, 6], [6, 7], [7, 8],
+    [3, 9], [9, 10], [10, 11],
+    [5, 12], [12, 13], [13, 14], [14, 15],
+    [5, 16], [16, 17], [17, 18], [18, 19]
+  ],
+  "coupled_joints": {
+    "r_knee_lower": ["r_knee_upper", -1.0],
+    "l_knee_lower": ["l_knee_upper", -1.0],
+    "r_elbow_lower": ["r_elbow_upper", 1.0],
+    "l_elbow_lower": ["l_elbow_upper", 1.0]
+  },
+  "group_colors_rgb": {
+    "head": [255, 220, 60],
+    "torso": [0, 230, 255],
+    "r_arm": [255, 95, 95],
+    "l_arm": [100, 255, 120],
+    "r_leg": [255, 160, 40],
+    "l_leg": [160, 130, 255]
+  }
+}

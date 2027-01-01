@@ -20,6 +20,16 @@
 # Offline RL checkpoints and local JAX/XLA compilation cache
 /training/checkpoints/
 /training/.jax_cache/
+/training/__pycache__/
+/training/vision_pose/.venv/
+/training/vision_pose/dataset/
+/training/vision_pose/dataset_sanity/
+/training/vision_pose/runs/
+/training/vision_pose/_tmp_*.png
+/training/vision_pose/eval_out.png
+/training/vision_pose/*.pt
+/training/vision_pose/*.onnx
+/training/vision_pose/*.tflite
 
 # Local verification & OS/editor artifacts
 /.playwright-cli/

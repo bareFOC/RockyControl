@@ -8,6 +8,8 @@ use craft_atomic::{NewFilePermissions, WriteOptions};
 use rk_mcp::{HttpServerHandle, mcp_bridge_channel, spawn_http_bridge};
 use rk_ui::{NativeMcpListenerStatus, PlatformSaver, RockyStudioApp};
 
+mod v4l2_camera;
+
 const DEFAULT_MCP_PORT: u16 = 7788;
 const MCP_LOOPBACK_HOST: &str = "127.0.0.1";
 
@@ -196,6 +198,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut inner = RockyStudioApp::new(Box::new(DesktopAtomicSaver::new()));
+            inner.auto_map_ui.camera = Box::new(v4l2_camera::DesktopV4l2Camera::default());
             if mcp_config.allow_drive {
                 eprintln!("[rk-desktop] --allow-drive: Agent Drive armed at startup (automation opt-in)");
                 inner.mcp.set_drive_armed(true);

@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use action_studio::ActionCategoryFilter;
 
 use craft_keymap::{Active, Bindable, Binding, Keymap, Scope, Scopes};
-pub use auto_map_panel::{CameraFrameProvider, LumaFrame};
+pub use auto_map_panel::{CameraFrameProvider, LumaFrame, RgbFrame};
 use egui::{Color32, CornerRadius, Key, RichText, Stroke, Vec2};
 pub use mcp_bridge::McpUiState;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

@@ -10,6 +10,7 @@ pub mod bundle;
 pub mod kinematics;
 pub mod motion_match;
 pub mod samples;
+pub mod skeleton_vision;
 pub mod studio;
 
 pub use bundle::{AssetBundle, BUNDLED_URDF_XML, BundleDiagnostics, ModelSource};
@@ -20,6 +21,7 @@ pub use kinematics::{
 pub use motion_match::{
     CandidateSweep, JointMatch, MatchReport, MotionMask, PinholeCamera, match_moved_joint,
 };
+pub use skeleton_vision::{Point2, RgbFrame, Skeleton2D, detect_rocky_skeleton};
 pub use studio::{
     ActionMove, CalibrationFile, Keyframe, MAX_STUDIO_EVENTS, PlaybackState, StudioEvent,
     StudioModel, cubic_smoothstep, default_posture_library, default_recovery_library,

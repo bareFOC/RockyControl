@@ -11,6 +11,8 @@
 use egui::{Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
 use rk_model::KinematicRig;
 use rk_model::motion_match::{MatchReport, MotionMask, PinholeCamera, match_moved_joint};
+pub use rk_model::skeleton_vision::RgbFrame;
+use rk_model::skeleton_vision::{Skeleton2D, detect_rocky_skeleton};
 use rk_proto::MAX_JOINTS;
 
 use crate::{RockyStudioApp, theme};
@@ -42,6 +44,10 @@ pub trait CameraFrameProvider {
     fn set_active(&mut self, _active: bool) {}
 
     fn poll_latest_frame(&mut self) -> Option<LumaFrame>;
+
+    fn poll_latest_rgb_frame(&mut self) -> Option<RgbFrame> {
+        None
+    }
 }
 
 /// Default no-op camera provider for builds without a live camera feed.
@@ -129,6 +135,10 @@ pub struct AutoMapUiState {
     pub before_frame: Option<LumaFrame>,
     pub after_frame: Option<LumaFrame>,
     pub live_frame: Option<LumaFrame>,
+    pub live_rgb_frame: Option<RgbFrame>,
+    pub live_skeleton: Option<Skeleton2D>,
+    pub show_cv_skeleton: bool,
+    pub show_urdf_overlay: bool,
     pub last_mask: Option<MotionMask>,
     pub last_report: Option<MatchReport>,
     pub status_text: String,
@@ -152,6 +162,10 @@ impl Default for AutoMapUiState {
             before_frame: None,
             after_frame: None,
             live_frame: None,
+            live_rgb_frame: None,
+            live_skeleton: None,
+            show_cv_skeleton: true,
+            show_urdf_overlay: true,
             last_mask: None,
             last_report: None,
             status_text: "Ready. Does not command motor torque.".to_string(),
@@ -420,13 +434,33 @@ impl RockyStudioApp {
             .camera
             .set_active(self.auto_map_ui.expanded);
 
-        if self.auto_map_ui.expanded
-            && let Some(frame) = self.auto_map_ui.camera.poll_latest_frame()
-        {
-            self.auto_map_ui.live_frame = Some(frame);
-            if self.auto_map_ui.preview_mode == PreviewMode::Live {
-                self.auto_map_ui.preview_dirty = true;
+        if self.auto_map_ui.expanded {
+            if let Some(rgb) = self.auto_map_ui.camera.poll_latest_rgb_frame() {
+                // Keep a grayscale copy for Before/After/Match compatibility
+                let mut y = Vec::with_capacity((rgb.width * rgb.height) as usize);
+                for px in rgb.rgb.chunks_exact(3) {
+                    y.push((0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) as u8);
+                }
+                self.auto_map_ui.live_frame = Some(LumaFrame {
+                    width: rgb.width,
+                    height: rgb.height,
+                    y,
+                });
+                if self.auto_map_ui.show_cv_skeleton {
+                    self.auto_map_ui.live_skeleton = Some(detect_rocky_skeleton(&rgb));
+                }
+                self.auto_map_ui.live_rgb_frame = Some(rgb);
+                if self.auto_map_ui.preview_mode == PreviewMode::Live {
+                    self.auto_map_ui.preview_dirty = true;
+                }
+            } else if let Some(frame) = self.auto_map_ui.camera.poll_latest_frame() {
+                self.auto_map_ui.live_frame = Some(frame);
+                if self.auto_map_ui.preview_mode == PreviewMode::Live {
+                    self.auto_map_ui.preview_dirty = true;
+                }
             }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(66));
         }
 
         let mut select_joint_req: Option<usize> = None;
@@ -514,9 +548,26 @@ impl RockyStudioApp {
 
             ui.add_space(10.0);
 
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.auto_map_ui.show_cv_skeleton, "CV Skeleton (cyan)");
+                ui.checkbox(&mut self.auto_map_ui.show_urdf_overlay, "URDF 28-DoF (amber)");
+            });
+            ui.add_space(6.0);
+
             // Refresh texture if dirty
             if self.auto_map_ui.preview_dirty {
-                if let Some(color_img) = build_preview_color_image(&self.auto_map_ui) {
+                let color_img = if self.auto_map_ui.preview_mode == PreviewMode::Live
+                    && let Some(rgb) = &self.auto_map_ui.live_rgb_frame
+                {
+                    let len = (rgb.width * rgb.height * 3) as usize;
+                    (rgb.rgb.len() >= len).then(|| {
+                        ColorImage::from_rgb([rgb.width as usize, rgb.height as usize], &rgb.rgb[..len])
+                    })
+                } else {
+                    build_preview_color_image(&self.auto_map_ui)
+                };
+                if let Some(color_img) = color_img {
                     if let Some(tex) = &mut self.auto_map_ui.preview_tex {
                         tex.set(color_img, egui::TextureOptions::LINEAR);
                     } else {
@@ -532,20 +583,154 @@ impl RockyStudioApp {
                 self.auto_map_ui.preview_dirty = false;
             }
 
-            // Large clean camera preview frame
-            let preview_w = ui.available_width().clamp(200.0, 420.0);
-            let preview_h = (preview_w * 0.75).round();
+            // Large clean camera preview frame at natural aspect ratio
+            let (nat_w, nat_h) = self
+                .auto_map_ui
+                .preview_tex
+                .as_ref()
+                .map(|t| {
+                    let s = t.size_vec2();
+                    (s.x.max(1.0), s.y.max(1.0))
+                })
+                .unwrap_or((3.0, 4.0));
+            let max_h = 460.0_f32;
+            let mut preview_w = ui.available_width().clamp(200.0, 440.0);
+            let mut preview_h = (preview_w * nat_h / nat_w).round();
+            if preview_h > max_h {
+                preview_h = max_h;
+                preview_w = (preview_h * nat_w / nat_h).round();
+            }
             if let Some(tex) = &self.auto_map_ui.preview_tex {
                 let frame = egui::Frame::new()
                     .fill(Color32::from_rgb(12, 16, 22))
                     .stroke(Stroke::new(1.0, theme::border_strong()))
                     .corner_radius(CornerRadius::same(8));
-                frame.show(ui, |ui| {
+                let inner = frame.show(ui, |ui| {
                     ui.add(
                         egui::Image::new((tex.id(), Vec2::new(preview_w, preview_h)))
                             .corner_radius(CornerRadius::same(7)),
-                    );
+                    )
                 });
+                let img_rect = inner.inner.rect;
+                let painter = ui.painter_at(img_rect);
+
+                // Overlay 1: Real 28-DoF URDF FK skeleton (amber/gold), auto-aligned to robot head/pelvis if detected
+                if self.auto_map_ui.show_urdf_overlay {
+                    let pose = self.model.latest_telemetry.measured_rad;
+                    let transforms = self.model.rig.compute_link_transforms(&pose);
+                    let pts_3d: Vec<([f32; 3], [f32; 3])> = self
+                        .model
+                        .rig
+                        .joints
+                        .iter()
+                        .filter_map(|j| {
+                            let parent = transforms.get(&j.parent_link)?.translation.vector;
+                            let child = transforms.get(&j.child_link)?.translation.vector;
+                            Some(([parent.x, parent.y, parent.z], [child.x, child.y, child.z]))
+                        })
+                        .collect();
+                    if !pts_3d.is_empty() {
+                        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+                        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+                        for (a, b) in &pts_3d {
+                            min_x = min_x.min(a[0]).min(b[0]);
+                            max_x = max_x.max(a[0]).max(b[0]);
+                            min_z = min_z.min(a[2]).min(b[2]);
+                            max_z = max_z.max(a[2]).max(b[2]);
+                        }
+                        let span_z = (max_z - min_z).max(0.15);
+                        let cx_3d = 0.5 * (min_x + max_x);
+                        let (target_cx, target_top_y, target_h) = if let Some(sk) =
+                            &self.auto_map_ui.live_skeleton
+                            && sk.width > 0
+                            && sk.height > 0
+                            && let (Some(hd), Some(pl)) = (sk.head, sk.pelvis)
+                        {
+                            let sx = img_rect.width() / sk.width as f32;
+                            let sy = img_rect.height() / sk.height as f32;
+                            let torso_px = (pl.y - hd.y).abs() * sy;
+                            (
+                                img_rect.left() + hd.x * sx,
+                                img_rect.top() + hd.y * sy,
+                                (torso_px * 2.15).max(img_rect.height() * 0.35),
+                            )
+                        } else {
+                            (
+                                img_rect.center().x,
+                                img_rect.top() + img_rect.height() * 0.16,
+                                img_rect.height() * 0.68,
+                            )
+                        };
+                        let px_per_m = target_h / span_z;
+                        let proj = |p: [f32; 3]| -> egui::Pos2 {
+                            egui::pos2(
+                                target_cx + (p[0] - cx_3d) * px_per_m,
+                                target_top_y + (max_z - p[2]) * px_per_m,
+                            )
+                        };
+                        let bone_col = Color32::from_rgba_unmultiplied(255, 184, 28, 220);
+                        let dot_col = Color32::from_rgba_unmultiplied(255, 220, 90, 240);
+                        for (a, b) in &pts_3d {
+                            let pa = proj(*a);
+                            let pb = proj(*b);
+                            painter.line_segment([pa, pb], Stroke::new(1.8, bone_col));
+                            painter.circle_filled(pb, 2.6, dot_col);
+                        }
+                    }
+                }
+
+                // Overlay 2: Pure-Rust CV skeleton (cyan bones + orange/green dots)
+                if self.auto_map_ui.show_cv_skeleton
+                    && let Some(sk) = &self.auto_map_ui.live_skeleton
+                    && sk.width > 0
+                    && sk.height > 0
+                {
+                    let sx = img_rect.width() / sk.width as f32;
+                    let sy = img_rect.height() / sk.height as f32;
+                    let to_pos = |p: rk_model::skeleton_vision::Point2| {
+                        egui::pos2(img_rect.left() + p.x * sx, img_rect.top() + p.y * sy)
+                    };
+                    let edge_col = Color32::from_rgb(0, 230, 255);
+                    for (a, b) in sk.edges() {
+                        painter.line_segment([to_pos(a), to_pos(b)], Stroke::new(2.6, edge_col));
+                    }
+                    for (p, is_orange) in sk.joints() {
+                        let c = to_pos(p);
+                        let fill = if is_orange {
+                            Color32::from_rgb(255, 95, 15)
+                        } else {
+                            Color32::from_rgb(0, 255, 140)
+                        };
+                        painter.circle_filled(c, 4.5, fill);
+                        painter.circle_stroke(c, 4.5, Stroke::new(1.0, Color32::BLACK));
+                    }
+                }
+
+                // Live coronal-plane joint angle strip
+                if self.auto_map_ui.show_cv_skeleton
+                    && let Some(sk) = &self.auto_map_ui.live_skeleton
+                    && sk.orange_blob_count > 0
+                {
+                    let fmt = |v: Option<f32>| {
+                        v.map(|d| format!("{d:+.0}°"))
+                            .unwrap_or_else(|| "--".to_string())
+                    };
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "CV  R arm {} · L arm {} · R thigh {} · L thigh {} · R shin {} · L shin {}",
+                            fmt(sk.r_arm_deg),
+                            fmt(sk.l_arm_deg),
+                            fmt(sk.r_thigh_deg),
+                            fmt(sk.l_thigh_deg),
+                            fmt(sk.r_shin_deg),
+                            fmt(sk.l_shin_deg),
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::ink_secondary()),
+                    );
+                }
             } else {
                 let (rect, _) = ui.allocate_exact_size(
                     Vec2::new(preview_w, preview_h),
