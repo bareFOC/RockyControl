@@ -671,6 +671,187 @@ impl RobotTransport for UdpTransport {
     }
 }
 
+/// Auto-detects the Rocky ESP32-S3 control CDC-ACM port (`if00` first).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn detect_control_serial_ports() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut preferred = Vec::new();
+        let mut fallback = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/dev/serial/by-id") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                let full = ent.path().to_string_lossy().to_string();
+                if name.contains("ROCKY") && name.ends_with("if00") {
+                    preferred.push(full);
+                } else if name.ends_with("if00") {
+                    fallback.push(full);
+                }
+            }
+        }
+        preferred.sort();
+        fallback.sort();
+        preferred.extend(fallback);
+        if preferred.is_empty() {
+            for candidate in ["/dev/ttyACM0", "/dev/ttyUSB0"] {
+                if std::path::Path::new(candidate).exists() {
+                    preferred.push(candidate.to_string());
+                }
+            }
+        }
+        preferred
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Native USB CDC-ACM control transport (`if00`, `postcard` COBS-framed `HostToMcu` / `McuToHost`).
+///
+/// Uses a dedicated background reader thread so `step_exchange()` never blocks the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SerialTransport {
+    port_path: String,
+    writer: std::fs::File,
+    rx_telem: std::sync::mpsc::Receiver<McuToHost>,
+    tx_buf: [u8; rk_proto::MAX_COBS_FRAME_BYTES],
+    link_errors: u64,
+    rate_hz_smooth: f32,
+    last_rx_ok: bool,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SerialTransport {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SerialTransport {
+    pub fn connect_auto() -> std::io::Result<Self> {
+        let port = detect_control_serial_ports().into_iter().next().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No Rocky USB control serial port (if00) found.",
+            )
+        })?;
+        Self::connect(&port)
+    }
+
+    pub fn connect(port_path: &str) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("stty")
+                .args(["-F", port_path, "115200", "raw", "-echo", "-echoe", "-echok", "-crtscts"])
+                .status()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!("stty failed for {port_path}")));
+            }
+        }
+        let writer = std::fs::OpenOptions::new()
+            .read(false)
+            .write(true)
+            .open(port_path)?;
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .write(false)
+            .open(port_path)?;
+
+        let (tx, rx_telem) = std::sync::mpsc::channel::<McuToHost>();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        std::thread::Builder::new()
+            .name("rk-usb-serial-rx".to_string())
+            .spawn(move || {
+                use std::io::Read;
+                let mut raw = [0u8; 512];
+                let mut frame = Vec::with_capacity(rk_proto::MAX_COBS_FRAME_BYTES);
+                while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    match reader.read(&mut raw) {
+                        Ok(0) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                        Ok(n) => {
+                            for &b in &raw[..n] {
+                                frame.push(b);
+                                if b == 0 {
+                                    if frame.len() > 1 {
+                                        if let Ok(telem) = rk_proto::decode_mcu_cobs(&mut frame) {
+                                            let _ = tx.send(telem);
+                                        }
+                                    }
+                                    frame.clear();
+                                } else if frame.len() >= rk_proto::MAX_COBS_FRAME_BYTES {
+                                    frame.clear();
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            port_path: port_path.to_string(),
+            writer,
+            rx_telem,
+            tx_buf: [0u8; rk_proto::MAX_COBS_FRAME_BYTES],
+            link_errors: 0,
+            rate_hz_smooth: 0.0,
+            last_rx_ok: false,
+            stop,
+        })
+    }
+
+    pub fn port_path(&self) -> &str {
+        &self.port_path
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RobotTransport for SerialTransport {
+    fn kind(&self) -> TransportKind {
+        TransportKind::UsbSerialStage2
+    }
+
+    fn step_exchange(&mut self, dt_sec: f32, host_pkt: &HostToMcu) -> Option<McuToHost> {
+        use std::io::Write;
+        if let Ok(encoded) = rk_proto::encode_cobs(host_pkt, &mut self.tx_buf) {
+            if self.writer.write_all(encoded).is_err() {
+                self.link_errors = self.link_errors.saturating_add(1);
+            }
+        } else {
+            self.link_errors = self.link_errors.saturating_add(1);
+        }
+
+        let mut latest = None;
+        while let Ok(telem) = self.rx_telem.try_recv() {
+            latest = Some(telem);
+        }
+        if latest.is_some() {
+            let inst_hz = (1.0_f32 / dt_sec.max(0.001_f32)).clamp(1.0, 500.0);
+            self.rate_hz_smooth = self.rate_hz_smooth * 0.9 + inst_hz * 0.1;
+            self.last_rx_ok = true;
+        }
+        latest
+    }
+
+    fn stats(&self) -> LinkStats {
+        LinkStats {
+            packet_rate_hz: self.rate_hz_smooth,
+            rtt_ms: 1.0,
+            link_errors: self.link_errors,
+            connected: self.last_rx_ok,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

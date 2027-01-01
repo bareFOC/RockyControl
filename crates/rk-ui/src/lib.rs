@@ -613,6 +613,23 @@ impl RockyStudioApp {
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
+            TransportKind::UsbSerialStage2 => match rk_link::SerialTransport::connect_auto() {
+                Ok(tr) => {
+                    let port = tr.port_path().to_string();
+                    self.transport = Box::new(tr);
+                    self.connected = true;
+                    self.model.set_authority_mode(ControlMode::Teach);
+                    self.active_screen = AppScreen::Control;
+                    self.active_tool = None;
+                    self.model.status_message =
+                        format!("Connected over USB Serial ({port}) in safe Teach mode.");
+                }
+                Err(err) => {
+                    self.connected = false;
+                    self.model.status_message = format!("USB Serial connect failed: {err}");
+                }
+            },
+            #[cfg(not(target_arch = "wasm32"))]
             TransportKind::UsbNetworkingUdp | TransportKind::WifiUdp => {
                 let kind = self.selected_transport_ui;
                 let endpoint = self.manual_udp_endpoint.trim().to_string();
