@@ -1,0 +1,15 @@
+{
+  "id": "rambrosteam/rocky-yolo11s-pose-6k",
+  "title": "Rocky YOLO11s-Pose 6k",
+  "code_file": "train_yolo11s_6k.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": ["rambrosteam/rocky-pose-6k-synthetic"],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
