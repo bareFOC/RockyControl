@@ -20,7 +20,7 @@
 # Offline RL checkpoints and local JAX/XLA compilation cache
 /training/checkpoints/
 /training/.jax_cache/
-/training/__pycache__/
+**/__pycache__/
 /training/vision_pose/.venv/
 /training/vision_pose/dataset/
 /training/vision_pose/dataset_sanity/
