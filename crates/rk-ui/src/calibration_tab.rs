@@ -12,52 +12,21 @@ impl RockyStudioApp {
         let is_drive = self.model.requested_mode == ControlMode::Drive && !estop;
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Save JSON").strong().size(12.5))
-                        .min_size(Vec2::new(86.0, 36.0)),
-                )
-                .clicked()
-            {
-                match self.model.export_calibration_json() {
-                    Ok(json) => {
-                        match self.saver.save_file(
-                            "rocky_calibration.json",
-                            "application/json",
-                            json.as_bytes(),
-                        ) {
-                            Ok(msg) => self.model.status_message = msg,
-                            Err(err) => self.model.status_message = err,
-                        }
-                    }
-                    Err(err) => self.model.status_message = err,
-                }
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Import JSON").size(12.5))
-                        .min_size(Vec2::new(92.0, 36.0)),
-                )
-                .clicked()
-            {
-                self.show_import_dialog = true;
-            }
             let flash_btn = egui::Button::new(
-                RichText::new("Commit Flash")
+                RichText::new("Save to Robot")
                     .strong()
-                    .size(12.5)
+                    .size(13.0)
                     .color(Color32::WHITE),
             )
             .fill(theme::accent_primary())
             .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
-            .min_size(Vec2::new(104.0, 36.0))
+            .min_size(Vec2::new(124.0, 38.0))
             .corner_radius(CornerRadius::same(8));
             if ui.add(flash_btn).clicked() {
                 self.model
                     .pending_config
                     .push(rk_proto::ConfigCmd::CommitFlash);
-                self.model.status_message = "Queued ConfigCmd::CommitFlash to MCU.".to_string();
+                self.model.status_message = "Saved calibration to robot.".to_string();
             }
         });
 
@@ -82,31 +51,31 @@ impl RockyStudioApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let online = (self.model.latest_telemetry.online_mask & (1u64 << sel)) != 0;
-                    ui.label(
-                        RichText::new(if online { "●" } else { "○" })
-                            .size(13.0)
-                            .color(if online {
-                                Color32::from_rgb(34, 197, 94)
-                            } else {
-                                Color32::from_rgb(130, 138, 150)
-                            }),
-                    )
-                    .on_hover_text(if online {
+                    let dot_col = if online {
+                        Color32::from_rgb(34, 197, 94)
+                    } else {
+                        Color32::from_rgb(130, 138, 150)
+                    };
+                    let (dot_rect, dot_resp) =
+                        ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                    theme::paint_dot(ui.painter(), dot_rect.center(), 4.2, online, dot_col);
+                    dot_resp.on_hover_text(if online {
                         "Servo online & mirroring"
                     } else {
                         "Servo offline / unmapped"
                     });
                     ui.label(
-                        RichText::new(format!("#{:02} {}", sel, jmeta.label))
+                        RichText::new(&jmeta.label)
                             .strong()
-                            .size(14.5)
+                            .size(15.0)
                             .color(theme::accent_primary_dark()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{} mA · {} °C", ma, temp))
+                            RichText::new(format!("{:+6.1}°", measured_rad.to_degrees()))
                                 .monospace()
-                                .size(12.0)
+                                .strong()
+                                .size(13.0)
                                 .color(if ma >= HEAT_TINT_THRESHOLD_MA {
                                     theme::accent_danger()
                                 } else {
@@ -115,19 +84,6 @@ impl RockyStudioApp {
                         );
                     });
                 });
-
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Cal {:+6.1}° · Raw {:+6.1}° · Applied {:+6.1}°",
-                        measured_rad.to_degrees(),
-                        raw_rad.to_degrees(),
-                        applied_rad.to_degrees()
-                    ))
-                    .monospace()
-                    .size(11.5)
-                    .color(theme::ink_primary()),
-                );
 
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -142,7 +98,7 @@ impl RockyStudioApp {
                             )
                             .fill(theme::bg_panel())
                             .stroke(Stroke::new(1.0, theme::border_strong()))
-                            .min_size(Vec2::new(86.0, 36.0))
+                            .min_size(Vec2::new(92.0, 36.0))
                             .corner_radius(CornerRadius::same(7)),
                         )
                         .clicked()
@@ -150,68 +106,8 @@ impl RockyStudioApp {
                         self.model.set_current_as_zero(sel);
                     }
                     let mut inv = cal.inverted;
-                    if ui.checkbox(&mut inv, "Invert Sign").changed() {
+                    if ui.checkbox(&mut inv, "Flip Direction").changed() {
                         self.model.toggle_invert(sel);
-                    }
-                    let mut torque_on = ((self.model.torque_mask >> sel) & 1) == 1;
-                    if ui.checkbox(&mut torque_on, "Torque").changed() {
-                        self.model.set_joint_torque(sel, torque_on);
-                    }
-                });
-
-                ui.add_space(8.0);
-                let mut min_deg = cal.min_rad.to_degrees();
-                let mut max_deg = cal.max_rad.to_degrees();
-                let mut lim_changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    ui.label(
-                        RichText::new("Soft Limits")
-                            .strong()
-                            .size(12.0)
-                            .color(theme::accent_drive_ink()),
-                    );
-                    lim_changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut min_deg)
-                                .speed(1.0)
-                                .range(-180.0..=max_deg)
-                                .prefix("Min ")
-                                .suffix("°"),
-                        )
-                        .changed();
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Set Min").size(11.5))
-                                .min_size(Vec2::new(62.0, 30.0)),
-                        )
-                        .clicked()
-                    {
-                        min_deg = measured_rad.to_degrees().min(max_deg - 1.0);
-                        lim_changed = true;
-                    }
-                    lim_changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut max_deg)
-                                .speed(1.0)
-                                .range(min_deg..=180.0)
-                                .prefix("Max ")
-                                .suffix("°"),
-                        )
-                        .changed();
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Set Max").size(11.5))
-                                .min_size(Vec2::new(62.0, 30.0)),
-                        )
-                        .clicked()
-                    {
-                        max_deg = measured_rad.to_degrees().max(min_deg + 1.0);
-                        lim_changed = true;
-                    }
-                    if lim_changed {
-                        self.model
-                            .update_soft_limits(sel, min_deg.to_radians(), max_deg.to_radians());
                     }
                 });
 
@@ -263,15 +159,13 @@ impl RockyStudioApp {
 
         ui.add_space(10.0);
         ui.label(
-            RichText::new(if is_drive {
-                "Joint Jog Sliders (Drive Mode — Active)"
-            } else if estop {
-                "Joint Angles (Locked — E-Stop Active)"
+            RichText::new(if estop {
+                "Joints (Locked — E-Stop Active)"
             } else {
-                "Joint Jog Sliders (Teach Mode — Virtual Hand-Posing)"
+                "Move Joints"
             })
             .strong()
-            .size(12.0)
+            .size(12.5)
             .color(theme::ink_secondary()),
         );
         ui.add_space(4.0);

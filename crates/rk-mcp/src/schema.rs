@@ -116,6 +116,110 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "hw_set_joint_name",
+            "Set Board Joint Name",
+            "Writes a joint slot name on a FishyServo board over bareboot-passthrough.",
+            object(
+                json!({
+                    "endpoint": { "type": "string", "description": "Optional passthrough endpoint" },
+                    "bus_id": integer("Downstream bus index (0..=15, default 0)"),
+                    "addr": integer("I2C/I3C board address (e.g. 33 for 0x21)"),
+                    "slot": integer("Joint slot index (0..=3)"),
+                    "name": string("Joint name string"),
+                }),
+                &["addr", "slot", "name"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "hw_set_sensor_map",
+            "Set Board Sensor Map",
+            "Writes REG_SENSOR_MAP [s0, s1, s2, s3] on a FishyServo board over bareboot-passthrough.",
+            object(
+                json!({
+                    "endpoint": { "type": "string", "description": "Optional passthrough endpoint" },
+                    "bus_id": integer("Downstream bus index (0..=15, default 0)"),
+                    "addr": integer("I2C/I3C board address"),
+                    "map": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "4-byte sensor map" },
+                }),
+                &["addr", "map"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "hw_save_config_nvm",
+            "Save Board Config to NVM",
+            "Commits active board configuration (names, sensor map, offsets) to NVM over bareboot-passthrough.",
+            object(
+                json!({
+                    "endpoint": { "type": "string", "description": "Optional passthrough endpoint" },
+                    "bus_id": integer("Downstream bus index (0..=15, default 0)"),
+                    "addr": integer("I2C/I3C board address"),
+                }),
+                &["addr"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "hw_reboot_node",
+            "Reboot Board Node",
+            "Reboots a FishyServo board node over bareboot-passthrough.",
+            object(
+                json!({
+                    "endpoint": { "type": "string", "description": "Optional passthrough endpoint" },
+                    "bus_id": integer("Downstream bus index (0..=15, default 0)"),
+                    "addr": integer("I2C/I3C board address"),
+                }),
+                &["addr"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "vision_status",
+            "Vision Calibration Status",
+            "Returns camera availability, permission hint, active view, preview mode, captured frame state, and last Auto-Map match report.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "vision_set_view",
+            "Set Vision Camera View",
+            "Selects the pinhole camera preset (front or side) for Vision Auto-Map calibration.",
+            object(
+                json!({
+                    "view": enum_str("Camera view preset", &["front", "side"]),
+                }),
+                &["view"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "vision_capture",
+            "Capture Vision Frame",
+            "Captures the latest live camera frame into the before/after slot, or clears captured frames.",
+            object(
+                json!({
+                    "action": enum_str("Capture action", &["before", "after", "clear"]),
+                }),
+                &["action"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "vision_match",
+            "Run Vision Motion Match",
+            "Computes the before/after motion diff mask and matches it against URDF joint sweeps.",
+            object(json!({}), &[]),
+            Effect::Edits,
+        ),
+        tool(
+            "vision_self_test",
+            "Run Vision Self-Test",
+            "Runs the deterministic synthetic URDF self-test in Vision Calibration.",
+            object(json!({}), &[]),
+            Effect::Edits,
+        ),
+        tool(
             "robot_wifi_provision",
             "Provision Robot Wi-Fi",
             "Selects Wi-Fi mode (auto, ap, sta, or off) and optional SSID/password/channel using the shared rk_fw_core::ble_prov contract. Returns explicit async state: pairing | ready | failed.",

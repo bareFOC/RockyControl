@@ -9,8 +9,7 @@
 
 use bareconfig_panels::{
     BoardSensorView, BridgeHealthView, MagSlotView, PanelAction, PanelPalette, PanelState,
-    render_boards_sensors_panel, render_firmware_ota_panel, render_health_power_panel,
-    render_joints_zero_panel,
+    render_boards_sensors_panel, render_firmware_ota_panel, render_joints_zero_panel,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rk_link::hardware_setup::{HardwareCommand, HardwareTab, normalize_passthrough_endpoint};
@@ -93,7 +92,13 @@ impl RockyStudioApp {
                         ui.separator();
                         ui.add_space(8.0);
 
+                        if self.hardware.active_tab == HardwareTab::HealthPower {
+                            self.hardware.active_tab = HardwareTab::BoardsSensors;
+                        }
                         for tab in HardwareTab::ALL {
+                            if tab == HardwareTab::HealthPower {
+                                continue;
+                            }
                             let active = self.hardware.active_tab == tab;
                             let fill = if active {
                                 theme::accent_primary()
@@ -113,15 +118,6 @@ impl RockyStudioApp {
                             .min_size(Vec2::new(sidebar_w - 28.0, 34.0));
                             if ui.add(btn).clicked() {
                                 self.hardware.active_tab = tab;
-                                if tab == HardwareTab::HealthPower
-                                    && !self.hardware.busy
-                                    && self.hardware.bridge_health.is_none()
-                                {
-                                    let ep =
-                                        normalize_passthrough_endpoint(&self.hardware.endpoint);
-                                    self.hardware
-                                        .dispatch(HardwareCommand::ReadBridgeHealth { endpoint: ep });
-                                }
                             }
                             ui.add_space(4.0);
                         }
@@ -236,9 +232,7 @@ impl RockyStudioApp {
                                     HardwareTab::JointsZero => {
                                         render_joints_zero_panel(ui, &mut pstate)
                                     }
-                                    HardwareTab::HealthPower => {
-                                        render_health_power_panel(ui, &mut pstate)
-                                    }
+                                    HardwareTab::HealthPower => None,
                                     HardwareTab::FirmwareOta => {
                                         render_firmware_ota_panel(ui, &mut pstate)
                                     }
@@ -248,12 +242,18 @@ impl RockyStudioApp {
                         if let Some(act) = action {
                             self.handle_hardware_panel_action(act);
                         }
+
+                        // Merged System Setup workbench (single commissioning & settings page)
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        self.render_setup_workbench(ui);
                     });
                 });
         });
     }
 
-    fn handle_hardware_panel_action(&mut self, action: PanelAction) {
+    pub(crate) fn handle_hardware_panel_action(&mut self, action: PanelAction) {
         let ep = normalize_passthrough_endpoint(&self.hardware.endpoint);
         let bus_id = self.hardware.bus_id;
         match action {

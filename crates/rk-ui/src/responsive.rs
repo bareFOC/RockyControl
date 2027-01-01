@@ -17,13 +17,6 @@ impl FormFactor {
     pub fn is_portrait(self) -> bool {
         matches!(self, Self::Portrait)
     }
-
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::Landscape => "Landscape",
-            Self::Portrait => "Portrait",
-        }
-    }
 }
 
 /// Unified touch-first UI metrics resolved from viewport dimensions.
@@ -31,7 +24,6 @@ impl FormFactor {
 pub struct UiMetrics {
     pub form_factor: FormFactor,
     pub top_bar_height: f32,
-    pub status_bar_height: f32,
     pub min_button_height: f32,
     pub estop_size: Vec2,
     pub authority_btn_height: f32,
@@ -59,7 +51,6 @@ impl UiMetrics {
             Self {
                 form_factor: FormFactor::Portrait,
                 top_bar_height: 56.0,
-                status_bar_height: 0.0,
                 min_button_height: 44.0,
                 estop_size: Vec2::new(96.0, 42.0),
                 authority_btn_height: 42.0,
@@ -78,7 +69,6 @@ impl UiMetrics {
             Self {
                 form_factor: FormFactor::Landscape,
                 top_bar_height: 54.0,
-                status_bar_height: 0.0,
                 min_button_height: 42.0,
                 estop_size: Vec2::new(if compact { 108.0 } else { 136.0 }, 42.0),
                 authority_btn_height: 40.0,

@@ -150,8 +150,7 @@ impl RockyStudioApp {
 
         let screen = ctx.content_rect();
         let top_y = self.ui_metrics.top_bar_height + 2.0;
-        let bottom_y =
-            (screen.bottom() - self.ui_metrics.status_bar_height - 2.0).max(top_y + 120.0);
+        let bottom_y = (screen.bottom() - 2.0).max(top_y + 120.0);
         let drawer_w = 392.0_f32.min((screen.width() - 20.0).max(280.0));
         let drawer_h = (bottom_y - top_y).max(200.0);
         let drawer_rect = Rect::from_min_size(

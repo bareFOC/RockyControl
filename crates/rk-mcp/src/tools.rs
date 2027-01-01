@@ -861,6 +861,91 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
                     Err(e) => self.err_result(name, "hw_board_health", e),
                 }
             }
+            "hw_set_joint_name" => {
+                let endpoint = args.get("endpoint").and_then(Value::as_str);
+                let bus_id = args.get("bus_id").and_then(Value::as_u64).unwrap_or(0).min(15) as u8;
+                let Some(addr) = args.get("addr").and_then(Value::as_u64).map(|v| v as u8) else {
+                    return self.err_result(name, "hw_set_joint_name", "missing integer `addr`");
+                };
+                let Some(slot) = args.get("slot").and_then(Value::as_u64).map(|v| v.min(3) as u8) else {
+                    return self.err_result(name, "hw_set_joint_name", "missing integer `slot`");
+                };
+                let Some(jname) = args.get("name").and_then(Value::as_str) else {
+                    return self.err_result(name, "hw_set_joint_name", "missing string `name`");
+                };
+                match self.host.hw_set_joint_name(endpoint, bus_id, addr, slot, jname) {
+                    Ok(payload) => self.ok_json(name, "hw_set_joint_name", payload),
+                    Err(e) => self.err_result(name, "hw_set_joint_name", e),
+                }
+            }
+            "hw_set_sensor_map" => {
+                let endpoint = args.get("endpoint").and_then(Value::as_str);
+                let bus_id = args.get("bus_id").and_then(Value::as_u64).unwrap_or(0).min(15) as u8;
+                let Some(addr) = args.get("addr").and_then(Value::as_u64).map(|v| v as u8) else {
+                    return self.err_result(name, "hw_set_sensor_map", "missing integer `addr`");
+                };
+                let Some(arr) = args.get("map").and_then(Value::as_array).filter(|a| a.len() == 4) else {
+                    return self.err_result(name, "hw_set_sensor_map", "`map` must be an array of 4 integers");
+                };
+                let map = [
+                    arr[0].as_u64().unwrap_or(0) as u8,
+                    arr[1].as_u64().unwrap_or(0) as u8,
+                    arr[2].as_u64().unwrap_or(0) as u8,
+                    arr[3].as_u64().unwrap_or(0) as u8,
+                ];
+                match self.host.hw_set_sensor_map(endpoint, bus_id, addr, map) {
+                    Ok(payload) => self.ok_json(name, "hw_set_sensor_map", payload),
+                    Err(e) => self.err_result(name, "hw_set_sensor_map", e),
+                }
+            }
+            "hw_save_config_nvm" => {
+                let endpoint = args.get("endpoint").and_then(Value::as_str);
+                let bus_id = args.get("bus_id").and_then(Value::as_u64).unwrap_or(0).min(15) as u8;
+                let Some(addr) = args.get("addr").and_then(Value::as_u64).map(|v| v as u8) else {
+                    return self.err_result(name, "hw_save_config_nvm", "missing integer `addr`");
+                };
+                match self.host.hw_save_config_nvm(endpoint, bus_id, addr) {
+                    Ok(payload) => self.ok_json(name, "hw_save_config_nvm", payload),
+                    Err(e) => self.err_result(name, "hw_save_config_nvm", e),
+                }
+            }
+            "hw_reboot_node" => {
+                let endpoint = args.get("endpoint").and_then(Value::as_str);
+                let bus_id = args.get("bus_id").and_then(Value::as_u64).unwrap_or(0).min(15) as u8;
+                let Some(addr) = args.get("addr").and_then(Value::as_u64).map(|v| v as u8) else {
+                    return self.err_result(name, "hw_reboot_node", "missing integer `addr`");
+                };
+                match self.host.hw_reboot_node(endpoint, bus_id, addr) {
+                    Ok(payload) => self.ok_json(name, "hw_reboot_node", payload),
+                    Err(e) => self.err_result(name, "hw_reboot_node", e),
+                }
+            }
+            "vision_status" => match self.host.vision_status() {
+                Ok(payload) => self.ok_json(name, "vision_status", payload),
+                Err(e) => self.err_result(name, "vision_status", e),
+            },
+            "vision_set_view" => {
+                let view = args.get("view").and_then(Value::as_str).unwrap_or("front");
+                match self.host.vision_set_view(view) {
+                    Ok(payload) => self.ok_json(name, "vision_set_view", payload),
+                    Err(e) => self.err_result(name, "vision_set_view", e),
+                }
+            }
+            "vision_capture" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("before");
+                match self.host.vision_capture(action) {
+                    Ok(payload) => self.ok_json(name, "vision_capture", payload),
+                    Err(e) => self.err_result(name, "vision_capture", e),
+                }
+            }
+            "vision_match" => match self.host.vision_match() {
+                Ok(payload) => self.ok_json(name, "vision_match", payload),
+                Err(e) => self.err_result(name, "vision_match", e),
+            },
+            "vision_self_test" => match self.host.vision_self_test() {
+                Ok(payload) => self.ok_json(name, "vision_self_test", payload),
+                Err(e) => self.err_result(name, "vision_self_test", e),
+            },
             "robot_wifi_provision" => {
                 let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");
                 let ssid = args.get("ssid").and_then(Value::as_str);

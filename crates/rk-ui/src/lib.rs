@@ -8,6 +8,7 @@
 //! - [`theme`] & [`responsive`]: Daylight Engineering Studio palette and touch-first (>= 44 dp) responsive metrics
 
 mod action_studio;
+pub mod auto_map_panel;
 mod calibration_tab;
 mod control_screen;
 mod dashboard_screen;
@@ -17,6 +18,7 @@ mod mcp_drawer;
 mod responsive;
 mod sim_tab;
 mod skills_panel;
+mod sidebar;
 mod theme;
 mod top_bar;
 mod train_screen;
@@ -27,6 +29,7 @@ use std::collections::VecDeque;
 use action_studio::ActionCategoryFilter;
 
 use craft_keymap::{Active, Bindable, Binding, Keymap, Scope, Scopes};
+pub use auto_map_panel::{CameraFrameProvider, LumaFrame};
 use egui::{Color32, CornerRadius, Key, RichText, Stroke, Vec2};
 pub use mcp_bridge::McpUiState;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -36,7 +39,6 @@ use rk_link::{
     TransportKind, WifiHint,
 };
 use rk_model::{AssetBundle, StudioModel};
-use rk_fw_core::replay::ReplayVerification;
 use rk_proto::{
     ControlMode, FallOrientation, FaultFlags, LocomotionMode, ModelFormat, estimator_valid,
     uvc_phase,
@@ -121,6 +123,9 @@ thread_local! {
 pub enum AppScreen {
     Dashboard,
     Hardware,
+    Joints,
+    Vision,
+    Telemetry,
     Control,
     Train,
 }
@@ -224,12 +229,6 @@ impl PlatformSaver for NoopSaver {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TelemetryPoint {
     pub(crate) t_sec: f64,
-    #[allow(dead_code)]
-    pub(crate) err_deg: f64,
-    #[allow(dead_code)]
-    pub(crate) current_ma: f64,
-    #[allow(dead_code)]
-    pub(crate) temp_c: f64,
     pub(crate) pitch_deg: f64,
     pub(crate) roll_deg: f64,
     /// Achieved CoM lateral (right) position in the ground frame, metres.
@@ -285,7 +284,6 @@ pub struct RockyStudioApp {
     pub(crate) history: VecDeque<TelemetryPoint>,
     gilrs: Option<gilrs::Gilrs>,
     pub(crate) active_gamepad_name: Option<String>,
-    pub(crate) last_gamepad_event: String,
     gamepad_vx: f32,
     gamepad_vy: f32,
     gamepad_yaw: f32,
@@ -294,9 +292,6 @@ pub struct RockyStudioApp {
     pub(crate) pad_vy: f32,
     pub(crate) pad_yaw: f32,
     pub(crate) pad_height: f32,
-    pub(crate) replay_result: Option<ReplayVerification>,
-    /// Serialized stopped replay log, ready for platform export (download on WASM).
-    pub(crate) copper_export_json: Option<String>,
     calibration_import_buf: String,
     pub(crate) show_import_dialog: bool,
     pub(crate) paste_urdf_buf: String,
@@ -315,7 +310,7 @@ pub struct RockyStudioApp {
     /// Platform-agnostic BLE / Wi-Fi / USB discovery provider polled once per frame.
     pub(crate) discovery: Box<dyn DiscoveryProvider>,
     pub(crate) manual_udp_endpoint: String,
-    pub(crate) manual_settings_open: bool,
+    pub(crate) sidebar_expanded: bool,
     pub(crate) wifi_hint: WifiHint,
     pub(crate) sta_ssid_input: String,
     pub(crate) sta_pass_input: String,
@@ -356,6 +351,8 @@ pub struct RockyStudioApp {
     pub train: TrainUiState,
     /// Compact onboard Skills panel selection state.
     pub(crate) skills_ui: skills_panel::SkillsUiState,
+    /// Zero-ML camera-assisted Auto-Map UI state.
+    pub auto_map_ui: auto_map_panel::AutoMapUiState,
 }
 
 impl RockyStudioApp {
@@ -409,7 +406,6 @@ impl RockyStudioApp {
             history: VecDeque::with_capacity(TELEMETRY_HISTORY_LEN + 4),
             gilrs,
             active_gamepad_name: None,
-            last_gamepad_event: "No controller input yet".to_string(),
             gamepad_vx: 0.0,
             gamepad_vy: 0.0,
             gamepad_yaw: 0.0,
@@ -418,8 +414,6 @@ impl RockyStudioApp {
             pad_vy: 0.0,
             pad_yaw: 0.0,
             pad_height: 0.0,
-            replay_result: None,
-            copper_export_json: None,
             calibration_import_buf: String::new(),
             show_import_dialog: false,
             paste_urdf_buf: String::new(),
@@ -438,7 +432,7 @@ impl RockyStudioApp {
             manual_udp_endpoint: "192.168.4.1:7777".to_string(),
             #[cfg(not(target_os = "android"))]
             manual_udp_endpoint: "10.42.0.2:7777".to_string(),
-            manual_settings_open: false,
+            sidebar_expanded: false,
             wifi_hint: WifiHint::Auto,
             sta_ssid_input: String::new(),
             sta_pass_input: String::new(),
@@ -463,6 +457,7 @@ impl RockyStudioApp {
             last_safety_signature: (false, FaultFlags::empty()),
             train: TrainUiState::default(),
             skills_ui: skills_panel::SkillsUiState::default(),
+            auto_map_ui: auto_map_panel::AutoMapUiState::default(),
         }
     }
 
@@ -1074,12 +1069,6 @@ impl RockyStudioApp {
             // fresh telemetry has been ingested so every safety gate is observed.
             self.update_fall_watcher(dt_sec);
 
-            let j = self
-                .model
-                .selected_joint
-                .min(self.model.rig.joints.len().saturating_sub(1));
-            let err_deg = (self.model.target_rad[j] - self.model.latest_telemetry.measured_rad[j])
-                .to_degrees() as f64;
             let telem = &self.model.latest_telemetry;
             let world_valid = telem.estimator.valid_mask & estimator_valid::WORLD != 0;
             let grf_valid = telem.estimator.valid_mask & estimator_valid::GRF != 0;
@@ -1100,9 +1089,6 @@ impl RockyStudioApp {
                 .to_degrees() as f64;
             self.history.push_back(TelemetryPoint {
                 t_sec: self.sim_time_sec,
-                err_deg,
-                current_ma: telem.current_ma[j] as f64,
-                temp_c: telem.temp_c[j] as f64,
                 pitch_deg: telem.imu.pitch_rad.to_degrees() as f64,
                 roll_deg: telem.imu.roll_rad.to_degrees() as f64,
                 com_x_m,
@@ -1119,7 +1105,14 @@ impl RockyStudioApp {
             self.sim_control_accum_sec = 0.0;
             self.sim_catchup_cap_hit = false;
             self.sim_time_sec += dt_sec as f64;
-            if self.active_screen == AppScreen::Control {
+            if matches!(
+                self.active_screen,
+                AppScreen::Control
+                    | AppScreen::Hardware
+                    | AppScreen::Telemetry
+                    | AppScreen::Joints
+                    | AppScreen::Vision
+            ) {
                 self.active_screen = AppScreen::Dashboard;
             }
         }
@@ -1145,16 +1138,38 @@ impl RockyStudioApp {
                 self.render_top_toolbar(ui);
             });
 
-        // 5. Full-bleed Central Workspace: Home | Train | Control
+        // 4b. Collapsible Left Navigation Sidebar (Landscape — starts collapsed with icons)
+        let sidebar_w = if self.sidebar_expanded { 168.0 } else { 56.0 };
+        egui::Panel::left("rocky_sidebar")
+            .exact_size(sidebar_w)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::bg_panel())
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .stroke(Stroke::new(1.0, theme::border_hairline())),
+            )
+            .show(ui, |ui| {
+                self.render_sidebar(ui);
+            });
+
+        // 5. Full-bleed Central Workspace: Home | Hardware | Train | Control
         //    The unified collapsible Tools Drawer renders as a clean non-crushing overlay inside
         //    `render_control_screen` so the 3D arena never clips or collides on tablets.
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg_canvas()))
-            .show(ui, |ui| match self.active_screen {
-                AppScreen::Dashboard => self.render_dashboard_screen(ui),
-                AppScreen::Hardware => self.render_hardware_screen(ui),
-                AppScreen::Control => self.render_control_screen(ui),
-                AppScreen::Train => self.render_train_screen(ui),
+            .show(ui, |ui| {
+                if self.active_screen != AppScreen::Vision {
+                    self.auto_map_ui.camera.set_active(false);
+                }
+                match self.active_screen {
+                    AppScreen::Dashboard => self.render_dashboard_screen(ui),
+                    AppScreen::Hardware => self.render_hardware_screen(ui),
+                    AppScreen::Joints => self.render_joints_split_page(ui),
+                    AppScreen::Vision => self.render_vision_split_page(ui),
+                    AppScreen::Telemetry => self.render_telemetry_page(ui),
+                    AppScreen::Control => self.render_control_screen(ui),
+                    AppScreen::Train => self.render_train_screen(ui),
+                }
             });
 
         // Optional Calibration JSON import modal
@@ -1587,7 +1602,6 @@ impl RockyStudioApp {
 
             match event {
                 gilrs::EventType::ButtonPressed(btn, _) => {
-                    self.last_gamepad_event = format!("Button {:?} pressed", btn);
                     match btn {
                         gilrs::Button::Start | gilrs::Button::Select => {
                             self.mcp.on_estop_disarm();
@@ -1598,7 +1612,6 @@ impl RockyStudioApp {
                 }
                 gilrs::EventType::AxisChanged(axis, val, _) => {
                     let v = if val.abs() > 0.14 { val } else { 0.0 };
-                    self.last_gamepad_event = format!("Axis {:?} = {:.2}", axis, v);
                     match axis {
                         // Left stick: Lateral Strafe (X) + Standing Height / Crouch (Y)
                         gilrs::Axis::LeftStickX => self.gamepad_vy = -v,

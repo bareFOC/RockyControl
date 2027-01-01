@@ -6,7 +6,6 @@
 
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use rk_link::{DiscoveredDevice, LinkMedium, PairState, TransportKind, WifiHint};
-use rk_model::AssetBundle;
 use rk_proto::{ControlMode, FaultFlags, estimator_valid};
 use rk_viewport::{CameraPreset, ViewportOptions};
 
@@ -36,30 +35,45 @@ impl RockyStudioApp {
                                 ui.add_space(16.0);
                             }
 
-                            if is_stacked {
-                                self.render_connection_card(ui);
-                                ui.add_space(14.0);
-                                self.render_robot_preview_card(ui, 260.0);
-                            } else {
-                                let gap = 18.0;
-                                let left_w = ((ui.available_width() - gap) * 0.54).floor();
-                                let right_w = (ui.available_width() - gap - left_w).max(280.0);
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(left_w, 0.0),
-                                        Layout::top_down(Align::LEFT),
-                                        |ui| {
-                                            self.render_connection_card(ui);
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(right_w, 0.0),
-                                        Layout::top_down(Align::LEFT),
-                                        |ui| {
-                                            self.render_robot_preview_card(ui, 316.0);
-                                        },
-                                    );
+                            // DJI-Mimo-style minimal Home: hero 3D robot preview + single Connect button.
+                            let preview_h = if is_stacked { 320.0 } else { 420.0 };
+                            self.render_robot_preview_card(ui, preview_h);
+                            ui.add_space(18.0);
+
+                            if !self.connected {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
+                                    let connect_btn = egui::Button::new(
+                                        RichText::new("Connect Robot")
+                                            .strong()
+                                            .size(16.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::accent_primary())
+                                    .min_size(Vec2::new(220.0, 48.0))
+                                    .corner_radius(CornerRadius::same(24));
+                                    if ui.add(connect_btn).clicked() {
+                                        self.pair_sheet_open = true;
+                                        if !self.discovery.is_scanning() {
+                                            self.scan_started_at_sec = Some(ui.input(|i| i.time));
+                                            self.discovery.start_scan();
+                                        }
+                                    }
+
+                                    let sim_btn = egui::Button::new(
+                                        RichText::new("Open Simulator")
+                                            .strong()
+                                            .size(14.5)
+                                            .color(theme::ink_primary()),
+                                    )
+                                    .fill(theme::bg_subtle())
+                                    .stroke(Stroke::new(1.0, theme::border_strong()))
+                                    .min_size(Vec2::new(176.0, 48.0))
+                                    .corner_radius(CornerRadius::same(24));
+                                    if ui.add(sim_btn).clicked() {
+                                        self.selected_transport_ui = TransportKind::SimKernel;
+                                        self.connect_active_transport();
+                                    }
                                 });
                             }
 
@@ -160,293 +174,6 @@ impl RockyStudioApp {
             });
     }
 
-    fn render_connection_card(&mut self, ui: &mut egui::Ui) {
-        theme::card_frame()
-            .inner_margin(Margin::same(22))
-            .corner_radius(CornerRadius::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Connect to Rocky")
-                        .strong()
-                        .size(22.0)
-                        .color(theme::ink_primary()),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Pick a nearby robot to connect automatically in safe Teach mode, or launch the local simulator.",
-                    )
-                    .size(13.5)
-                    .color(theme::ink_secondary()),
-                );
-
-                ui.add_space(16.0);
-
-                // 1. Header row: Nearby Robots + animated scan dot + Rescan/Stop pill
-                let scanning = self.discovery.is_scanning();
-                ui.horizontal(|ui| {
-                    theme::section_heading(ui, "Nearby Robots");
-                    if scanning {
-                        ui.add_space(6.0);
-                        let t = ui.input(|i| i.time);
-                        let pulse = (0.45 + 0.55 * (t * 4.5).sin().abs()) as f32;
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_rect.center(),
-                            4.0,
-                            theme::accent_primary().gamma_multiply(pulse),
-                        );
-                        ui.label(
-                            RichText::new("Scanning…")
-                                .size(12.0)
-                                .color(theme::accent_primary()),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let scan_label = if scanning { "Stop" } else { "Rescan" };
-                        let scan_btn = egui::Button::new(
-                            RichText::new(scan_label)
-                                .strong()
-                                .size(12.5)
-                                .color(if scanning {
-                                    theme::ink_secondary()
-                                } else {
-                                    theme::accent_primary()
-                                }),
-                        )
-                        .fill(if scanning {
-                            theme::bg_canvas()
-                        } else {
-                            theme::accent_primary_soft()
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if scanning {
-                                theme::border_strong()
-                            } else {
-                                theme::accent_primary()
-                            },
-                        ))
-                        .min_size(Vec2::new(72.0, 32.0))
-                        .corner_radius(CornerRadius::same(16));
-                        if ui.add(scan_btn).clicked() {
-                            if scanning {
-                                self.discovery.stop_scan();
-                                self.scan_started_at_sec = None;
-                            } else {
-                                self.scan_started_at_sec = Some(ui.input(|i| i.time));
-                                self.discovery.start_scan();
-                            }
-                        }
-
-                        let pair_btn = egui::Button::new(
-                            RichText::new("Pair Sheet")
-                                .strong()
-                                .size(12.5)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(theme::accent_primary())
-                        .min_size(Vec2::new(82.0, 32.0))
-                        .corner_radius(CornerRadius::same(16));
-                        if ui.add(pair_btn).clicked() {
-                            self.pair_sheet_open = true;
-                            if !self.discovery.is_scanning() {
-                                self.scan_started_at_sec = Some(ui.input(|i| i.time));
-                                self.discovery.start_scan();
-                            }
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-
-                // 2. Conditional permission / Bluetooth-off banner
-                if let Some(hint) = self.discovery.permission_hint() {
-                    egui::Frame::new()
-                        .fill(theme::accent_drive_soft())
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .stroke(Stroke::new(1.0, theme::accent_drive()))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(hint)
-                                        .size(12.5)
-                                        .color(theme::ink_primary()),
-                                );
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
-                // 3. Inline Pairing Progress Strip (when active)
-                let pair_state = self.discovery.pair_state().clone();
-                if pair_state.is_active_strip() {
-                    self.render_pair_progress_strip(ui, &pair_state);
-                    ui.add_space(10.0);
-                }
-
-                // 4. Discovered Device Rows (or Empty State)
-                let devices: Vec<DiscoveredDevice> = self.discovery.devices().to_vec();
-                let now_sec = ui.input(|i| i.time);
-                let scan_elapsed = self
-                    .scan_started_at_sec
-                    .map(|s| (now_sec - s).max(0.0))
-                    .unwrap_or(0.0);
-
-                if devices.is_empty() {
-                    self.render_empty_discovery_state(ui, scanning, scan_elapsed);
-                } else {
-                    let mut pair_req: Option<DiscoveredDevice> = None;
-                    for dev in &devices {
-                        if self.render_discovered_device_row(ui, dev, pair_state.is_busy()) {
-                            pair_req = Some(dev.clone());
-                        }
-                        ui.add_space(6.0);
-                    }
-                    if let Some(dev) = pair_req {
-                        self.trigger_device_connect(&dev);
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                // 5. Always-visible Sim Twin fallback row
-                theme::section_heading(ui, "Offline / Simulator");
-                ui.add_space(6.0);
-                self.transport_option_row(
-                    ui,
-                    TransportKind::SimKernel,
-                    "Simulated Rocky (MCU Twin)",
-                    "Runs the exact no_std walk & balance kernel locally at 200 Hz.",
-                    true,
-                );
-                ui.add_space(8.0);
-                let sim_btn = egui::Button::new(
-                    RichText::new(if self.connected {
-                        "Reconnect & Open Control"
-                    } else {
-                        "Launch Sim Twin"
-                    })
-                    .strong()
-                    .size(14.0)
-                    .color(Color32::WHITE),
-                )
-                .fill(theme::accent_primary())
-                .stroke(Stroke::new(1.0, theme::accent_primary_dark()))
-                .min_size(Vec2::new(ui.available_width(), 44.0))
-                .corner_radius(CornerRadius::same(10));
-                if ui.add(sim_btn).clicked() {
-                    self.selected_transport_ui = TransportKind::SimKernel;
-                    self.connect_active_transport();
-                }
-
-                ui.add_space(12.0);
-
-                // 6. Collapsed Manual IP / Settings disclosure
-                let toggle_text = if self.manual_settings_open {
-                    "Hide Manual IP / Settings"
-                } else {
-                    "Manual IP / Settings"
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(toggle_text)
-                                .size(12.5)
-                                .color(theme::ink_secondary()),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-                {
-                    self.manual_settings_open = !self.manual_settings_open;
-                }
-
-                if self.manual_settings_open {
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(theme::bg_canvas())
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(12))
-                        .stroke(Stroke::new(1.0, theme::border_hairline()))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("Wi-Fi Pairing Mode")
-                                    .size(12.0)
-                                    .color(theme::ink_secondary()),
-                            );
-                            ui.horizontal(|ui| {
-                                for hint in [WifiHint::Auto, WifiHint::Ap, WifiHint::Sta] {
-                                    ui.selectable_value(&mut self.wifi_hint, hint, hint.label());
-                                }
-                            });
-                            if self.wifi_hint == WifiHint::Sta {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("SSID:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.sta_ssid_input)
-                                            .hint_text("Router SSID")
-                                            .desired_width(150.0),
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Pass:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.sta_pass_input)
-                                            .password(true)
-                                            .hint_text("WPA2 password")
-                                            .desired_width(150.0),
-                                    );
-                                });
-                            }
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Direct UDP Endpoint (ip:port)")
-                                    .size(12.0)
-                                    .color(theme::ink_secondary()),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.manual_udp_endpoint)
-                                        .hint_text("192.168.4.1:7777")
-                                        .desired_width((ui.available_width() - 108.0).max(120.0)),
-                                );
-                                #[cfg(not(target_arch = "wasm32"))]
-                                let udp_enabled = true;
-                                #[cfg(target_arch = "wasm32")]
-                                let udp_enabled = false;
-                                if ui
-                                    .add_enabled(
-                                        udp_enabled,
-                                        egui::Button::new("Connect UDP").min_size(Vec2::new(96.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    let ep = self.manual_udp_endpoint.trim().to_string();
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    {
-                                        let kind = if ep.starts_with("10.42.") {
-                                            TransportKind::UsbNetworkingUdp
-                                        } else {
-                                            TransportKind::WifiUdp
-                                        };
-                                        let _ = self.connect_udp_endpoint(&ep, kind);
-                                    }
-                                }
-                            });
-                        });
-                }
-            });
-    }
-
     fn render_pairing_bottom_sheet(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let screen = ctx.content_rect();
@@ -465,11 +192,8 @@ impl RockyStudioApp {
                 }
             });
 
-        // 2. Rounded bottom sheet anchored at the bottom with safe-area padding
-        let sheet_w = screen.width().min(600.0).max(300.0);
-        let sheet_x = screen.center().x - sheet_w * 0.5;
+        // 2. Full-screen DJI Mimo-style pairing wizard overlay (landscape, safe from soft keyboard).
         let max_sheet_h = (screen.height() * 0.62).max(260.0);
-        let bottom_pad = 22.0_f32;
         let scanning = self.discovery.is_scanning();
         let pair_state = self.discovery.pair_state().clone();
         let devices: Vec<DiscoveredDevice> = self.discovery.devices().to_vec();
@@ -483,27 +207,23 @@ impl RockyStudioApp {
 
         egui::Area::new(egui::Id::unique("rocky_pair_sheet"))
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -bottom_pad))
+            .fixed_pos(screen.min)
             .show(&ctx, |ui| {
-                let _ = sheet_x;
-                egui::Frame::new()
-                    .fill(theme::bg_panel())
-                    .corner_radius(CornerRadius {
-                        nw: 20,
-                        ne: 20,
-                        sw: 16,
-                        se: 16,
-                    })
-                    .inner_margin(Margin {
-                        left: 20,
-                        right: 20,
-                        top: 12,
-                        bottom: 20,
-                    })
-                    .stroke(Stroke::new(1.2, theme::border_strong()))
-                    .show(ui, |ui| {
-                        ui.set_width((sheet_w - 40.0).max(260.0));
-                        ui.set_max_height(max_sheet_h);
+                let wizard_w = (screen.width() * 0.72).clamp(480.0, 820.0);
+                let wizard_h = (screen.height() * 0.78).clamp(360.0, 620.0);
+                ui.allocate_ui_with_layout(
+                    screen.size(),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.add_space(((screen.height() - wizard_h) * 0.30).max(28.0));
+                        egui::Frame::new()
+                            .fill(theme::bg_panel())
+                            .corner_radius(CornerRadius::same(22))
+                            .inner_margin(Margin::symmetric(28, 22))
+                            .stroke(Stroke::new(1.2, theme::border_strong()))
+                            .show(ui, |ui| {
+                                ui.set_width(wizard_w);
+                                ui.set_max_height(wizard_h);
 
                         // Drag handle pill
                         ui.vertical_centered(|ui| {
@@ -579,19 +299,19 @@ impl RockyStudioApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Choose Wi-Fi mode (STA keeps your current network & internet), then tap Connect on your robot.",
+                                "Pick a Wi-Fi option, then tap Connect next to your robot.",
                             )
                             .size(12.5)
                             .color(theme::ink_secondary()),
                         );
                         ui.add_space(8.0);
 
-                        // STA-first Wi-Fi mode chooser directly in the Pair Sheet
+                        // Simple Wi-Fi choice (My Wi-Fi vs Robot Wi-Fi)
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if ui
                                 .add(theme::segmented_button(
-                                    "Current Wi-Fi (STA)",
+                                    "My Wi-Fi",
                                     self.wifi_hint != WifiHint::Ap,
                                     theme::accent_primary(),
                                     Vec2::new(0.0, 32.0),
@@ -602,7 +322,7 @@ impl RockyStudioApp {
                             }
                             if ui
                                 .add(theme::segmented_button(
-                                    "Robot Hotspot (AP)",
+                                    "Robot Wi-Fi",
                                     self.wifi_hint == WifiHint::Ap,
                                     theme::accent_primary(),
                                     Vec2::new(0.0, 32.0),
@@ -616,18 +336,11 @@ impl RockyStudioApp {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                ui.label(RichText::new("SSID:").size(12.0).color(theme::ink_secondary()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.sta_ssid_input)
-                                        .hint_text("Same Wi-Fi as tablet")
-                                        .desired_width(170.0),
-                                );
-                                ui.label(RichText::new("Pass:").size(12.0).color(theme::ink_secondary()));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.sta_pass_input)
                                         .password(true)
-                                        .hint_text("WPA2 password")
-                                        .desired_width(150.0),
+                                        .hint_text("Wi-Fi password (saved once)")
+                                        .desired_width(220.0),
                                 );
                             });
                         }
@@ -676,6 +389,8 @@ impl RockyStudioApp {
                                 });
                         }
                     });
+                    },
+                );
             });
 
         if let Some(dev) = pair_req {
@@ -692,7 +407,10 @@ impl RockyStudioApp {
                 // STA-first: if no SSID is configured and AP wasn't explicitly selected,
                 // open the Pair Sheet so the user clarifies STA vs AP instead of silently
                 // disconnecting the tablet from its current Wi-Fi network.
-                if self.wifi_hint != WifiHint::Ap && self.sta_ssid_input.trim().is_empty() {
+                if self.wifi_hint != WifiHint::Ap
+                    && self.sta_ssid_input.trim().is_empty()
+                    && self.sta_pass_input.is_empty()
+                {
                     self.pair_sheet_open = true;
                     return;
                 }
@@ -789,7 +507,7 @@ impl RockyStudioApp {
                             } => {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Ready · {device_name} ({mode}) → {addr}"
+                                        "Ready · {device_name} ({mode}) -> {addr}"
                                     ))
                                     .strong()
                                     .size(13.0)
@@ -986,93 +704,6 @@ impl RockyStudioApp {
         clicked
     }
 
-    fn transport_option_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        kind: TransportKind,
-        title: &str,
-        desc: &str,
-        enabled: bool,
-    ) {
-        let selected = self.selected_transport_ui == kind;
-        let fill = if !enabled {
-            theme::bg_canvas()
-        } else if selected {
-            theme::accent_primary_soft()
-        } else {
-            theme::bg_panel()
-        };
-        let border = if !enabled {
-            theme::border_hairline()
-        } else if selected {
-            theme::accent_primary()
-        } else {
-            theme::border_hairline()
-        };
-
-        let resp = egui::Frame::new()
-            .fill(fill)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 12))
-            .stroke(Stroke::new(if selected { 1.6 } else { 1.0 }, border))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-                    let ring_col = if !enabled {
-                        theme::border_strong()
-                    } else if selected {
-                        theme::accent_primary()
-                    } else {
-                        theme::ink_muted()
-                    };
-                    ui.painter()
-                        .circle_stroke(dot_rect.center(), 7.5, Stroke::new(1.8, ring_col));
-                    if selected {
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 4.2, theme::accent_primary());
-                    }
-
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .strong()
-                                .size(14.0)
-                                .color(if enabled {
-                                    theme::ink_primary()
-                                } else {
-                                    theme::ink_muted()
-                                }),
-                        );
-                        ui.label(
-                            RichText::new(desc)
-                                .size(12.0)
-                                .color(if enabled {
-                                    theme::ink_secondary()
-                                } else {
-                                    theme::ink_muted()
-                                }),
-                        );
-                    });
-                });
-            })
-            .response
-            .interact(if enabled {
-                egui::Sense::click()
-            } else {
-                egui::Sense::hover()
-            });
-
-        if enabled && resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if enabled && resp.clicked() {
-            self.selected_transport_ui = kind;
-        }
-    }
-
     fn render_robot_preview_card(&mut self, ui: &mut egui::Ui, preview_h: f32) {
         theme::card_frame()
             .inner_margin(Margin::same(18))
@@ -1082,40 +713,11 @@ impl RockyStudioApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(&self.model.rig.robot_name)
+                            RichText::new("Rocky")
                                 .strong()
-                                .size(16.0)
+                                .size(17.0)
                                 .color(theme::ink_primary()),
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} DoF · {} links · {}",
-                                self.model.rig.joints.len(),
-                                self.model.rig.links.len(),
-                                self.model.rig.up_axis.label()
-                            ))
-                            .monospace()
-                            .size(12.0)
-                            .color(theme::ink_muted()),
-                        );
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let load_btn = egui::Button::new(
-                            RichText::new("Load URDF / ZIP")
-                                .strong()
-                                .size(12.5)
-                                .color(theme::ink_primary()),
-                        )
-                        .fill(theme::bg_subtle())
-                        .stroke(Stroke::new(1.0, theme::border_hairline()))
-                        .min_size(Vec2::new(124.0, 40.0))
-                        .corner_radius(CornerRadius::same(8));
-                        if ui.add(load_btn).clicked() {
-                            if let Err(err) = self.saver.request_open_urdf_file() {
-                                self.model.status_message = err;
-                            }
-                        }
                     });
                 });
 
@@ -1172,23 +774,6 @@ impl RockyStudioApp {
                             opts,
                         );
                     });
-
-                ui.add_space(12.0);
-
-                // Bundled robot model preset (touch-sized)
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    let is_rocky = self.model.rig.robot_name == "humanoid";
-                    let rocky_btn = theme::segmented_button(
-                        "Rocky Mk1 (28-DoF)",
-                        is_rocky,
-                        theme::accent_primary(),
-                        Vec2::new(0.0, 40.0),
-                    );
-                    if ui.add(rocky_btn).clicked() {
-                        self.apply_loaded_bundle(AssetBundle::bundled_humanoid());
-                    }
-                });
             });
     }
 }

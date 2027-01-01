@@ -147,9 +147,9 @@ mod tests {
         ));
         let mut saver = AndroidSaver::new(Some(temp.clone()));
         let msg = saver
-            .save_file("../export.copper", "application/octet-stream", b"log-bytes")
+            .save_file("../export.json", "application/octet-stream", b"log-bytes")
             .expect("save");
-        let expected = temp.join("files").join("export.copper");
+        let expected = temp.join("files").join("export.json");
         assert!(msg.contains(&expected.display().to_string()));
         assert_eq!(std::fs::read(&expected).unwrap(), b"log-bytes");
         std::fs::remove_dir_all(&temp).unwrap();

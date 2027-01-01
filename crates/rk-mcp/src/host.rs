@@ -124,6 +124,65 @@ pub trait McpHost {
         Err("hw_board_health is not supported on this host backend.".to_string())
     }
 
+    fn hw_set_joint_name(
+        &mut self,
+        _endpoint: Option<&str>,
+        _bus_id: u8,
+        _addr: u8,
+        _slot: u8,
+        _name: &str,
+    ) -> Result<serde_json::Value, String> {
+        Err("hw_set_joint_name is not supported on this host backend.".to_string())
+    }
+
+    fn hw_set_sensor_map(
+        &mut self,
+        _endpoint: Option<&str>,
+        _bus_id: u8,
+        _addr: u8,
+        _map: [u8; 4],
+    ) -> Result<serde_json::Value, String> {
+        Err("hw_set_sensor_map is not supported on this host backend.".to_string())
+    }
+
+    fn hw_save_config_nvm(
+        &mut self,
+        _endpoint: Option<&str>,
+        _bus_id: u8,
+        _addr: u8,
+    ) -> Result<serde_json::Value, String> {
+        Err("hw_save_config_nvm is not supported on this host backend.".to_string())
+    }
+
+    fn hw_reboot_node(
+        &mut self,
+        _endpoint: Option<&str>,
+        _bus_id: u8,
+        _addr: u8,
+    ) -> Result<serde_json::Value, String> {
+        Err("hw_reboot_node is not supported on this host backend.".to_string())
+    }
+
+    fn vision_status(&self) -> Result<serde_json::Value, String> {
+        Err("vision_status is not supported on this host backend.".to_string())
+    }
+
+    fn vision_set_view(&mut self, _view: &str) -> Result<serde_json::Value, String> {
+        Err("vision_set_view is not supported on this host backend.".to_string())
+    }
+
+    fn vision_capture(&mut self, _action: &str) -> Result<serde_json::Value, String> {
+        Err("vision_capture is not supported on this host backend.".to_string())
+    }
+
+    fn vision_match(&mut self) -> Result<serde_json::Value, String> {
+        Err("vision_match is not supported on this host backend.".to_string())
+    }
+
+    fn vision_self_test(&mut self) -> Result<serde_json::Value, String> {
+        Err("vision_self_test is not supported on this host backend.".to_string())
+    }
+
     /// Sends a Wi-Fi provisioning request (`auto` / `ap` / `sta` / `off`) using the
     /// shared `rk_fw_core::ble_prov` contract. Returns explicit async state
     /// (`"pairing"` | `"ready"` | `"failed"`).

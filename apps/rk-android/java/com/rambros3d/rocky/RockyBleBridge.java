@@ -15,11 +15,14 @@ import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Build;
 import android.os.Handler;
@@ -418,9 +421,58 @@ public final class RockyBleBridge {
         }
     };
 
+    private static final String WIFI_PREFS = "rocky_wifi_prefs";
+
+    private static String currentConnectedSsid() {
+        Context c = sAppCtx;
+        if (c == null) return "";
+        try {
+            WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return "";
+            WifiInfo info = wm.getConnectionInfo();
+            if (info == null) return "";
+            String raw = info.getSSID();
+            if (raw == null || raw.isEmpty()) return "";
+            if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length() >= 2) {
+                raw = raw.substring(1, raw.length() - 1);
+            }
+            if ("<unknown ssid>".equalsIgnoreCase(raw)) return "";
+            return raw;
+        } catch (Throwable t) {
+            Log.w(TAG, "currentConnectedSsid failed: " + t.getMessage());
+            return "";
+        }
+    }
+
+    private static String loadSavedStaPass(String ssid) {
+        Context c = sAppCtx;
+        if (c == null || ssid == null || ssid.isEmpty()) return "";
+        SharedPreferences prefs = c.getSharedPreferences(WIFI_PREFS, Context.MODE_PRIVATE);
+        return prefs.getString("pass:" + ssid, "");
+    }
+
+    private static void saveStaPass(String ssid, String pass) {
+        Context c = sAppCtx;
+        if (c == null || ssid == null || ssid.isEmpty() || pass == null || pass.isEmpty()) return;
+        SharedPreferences prefs = c.getSharedPreferences(WIFI_PREFS, Context.MODE_PRIVATE);
+        prefs.edit().putString("pass:" + ssid, pass).apply();
+    }
+
     private static void sendInitialWifiCommand(BluetoothGatt gatt) {
         sSentWifiCmd = true;
-        boolean wantSta = (sHintMode == 2 || (sHintMode == 0 && !sStaSsid.isEmpty()));
+        // Auto-detect connected Wi-Fi SSID when not explicitly supplied.
+        if (sHintMode != 1 && sStaSsid.isEmpty()) {
+            sStaSsid = currentConnectedSsid();
+        }
+        // Load saved password for this SSID, or persist newly entered password.
+        if (sHintMode != 1 && !sStaSsid.isEmpty()) {
+            if (sStaPass.isEmpty()) {
+                sStaPass = loadSavedStaPass(sStaSsid);
+            } else {
+                saveStaPass(sStaSsid, sStaPass);
+            }
+        }
+        boolean wantSta = (sHintMode == 2 || (sHintMode == 0 && !sStaSsid.isEmpty() && !sStaPass.isEmpty()));
         if (wantSta && !sStaSsid.isEmpty()) {
             sTriedSta = true;
             setState("wifi", sTargetName, "STA", "");

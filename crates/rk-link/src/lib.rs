@@ -1,8 +1,15 @@
 //! Layer 4 — `RobotTransport` trait & Stage 1 Sim / Stage 2 Serial backends (`rk-link`).
 
+pub mod auto_sweep;
 pub mod discovery;
 pub mod hardware_setup;
 pub mod skill_upload;
+
+pub use auto_sweep::{
+    ChannelSweepConfig, ChannelSweepSample, MAX_BOARD_MOTORS, MIN_MAG_DELTA_MT,
+    MIN_SAFE_SWEEP_VBUS_V, SweepBus, format_hardware_config_row, run_channel_sweep,
+    select_best_sensor_slot,
+};
 
 pub use discovery::{
     BoardKind, DEFAULT_DEVICE_STALE_MS, DiscoveredDevice, DiscoveryProvider, LinkMedium,

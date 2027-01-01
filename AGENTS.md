@@ -26,3 +26,4 @@
 - Keep changes focused and justify new dependencies clearly (preferring well-maintained crates over reimplementing non-trivial functionality from scratch).
 - Always use the ask tool (`ask_question`) for open questions and to clarify doubts.
 - Use professional and concise language in documentation and responses; avoid promotional and marketing style.
+- **UI icons:** Never use Unicode text characters/glyphs (e.g. `☰`, `⇄`, `✕`, `«`) as UI icons — they render as missing rectangles (`▯`) on Android's bundled font. Always use vector icons from the icon pack (`theme::paint_*_icon` or proper icon assets).

@@ -643,6 +643,188 @@ impl McpHost for RockyStudioApp {
         }
     }
 
+    fn hw_set_joint_name(
+        &mut self,
+        endpoint: Option<&str>,
+        bus_id: u8,
+        addr: u8,
+        slot: u8,
+        name: &str,
+    ) -> Result<serde_json::Value, String> {
+        let ep = endpoint
+            .map(rk_link::hardware_setup::normalize_passthrough_endpoint)
+            .unwrap_or_else(|| {
+                rk_link::hardware_setup::normalize_passthrough_endpoint(&self.hardware.endpoint)
+            });
+        self.hardware.dispatch(rk_link::hardware_setup::HardwareCommand::SetJointName {
+            endpoint: ep.clone(),
+            bus_id,
+            addr,
+            slot,
+            name: name.to_string(),
+        });
+        Ok(serde_json::json!({
+            "queued": true,
+            "endpoint": ep,
+            "bus_id": bus_id,
+            "addr": format!("0x{addr:02X}"),
+            "slot": slot,
+            "name": name,
+        }))
+    }
+
+    fn hw_set_sensor_map(
+        &mut self,
+        endpoint: Option<&str>,
+        bus_id: u8,
+        addr: u8,
+        map: [u8; 4],
+    ) -> Result<serde_json::Value, String> {
+        let ep = endpoint
+            .map(rk_link::hardware_setup::normalize_passthrough_endpoint)
+            .unwrap_or_else(|| {
+                rk_link::hardware_setup::normalize_passthrough_endpoint(&self.hardware.endpoint)
+            });
+        self.hardware.dispatch(rk_link::hardware_setup::HardwareCommand::SetSensorMap {
+            endpoint: ep.clone(),
+            bus_id,
+            addr,
+            map,
+        });
+        Ok(serde_json::json!({
+            "queued": true,
+            "endpoint": ep,
+            "bus_id": bus_id,
+            "addr": format!("0x{addr:02X}"),
+            "map": map,
+        }))
+    }
+
+    fn hw_save_config_nvm(
+        &mut self,
+        endpoint: Option<&str>,
+        bus_id: u8,
+        addr: u8,
+    ) -> Result<serde_json::Value, String> {
+        let ep = endpoint
+            .map(rk_link::hardware_setup::normalize_passthrough_endpoint)
+            .unwrap_or_else(|| {
+                rk_link::hardware_setup::normalize_passthrough_endpoint(&self.hardware.endpoint)
+            });
+        self.hardware.dispatch(rk_link::hardware_setup::HardwareCommand::SaveConfigNvm {
+            endpoint: ep.clone(),
+            bus_id,
+            addr,
+        });
+        Ok(serde_json::json!({
+            "queued": true,
+            "endpoint": ep,
+            "bus_id": bus_id,
+            "addr": format!("0x{addr:02X}"),
+        }))
+    }
+
+    fn hw_reboot_node(
+        &mut self,
+        endpoint: Option<&str>,
+        bus_id: u8,
+        addr: u8,
+    ) -> Result<serde_json::Value, String> {
+        let ep = endpoint
+            .map(rk_link::hardware_setup::normalize_passthrough_endpoint)
+            .unwrap_or_else(|| {
+                rk_link::hardware_setup::normalize_passthrough_endpoint(&self.hardware.endpoint)
+            });
+        self.hardware.dispatch(rk_link::hardware_setup::HardwareCommand::RebootApp {
+            endpoint: ep.clone(),
+            bus_id,
+            addr,
+        });
+        Ok(serde_json::json!({
+            "queued": true,
+            "endpoint": ep,
+            "bus_id": bus_id,
+            "addr": format!("0x{addr:02X}"),
+        }))
+    }
+
+    fn vision_status(&self) -> Result<serde_json::Value, String> {
+        let top = self.auto_map_ui.last_report.as_ref().and_then(|r| {
+            r.candidates.first().map(|c| {
+                serde_json::json!({
+                    "joint_index": c.joint_index,
+                    "sign": c.sign,
+                    "iou": c.iou,
+                    "confidence": r.confidence,
+                    "observed_pixels": r.observed_pixels,
+                })
+            })
+        });
+        Ok(serde_json::json!({
+            "camera_available": self.auto_map_ui.camera.is_available(),
+            "permission_hint": self.auto_map_ui.camera.permission_hint(),
+            "view": self.auto_map_ui.camera_view.label().to_lowercase(),
+            "preview_mode": self.auto_map_ui.preview_mode.label(),
+            "has_live_frame": self.auto_map_ui.live_frame.is_some(),
+            "has_before": self.auto_map_ui.before_frame.is_some(),
+            "has_after": self.auto_map_ui.after_frame.is_some(),
+            "status_text": self.auto_map_ui.status_text,
+            "top_match": top,
+        }))
+    }
+
+    fn vision_set_view(&mut self, view: &str) -> Result<serde_json::Value, String> {
+        self.auto_map_ui.camera_view = match view.to_ascii_lowercase().as_str() {
+            "front" => crate::auto_map_panel::AutoMapView::Front,
+            "side" => crate::auto_map_panel::AutoMapView::Side,
+            other => return Err(format!("unknown view `{other}` (expected front or side)")),
+        };
+        Ok(serde_json::json!({
+            "view": self.auto_map_ui.camera_view.label().to_lowercase(),
+        }))
+    }
+
+    fn vision_capture(&mut self, action: &str) -> Result<serde_json::Value, String> {
+        match action.to_ascii_lowercase().as_str() {
+            "before" => {
+                let Some(frame) = self.auto_map_ui.live_frame.clone() else {
+                    return Err("No live camera frame available yet.".to_string());
+                };
+                self.auto_map_ui.before_frame = Some(frame);
+                self.auto_map_ui.preview_mode = crate::auto_map_panel::PreviewMode::Before;
+                self.auto_map_ui.preview_dirty = true;
+            }
+            "after" => {
+                let Some(frame) = self.auto_map_ui.live_frame.clone() else {
+                    return Err("No live camera frame available yet.".to_string());
+                };
+                self.auto_map_ui.after_frame = Some(frame);
+                self.auto_map_ui.preview_mode = crate::auto_map_panel::PreviewMode::After;
+                self.auto_map_ui.preview_dirty = true;
+            }
+            "clear" => {
+                self.auto_map_ui.before_frame = None;
+                self.auto_map_ui.after_frame = None;
+                self.auto_map_ui.last_mask = None;
+                self.auto_map_ui.last_report = None;
+                self.auto_map_ui.preview_mode = crate::auto_map_panel::PreviewMode::Live;
+                self.auto_map_ui.preview_dirty = true;
+            }
+            other => return Err(format!("unknown action `{other}` (expected before, after, or clear)")),
+        }
+        self.vision_status()
+    }
+
+    fn vision_match(&mut self) -> Result<serde_json::Value, String> {
+        self.run_auto_map_match_from_captures();
+        self.vision_status()
+    }
+
+    fn vision_self_test(&mut self) -> Result<serde_json::Value, String> {
+        self.run_auto_map_self_test();
+        self.vision_status()
+    }
+
     fn list_devices(&self) -> serde_json::Value {
         let devices: Vec<serde_json::Value> = self
             .discovery
@@ -724,6 +906,9 @@ impl McpHost for RockyStudioApp {
             AppScreen::Hardware => "hardware",
             AppScreen::Control => "control",
             AppScreen::Train => "train",
+            AppScreen::Joints => "joints",
+            AppScreen::Vision => "vision",
+            AppScreen::Telemetry => "telemetry",
         }
     }
 
@@ -731,6 +916,9 @@ impl McpHost for RockyStudioApp {
         let target = match screen {
             "dashboard" => AppScreen::Dashboard,
             "hardware" => AppScreen::Hardware,
+            "joints" => AppScreen::Joints,
+            "vision" => AppScreen::Vision,
+            "telemetry" => AppScreen::Telemetry,
             "control" => AppScreen::Control,
             "train" => {
                 self.open_train_screen();

@@ -19,7 +19,6 @@ use egui::{
     UiBuilder, Vec2, pos2, vec2,
 };
 use egui_plot::{Legend, Line, Plot, PlotPoints};
-use rk_fw_core::replay::verify_deterministic_replay;
 use rk_proto::{
     BalanceGains, ControlMode, FallOrientation, FaultFlags, LocomotionMode, SurfacePreset,
     UvcGaitConfig, estimator_valid, uvc_phase,
@@ -1173,7 +1172,7 @@ impl RockyStudioApp {
     }
 
     // ── Workbench 1: Joints ───────────────────────────────────────────────────
-    fn render_joints_workbench(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn render_joints_workbench(&mut self, ui: &mut egui::Ui) {
         theme::section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             theme::section_heading(ui, "3D Direct Manipulation");
@@ -1211,7 +1210,7 @@ impl RockyStudioApp {
     }
 
     // ── Workbench 3: Tune (UVC Balance, Natural Human Gait, Combat Shove, Live Plots) ──
-    fn render_tune_workbench(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn render_tune_workbench(&mut self, ui: &mut egui::Ui) {
         // 1. MCU Geometric UVC Balance Gains
         theme::section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1603,206 +1602,111 @@ impl RockyStudioApp {
         });
     }
 
-    // ── Workbench 4: Telemetry, Fall Recovery Settings, Replay & Faults ───────
-    fn render_telemetry_workbench(&mut self, ui: &mut egui::Ui) {
-        let sim_led_on = self.transport.sim_led_on();
+    // ── Workbench 4: Telemetry, Power & Bus Health, Fall Recovery & Faults ────
+    pub(crate) fn render_telemetry_workbench(&mut self, ui: &mut egui::Ui) {
+        self.hardware.poll();
+        if self.hardware.busy {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
         let ctrl_hz = self.transport.stats().packet_rate_hz;
         let telem = self.model.latest_telemetry;
-        let bal = telem.balance;
-        let est = telem.estimator;
-        let valid = est.valid_mask;
-        let com_ok = valid & estimator_valid::COM != 0;
-        let dcm_ok = valid & estimator_valid::DCM != 0;
-        let world_ok = valid & estimator_valid::WORLD != 0;
-        let world_ms = |v: f32| fmt_signed_ms(if world_ok { v } else { f32::NAN });
-        let world_m = |v: f32| fmt_signed_m(if world_ok { v } else { f32::NAN });
 
-        // 1. Gait & Estimator Telemetry
+        // 0. Power, Bus & Bridge Health (consolidated from Hardware Setup)
         theme::section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::section_heading(ui, "Gait & Estimator");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let led_col = if sim_led_on {
-                        theme::accent_nominal()
-                    } else {
-                        theme::border_strong()
-                    };
-                    ui.label(
-                        RichText::new("LED")
-                            .monospace()
-                            .size(10.5)
-                            .color(theme::ink_muted()),
-                    );
-                    let (led_rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-                    ui.painter().circle_filled(led_rect.center(), 4.5, led_col);
-
-                    let (badge, col) = if bal.walk_active {
-                        ("Walk", theme::accent_primary())
-                    } else if bal.balance_active {
-                        ("Balance", theme::accent_nominal())
-                    } else {
-                        ("Idle", theme::ink_muted())
-                    };
-                    ui.label(RichText::new(badge).strong().size(12.0).color(col));
-                });
-            });
-
+            theme::section_heading(ui, "Power & Bus Health");
             ui.add_space(6.0);
-            let phase_deg = bal.gait_phase_rad.to_degrees().rem_euclid(360.0);
-            let phase_frac = if bal.gait_phase_rad.is_finite() {
-                bal.gait_phase_rad.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
+
+            let bus_v = (telem.bus_voltage_mv as f32) / 1000.0;
+            let n_joints = self.model.rig.joints.len().max(1);
+            let peak_ma = telem.current_ma[..n_joints.min(telem.current_ma.len())]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let peak_temp = telem.temp_c[..n_joints.min(telem.temp_c.len())]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let online_cnt = telem.online_mask.count_ones() as usize;
+
+            let v_col = if telem.faults.contains(FaultFlags::UNDER_VOLTAGE) || (self.connected && bus_v > 0.0 && bus_v < 10.5) {
+                theme::accent_danger()
             } else {
-                0.0
+                theme::ink_primary()
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
                 ui.label(
-                    RichText::new(format!("Phase {phase_deg:5.0}°  ({phase_frac:.2})"))
+                    RichText::new(format!("Bus {bus_v:.2} V"))
                         .monospace()
-                        .size(12.0)
+                        .strong()
+                        .size(13.0)
+                        .color(v_col),
+                );
+                ui.label(
+                    RichText::new(format!("Peak {peak_ma} mA"))
+                        .monospace()
+                        .size(12.5)
                         .color(theme::ink_primary()),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let sup = if bal.support_foot == 1 {
-                        "Support Left"
-                    } else {
-                        "Support Right"
-                    };
-                    let col = if bal.support_foot == 1 {
-                        theme::accent_primary_dark()
-                    } else {
-                        theme::accent_drive_ink()
-                    };
-                    ui.label(RichText::new(sup).strong().size(11.5).color(col));
-                });
+                ui.label(
+                    RichText::new(format!("Temp {peak_temp} °C"))
+                        .monospace()
+                        .size(12.5)
+                        .color(theme::ink_primary()),
+                );
+                ui.label(
+                    RichText::new(format!("Online {online_cnt}/{n_joints}"))
+                        .monospace()
+                        .size(12.5)
+                        .color(theme::ink_primary()),
+                );
+                ui.label(
+                    RichText::new(format!("{ctrl_hz:.0} Hz"))
+                        .monospace()
+                        .size(12.5)
+                        .color(theme::ink_secondary()),
+                );
             });
-            paint_gait_phase_bar(ui, phase_frac, bal.support_foot);
-
-            let cadence = self.model.walk_cmd.cadence_hz;
-            let step_txt = if cadence.is_finite() && cadence > 0.1 {
-                format!("{:.2}s", 0.5 / cadence)
-            } else {
-                "—".to_string()
-            };
-            ui.label(
-                RichText::new(format!(
-                    "UVC {} · Tst {step_txt} · dX {:+.0} dY {:+.0} H {:.0} mm",
-                    uvc_phase::label(bal.uvc_phase),
-                    bal.foot_dx_m * 1000.0,
-                    bal.foot_dy_m * 1000.0,
-                    bal.hip_height_m * 1000.0,
-                ))
-                .monospace()
-                .size(11.0)
-                .color(theme::ink_secondary()),
-            );
 
             ui.add_space(6.0);
             ui.separator();
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            let active_ink = theme::ink_primary();
-            let dim_ink = theme::ink_muted();
-            let com_col = if com_ok { active_ink } else { dim_ink };
-            let dcm_col = if dcm_ok { active_ink } else { dim_ink };
-
-            ui.label(
-                RichText::new(format!(
-                    "CoM  {}/{}/{} mm",
-                    fmt_signed_mm(est.com_pos_m[0]),
-                    fmt_signed_mm(est.com_pos_m[1]),
-                    fmt_signed_mm(est.com_pos_m[2])
-                ))
-                .monospace()
-                .size(11.5)
-                .color(com_col),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "Vel  {}/{}/{} m/s",
-                    fmt_signed_ms(est.com_vel_m_s[0]),
-                    fmt_signed_ms(est.com_vel_m_s[1]),
-                    fmt_signed_ms(est.com_vel_m_s[2])
-                ))
-                .monospace()
-                .size(11.5)
-                .color(com_col),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "DCM  {}/{} mm · ZMP {}/{} mm",
-                    fmt_signed_mm(est.dcm_xy_m[0]),
-                    fmt_signed_mm(est.dcm_xy_m[1]),
-                    fmt_signed_mm(est.zmp_xy_m[0]),
-                    fmt_signed_mm(est.zmp_xy_m[1])
-                ))
-                .monospace()
-                .size(11.5)
-                .color(dcm_col),
-            );
-            let margin_col = if est.foot_margin_m < 0.0 {
-                theme::accent_danger()
-            } else {
-                theme::accent_nominal()
+            let health_view = self.hardware.bridge_health.as_ref().map(|h| {
+                bareconfig_panels::BridgeHealthView {
+                    fw_version: h.fw_version,
+                    reset_reason: h.reset_reason,
+                    boot_failures: h.boot_failures,
+                    control_ticks: h.control_ticks,
+                    max_step_us: h.max_step_us,
+                    crash_len: h.crash_len,
+                }
+            });
+            let palette = bareconfig_panels::PanelPalette {
+                ink_primary: theme::ink_primary(),
+                ink_secondary: theme::ink_secondary(),
+                ink_muted: theme::ink_muted(),
+                ok_green: Color32::from_rgb(24, 134, 75),
             };
-            ui.label(
-                RichText::new(format!("Foot Margin {} mm", fmt_signed_mm(est.foot_margin_m)))
-                    .monospace()
-                    .size(11.5)
-                    .color(if est.foot_margin_m.is_finite() {
-                        margin_col
-                    } else {
-                        dim_ink
-                    }),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "World x/z {}/{} m · vz {} m/s",
-                    world_m(bal.world_pos_m[0]),
-                    world_m(bal.world_pos_m[2]),
-                    world_ms(bal.world_vel_m_s[2]),
-                ))
-                .monospace()
-                .size(11.5)
-                .color(if world_ok { active_ink } else { dim_ink }),
-            );
-            let cmd_vx = self.model.walk_cmd.vx;
-            ui.label(
-                RichText::new(format!(
-                    "Cmd vx {:+.2} ({:+.2} m/s) -> Ach {} m/s",
-                    cmd_vx,
-                    cmd_vx * rk_proto::WALK_SPEED_SCALE_M_S,
-                    world_ms(bal.world_vel_m_s[2]),
-                ))
-                .monospace()
-                .size(11.5)
-                .color(if world_ok { active_ink } else { dim_ink }),
-            );
-
-            let contact = match est.contact_mask & 0b11 {
-                0b01 => "R",
-                0b10 => "L",
-                0b11 => "R+L",
-                _ => "—",
+            let mut pstate = bareconfig_panels::PanelState {
+                boards: &[],
+                selected_node: self.hardware.selected_node,
+                busy: self.hardware.busy,
+                edit_joint_slot: &mut self.hardware.edit_joint_slot,
+                edit_joint_name: &mut self.hardware.edit_joint_name,
+                edit_sensor_map: &mut self.hardware.edit_sensor_map,
+                bridge_health: health_view.as_ref(),
+                firmware_path: &mut self.hardware.firmware_path,
+                palette,
             };
-            let left = if est.contact_mask & 0b10 != 0 {
-                "ON"
-            } else {
-                "--"
-            };
-            let right = if est.contact_mask & 0b01 != 0 {
-                "ON"
-            } else {
-                "--"
-            };
-            ui.label(
-                RichText::new(format!(
-                    "Contact L:{left} R:{right} ({contact}) · {ctrl_hz:.0} Hz"
-                ))
-                .monospace()
-                .size(11.0)
-                .color(theme::ink_secondary()),
-            );
+            if let Some(act) = bareconfig_panels::render_health_power_panel(ui, &mut pstate) {
+                self.handle_hardware_panel_action(act);
+            }
         });
 
         ui.add_space(10.0);
@@ -1906,97 +1810,177 @@ impl RockyStudioApp {
                 }
             });
         });
+    }
 
-        ui.add_space(10.0);
-
-        // 3. Deterministic Copper Replay Verification
-        theme::section_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            theme::section_heading(ui, "Deterministic Copper Replay");
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let rec = self.transport.is_recording();
-                let rec_btn = egui::Button::new(
-                    RichText::new(if rec {
-                        "Stop Recording"
-                    } else {
-                        "Record .copper"
-                    })
-                    .strong()
-                    .size(12.5)
-                    .color(if rec {
-                        Color32::WHITE
-                    } else {
-                        theme::ink_primary()
-                    }),
-                )
-                .fill(if rec {
-                    theme::accent_danger()
-                } else {
-                    theme::bg_panel()
-                })
-                .stroke(Stroke::new(1.0, theme::border_strong()))
-                .min_size(Vec2::new(124.0, 38.0))
-                .corner_radius(CornerRadius::same(8));
-                if ui.add(rec_btn).clicked() {
-                    if rec {
-                        if let Some(log) = self.transport.stop_recording() {
-                            self.replay_result = Some(verify_deterministic_replay(&log));
-                            self.copper_export_json = serde_json::to_string_pretty(&log).ok();
-                        }
-                    } else {
-                        self.replay_result = None;
-                        self.copper_export_json = None;
-                        self.transport.start_recording();
-                    }
-                }
-                if let Some(json) = self.copper_export_json.clone() {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Export .copper").size(12.5))
-                                .min_size(Vec2::new(112.0, 38.0)),
-                        )
-                        .clicked()
-                    {
-                        match self.saver.save_file(
-                            "rocky_replay.copper",
-                            "application/json",
-                            json.as_bytes(),
-                        ) {
-                            Ok(msg) => self.model.status_message = msg,
-                            Err(e) => {
-                                self.model.status_message = format!("Replay export failed: {e}")
-                            }
-                        }
-                    }
-                }
-                if let Some(ver) = self.replay_result {
-                    ui.label(
-                        RichText::new(if ver.exact_match {
-                            format!("Exact {}/{}", ver.matched_ticks, ver.total_ticks)
-                        } else {
-                            format!("Diff {}/{}", ver.matched_ticks, ver.total_ticks)
-                        })
-                        .monospace()
-                        .strong()
-                        .color(if ver.exact_match {
-                            theme::accent_nominal()
-                        } else {
-                            theme::accent_danger()
-                        }),
+    // ── Full-Page Views (reusing existing workbenches with zero duplicated code) ──
+    pub(crate) fn render_joints_split_page(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let left_w = (avail.x * 0.50).max(260.0);
+        let right_w = (avail.x - left_w - 1.0).max(280.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Left 50%: Live interactive 3D digital clone
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, avail.y),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    let telem = self.model.latest_telemetry;
+                    let estop = self.model.is_estop_active();
+                    let world_valid = telem.estimator.valid_mask & estimator_valid::WORLD != 0;
+                    let interaction = self.viewport.show(
+                        ui,
+                        self.last_dt_sec,
+                        &self.model.rig,
+                        &self.model.bundle,
+                        &telem.measured_rad,
+                        &self.model.target_rad,
+                        &self.model.calibration,
+                        &telem.current_ma,
+                        self.model.selected_joint,
+                        ViewportOptions {
+                            show_ghost: self.show_target_ghost
+                                && telem.active_mode == ControlMode::Drive,
+                            estop_active: estop,
+                            hud_blocked: false,
+                            show_protractor: true,
+                            interactive_drag: !estop,
+                            imu_available: telem.imu.available,
+                            imu_pitch_rad: telem.imu.pitch_rad,
+                            imu_roll_rad: telem.imu.roll_rad,
+                            fall_event_active: telem.active_mode != ControlMode::Teach
+                                && (self.fall_event_active
+                                    || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
+                                        && telem.imu.available)),
+                            world_offset: telem.world_offset(),
+                            world_yaw_rad: telem.imu.yaw_rad,
+                            world_valid,
+                            dark_mode: self.resolved_dark_mode,
+                        },
                     );
-                }
-            });
+                    self.apply_viewport_interaction(&interaction);
+                },
+            );
+            ui.separator();
+            // Right 50%: Calibration, Zeroing & Online Dots
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, avail.y),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("joints_split_right")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(16, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    self.render_joints_workbench(ui);
+                                });
+                        });
+                },
+            );
         });
+    }
 
-        ui.add_space(10.0);
+    pub(crate) fn render_vision_split_page(&mut self, ui: &mut egui::Ui) {
+        self.auto_map_ui.expanded = true;
+        let avail = ui.available_size();
+        let left_w = (avail.x * 0.50).max(260.0);
+        let right_w = (avail.x - left_w - 1.0).max(280.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Left 50%: Live interactive 3D digital clone
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, avail.y),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    let telem = self.model.latest_telemetry;
+                    let estop = self.model.is_estop_active();
+                    let world_valid = telem.estimator.valid_mask & estimator_valid::WORLD != 0;
+                    let interaction = self.viewport.show(
+                        ui,
+                        self.last_dt_sec,
+                        &self.model.rig,
+                        &self.model.bundle,
+                        &telem.measured_rad,
+                        &self.model.target_rad,
+                        &self.model.calibration,
+                        &telem.current_ma,
+                        self.model.selected_joint,
+                        ViewportOptions {
+                            show_ghost: self.show_target_ghost
+                                && telem.active_mode == ControlMode::Drive,
+                            estop_active: estop,
+                            hud_blocked: false,
+                            show_protractor: true,
+                            interactive_drag: !estop,
+                            imu_available: telem.imu.available,
+                            imu_pitch_rad: telem.imu.pitch_rad,
+                            imu_roll_rad: telem.imu.roll_rad,
+                            fall_event_active: telem.active_mode != ControlMode::Teach
+                                && (self.fall_event_active
+                                    || (telem.faults.contains(FaultFlags::TILT_FALL_CUTOFF)
+                                        && telem.imu.available)),
+                            world_offset: telem.world_offset(),
+                            world_yaw_rad: telem.imu.yaw_rad,
+                            world_valid,
+                            dark_mode: self.resolved_dark_mode,
+                        },
+                    );
+                    self.apply_viewport_interaction(&interaction);
+                },
+            );
+            ui.separator();
+            // Right 50%: Vision-based calibration (Auto-Map Camera)
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, avail.y),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("vision_split_right")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(16, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Vision Calibration")
+                                            .strong()
+                                            .size(16.0)
+                                            .color(theme::ink_primary()),
+                                    );
+                                    ui.add_space(6.0);
+                                    self.render_auto_map_panel(ui);
+                                });
+                        });
+                },
+            );
+        });
+    }
 
-        // 4. Simulation Fault Injection & Hand-Posing
-        self.render_sim_fault_panel(ui);
+    pub(crate) fn render_telemetry_page(&mut self, ui: &mut egui::Ui) {
+        let max_w = ui.available_width().min(1280.0).max(320.0);
+        egui::ScrollArea::vertical()
+            .id_salt("telemetry_full_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((max_w - 32.0).max(300.0), 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            self.render_telemetry_workbench(ui);
+                        },
+                    );
+                    ui.add_space(24.0);
+                });
+            });
     }
 
     // ── Workbench 5: Setup (Speed, Viewport Display, URDF & MCU Sync, Tools) ─
-    fn render_setup_workbench(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn render_setup_workbench(&mut self, ui: &mut egui::Ui) {
         // 1. Motion Speed & Viewport Display
         theme::section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());

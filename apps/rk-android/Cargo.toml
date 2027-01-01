@@ -77,3 +77,6 @@ name = "android.permission.ACCESS_COARSE_LOCATION"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.NEARBY_WIFI_DEVICES"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CAMERA"

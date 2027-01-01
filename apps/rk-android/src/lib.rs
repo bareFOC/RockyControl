@@ -9,6 +9,8 @@
 #[cfg(any(target_os = "android", test))]
 mod ble_bridge;
 #[cfg(any(target_os = "android", test))]
+mod camera_bridge;
+#[cfg(any(target_os = "android", test))]
 mod saver;
 
 #[cfg(any(target_os = "android", test))]
@@ -26,6 +28,7 @@ fn android_main(app: AndroidApp) {
 
     // Capture the app-private files root before moving `app` into eframe.
     let base_dir = app.internal_data_path();
+    camera_bridge::init(&app);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         depth_buffer: 24,
@@ -55,6 +58,7 @@ impl AndroidWrapper {
         let mut prov = ble_bridge::AndroidDiscoveryProvider::new();
         rk_link::DiscoveryProvider::start_scan(&mut prov);
         inner.set_discovery_provider(Box::new(prov));
+        inner.auto_map_ui.camera = Box::new(camera_bridge::AndroidCameraProvider::new());
         Self { inner }
     }
 }
