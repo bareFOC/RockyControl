@@ -25,6 +25,7 @@
 /training/vision_pose/dataset/
 /training/vision_pose/dataset_sanity/
 /training/vision_pose/runs/
+/training/vision_pose/kaggle/output/
 /training/vision_pose/_tmp_*.png
 /training/vision_pose/eval_out.png
 /training/vision_pose/*.pt
