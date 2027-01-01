@@ -21,22 +21,26 @@ def main():
     run([sys.executable, "-m", "pip", "install", "-q", "ultralytics", "onnxruntime", "onnx", "onnxslim"])
 
     DS_DIR.mkdir(parents=True, exist_ok=True)
-    zip_files = list(IN_DIR.glob("*.zip"))
-    if zip_files:
-        print(f"Extracting {zip_files[0]}...", flush=True)
-        with zipfile.ZipFile(zip_files[0], "r") as zf:
-            zf.extractall(DS_DIR)
-        root = DS_DIR / "dataset_local"
-        if not root.exists():
-            root = DS_DIR
+    input_root = Path("/kaggle/input")
+    print("Scanning /kaggle/input:", [str(p) for p in sorted(input_root.glob("*"))], flush=True)
+    matches = list(input_root.rglob("dataset.yaml"))
+    if matches:
+        yaml_src = matches[0]
+        root = yaml_src.parent
     else:
-        # Kaggle may have auto-extracted the zip into /kaggle/input/rocky-pose-6k-synthetic/
-        root = IN_DIR / "dataset_local"
-        if not root.exists():
-            root = IN_DIR
+        zips = list(input_root.rglob("*.zip"))
+        if not zips:
+            raise FileNotFoundError(f"Could not find dataset.yaml or .zip under {input_root}")
+        print(f"Extracting {zips[0]}...", flush=True)
+        with zipfile.ZipFile(zips[0], "r") as zf:
+            zf.extractall(DS_DIR)
+        matches = list(DS_DIR.rglob("dataset.yaml"))
+        if not matches:
+            raise FileNotFoundError(f"Extracted {zips[0]} but dataset.yaml not found under {DS_DIR}")
+        yaml_src = matches[0]
+        root = yaml_src.parent
 
     # Rewrite dataset.yaml path cleanly for Kaggle filesystem
-    yaml_src = root / "dataset.yaml"
     yaml_dst = Path("/tmp/dataset.yaml")
     text = yaml_src.read_text(encoding="utf-8")
     lines = [f"path: {root}" if ln.startswith("path:") else ln for ln in text.splitlines()]
