@@ -69,13 +69,26 @@ urdf-rs = "0.10"
 k = "0.32"
 
 # Wire protocol & no_std helpers
-# Pinned bareFOC organization crates (immutable commit SHA). Do NOT enable their
-# `defmt` feature: bareFOC uses defmt 0.3 while Rocky firmware uses defmt 1.0.
-barefoc-master = { git = "https://github.com/bareFOC/barefoc-master.git", rev = "6c3d27634505b017e7a074738751edf55dffaf80" }
+# Unified local bareFOC / bareBoot / bareConfig path dependencies so `rk-multibus`
+# and `bareconfig-core` / `bareconfig-mcp` share a single `barefoc-master` crate.
+# Do NOT enable their `defmt` feature: bareFOC uses defmt 0.3 while Rocky firmware uses defmt 1.0.
+barefoc-master = { path = "/home/sun/Filelink/Firmwares/bareFOC/barefoc-master" }
+barefoc-core = { path = "/home/sun/Filelink/Firmwares/bareFOC/barefoc-core", default-features = false }
+barefoc-multibus = { path = "/home/sun/Filelink/Firmwares/bareFOC/barefoc-comms/barefoc-multibus", default-features = false }
+barefoc-registers = { path = "/home/sun/Filelink/Firmwares/bareFOC/barefoc-registers" }
+bare-bsp = { path = "/home/sun/Filelink/Firmwares/bareFOC/bare-bsp", features = ["foc"] }
+bare-commons = { path = "/home/sun/Filelink/Firmwares/bareFOC/bare-commons" }
+bareboot-client = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/host/bareboot-client" }
+bareboot-engine = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/crates/bareboot-engine" }
+bareboot-protocol = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/crates/bareboot-protocol" }
 # Single source of truth for passthrough framing, server and v1.1 raw opcodes.
 bareboot-passthrough = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareBoot/crates/bareboot-passthrough", default-features = false }
 # Shared zero-OS-dep egui 0.37 commissioning panels (matches storytold/egui 0.37).
 bareconfig-panels = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareConfig/crates/panels" }
+bareconfig-core = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareConfig/crates/core" }
+bareconfig-mcp = { path = "/home/sun/Filelink/Firmwares/bareFOC/bareConfig/crates/mcp" }
+dirs = "6"
+libc = "0.2"
 embedded-hal = "1.0"
 embedded-hal-mock = { version = "0.10", default-features = false, features = ["eh1"] }
 serde = { version = "1", default-features = false, features = ["derive"] }

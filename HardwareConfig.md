@@ -16,12 +16,11 @@
   - **`S3`** = unused (`0x00`)
 - **Angle Plane Selector** (`REG_SENSOR_ANGLE_PLANES` `0x0368`, indexed by sensor slot `[S0, S1, S2, S3]`):
   - `0` = `XY`, `1` = `YZ`, `2` = `XZ`
-- **Active Firmware** (**8/8 online boards updated with the 9 V `drv.params_mut().voltage_limit` fix!**):
-  - **`0x23` (`Hip`) & `0x24` (`L_UpperLeg`)**: `fishyservo_sensor_lut_9v.bin` (`77,912` bytes, `+12,200 B` headroom under `90,112 B`; **`sensor-lut` + 9 V `drv.params_mut().voltage_limit` fix** enabled, `calib-2d` off).
-  - **`0x21`, `0x22`, `0x25`, `0x26`, `0x27`, `0x28`**: `fishyservo_no_calib2d_9v.bin` (`75,088` bytes, `+15,024 B` headroom under `90,112 B`; **`drv.params_mut().voltage_limit` fix** removing hidden `5.0 V / 56%` duty clamp, `max_voltage: 9.6`, `calib_max_voltage: 9.0`, `voltage_limit: 8.4`; `calib-2d` feature-gated off in favor of host calibration in `bareConfig`, keeps 1-DOF calibration in firmware).
+- **Active Firmware** (**8/8 online boards unified on guarded build — 2027-01-01!**):
+  - **`0x21..=0x28` (all 8 online app boards)**: `fishyservo_latest_guarded.bin` (`78,360` bytes, `+11,752 B` headroom under `90,112 B`, built with `--no-default-features --features stm32h5,multibus,bootloader,kinematics-2dof,sensor-lut`). Includes `is_valid_i2c_sensor_addr` guard in `sensor_slot_config_hook` (`barefoc-comms` `bc8ce73`, `barefoc-hal` `ccabc89`), all 5 `ControlTable` overlap fixes, `sensor-lut`, `drv.params_mut().voltage_limit` 9 V fix (`max_voltage: 9.6`, `calib_max_voltage: 9.0`, `voltage_limit: 8.4`), `mag_slots()` fix, `clear_stuck_sda()` fix, `joint_names` sidecar, `REG_CALIBRATION_VALID = 0x28`, and `CMD_SET_ZERO` `0x03E4`.
   - **Host Bridge (`rk-esp32s3`)**: Flashed with **`bareboot-passthrough` v2** (`268,416 B`, `--features usb-cdc,i2c-servo-bus,passthrough`).
-  - **Note**: `0x20` (`R_UpperLeg`) is still in BareBoot (`0x0503`) pending recovery — passthrough writes time out deterministically at `0x08007FC0`.
-  - **Post-Flash Check (2026-12-31)**: **8/8 online boards** running cleanly on **`8.90–8.95 V`** supply.
+  - **Note**: `0x20` (`R_UpperLeg`) is still in BareBoot (`0x0503`) pending SWD recovery — passthrough writes time out deterministically at `0x08007FC0`.
+  - **Post-Flash Check (2027-01-01)**: **8/8 online boards (`0x21..=0x28`)** flashed & CRC-verified on attempt 1 at **`7.27–7.37 V`**, **19/19 sensors live** (after fixing stale `0x28 S2=0x02 → 0x78`).
 
 ---
 

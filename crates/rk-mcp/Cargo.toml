@@ -23,3 +23,8 @@ rk-model.workspace = true
 rk-link.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+bareboot-passthrough = { workspace = true, features = ["std", "serial", "udp"] }
+bareconfig-core.workspace = true
+bareconfig-mcp.workspace = true

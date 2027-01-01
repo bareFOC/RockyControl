@@ -34,6 +34,8 @@ pub use host::{
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub use http_server::{HttpServerHandle, serve_http, spawn_http_bridge};
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub use tools::shared_workbench_session;
 pub use tools::{RockyMcpTools, dispatch_json_rpc, server_info, server_options};
 
 /// Tests that step the simulator share the process-global mock clock, so they

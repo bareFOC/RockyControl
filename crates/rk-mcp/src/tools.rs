@@ -102,14 +102,49 @@ pub fn dispatch_json_rpc<H: McpHost>(host: &mut H, msg: Value) -> Option<Value> 
     srv.handle(msg)
 }
 
+/// Process-wide shared `WorkbenchSession` for embedded `bareconfig_*` MCP tools (desktop/native only).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn shared_workbench_session() -> &'static std::sync::Arc<bareconfig_core::services::WorkbenchSession> {
+    static SESSION: std::sync::OnceLock<
+        std::sync::Arc<bareconfig_core::services::WorkbenchSession>,
+    > = std::sync::OnceLock::new();
+    SESSION.get_or_init(|| {
+        bareconfig_core::services::WorkbenchSession::new(
+            bareconfig_core::services::SessionConfig::default(),
+        )
+    })
+}
+
 /// Rocky Studio implementation of `craft_mcp_server::Tools`.
 pub struct RockyMcpTools<'a, H: McpHost> {
     host: &'a mut H,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    bareconfig_session: Option<std::sync::Arc<bareconfig_core::services::WorkbenchSession>>,
 }
 
 impl<'a, H: McpHost> RockyMcpTools<'a, H> {
     pub fn new(host: &'a mut H) -> Self {
-        Self { host }
+        Self {
+            host,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            bareconfig_session: None,
+        }
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub fn with_bareconfig_session(
+        mut self,
+        session: std::sync::Arc<bareconfig_core::services::WorkbenchSession>,
+    ) -> Self {
+        self.bareconfig_session = Some(session);
+        self
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    fn bareconfig_session(&mut self) -> std::sync::Arc<bareconfig_core::services::WorkbenchSession> {
+        self.bareconfig_session
+            .get_or_insert_with(|| std::sync::Arc::clone(shared_workbench_session()))
+            .clone()
     }
 
     fn log(&mut self, method: &str, summary: impl Into<String>, outcome: McpCallOutcome, detail: impl Into<String>) {
@@ -686,7 +721,17 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
     }
 
     fn list(&mut self) -> Vec<Value> {
-        tool_definitions()
+        #[allow(unused_mut)]
+        let mut tools = tool_definitions();
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            for tool in bareconfig_mcp::tools::list_tools() {
+                if let Ok(value) = serde_json::to_value(tool) {
+                    tools.push(value);
+                }
+            }
+        }
+        tools
     }
 
     fn resources(&self) -> Vec<Value> {
@@ -801,6 +846,26 @@ impl<H: McpHost> Tools for RockyMcpTools<'_, H> {
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if name.starts_with("bareconfig_") {
+            let session = self.bareconfig_session();
+            let result = bareconfig_mcp::tools::dispatch_tool(&session, "rocky-mcp", name, args);
+            let outcome = if result.is_error {
+                McpCallOutcome::Error
+            } else {
+                McpCallOutcome::Ok
+            };
+            let detail = result
+                .content
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or("")
+                .to_string();
+            self.log(name, if result.is_error { "error" } else { "ok" }, outcome, detail);
+            return serde_json::to_value(result)
+                .unwrap_or_else(|e| text_result(format!("bareconfig result serialize failed: {e}"), true));
+        }
+
         match name {
             "robot_connect" => {
                 let transport_str = args
@@ -4387,6 +4452,48 @@ mod tests {
         )
         .expect("reply");
         assert_eq!(bad_slot["result"]["isError"].as_bool(), Some(true));
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn tools_list_includes_rocky_and_bareconfig_superset() {
+        let mut host = HeadlessHost::new(McpPolicy::default(), AutomationRoots::default());
+        let reply = dispatch_json_rpc(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        )
+        .expect("tools/list reply");
+
+        let tools = reply["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+
+        for expected in [
+            "telemetry_snapshot",
+            "vision_status",
+            "bareconfig_scan_nodes",
+            "bareconfig_read_register",
+            "bareconfig_write_register",
+            "bareconfig_set_torque_enable",
+            "bareconfig_drive_motion",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "expected tool `{expected}` in tools/list ({} tools total)",
+                names.len()
+            );
+        }
+
+        let bareconfig_count = names.iter().filter(|n| n.starts_with("bareconfig_")).count();
+        assert_eq!(
+            bareconfig_count,
+            bareconfig_mcp::tools::list_tools().len(),
+            "all bareconfig-mcp tools must be exposed"
+        );
     }
 }
 

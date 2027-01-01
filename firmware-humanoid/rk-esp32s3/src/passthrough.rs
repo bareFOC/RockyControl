@@ -7,14 +7,12 @@
 
 #![cfg(feature = "passthrough")]
 
-use core::cell::RefCell;
-
 use bareboot_passthrough::{
     BUS_CAP_I2C, BUS_CAP_LOCAL, BUS_LOCAL, BusAccess, LocalControlTable, MAX_FRAME_LEN,
     PassthroughServer, StatusCode,
 };
-use critical_section::Mutex;
 use rk_multibus::passthrough::PioPassthroughBus;
+use spin::Mutex;
 
 use crate::i3c_servo::{MAX_I3C_BUSES, is_fc_armed, set_passthrough_active, with_passthrough_buses};
 
@@ -240,33 +238,30 @@ impl BusAccess for EspPassthroughBus {
     }
 }
 
-static SERVER: Mutex<RefCell<PassthroughServer<(), (), EspPassthroughBus>>> =
-    Mutex::new(RefCell::new(PassthroughServer::new((), (), EspPassthroughBus::new())));
+// Use `spin::Mutex` instead of `critical_section::Mutex` so blocking hardware
+// I2C transactions (`raw_write`, `raw_read`, `scan_i2c`) never hold interrupts
+// disabled across USB-OTG DWC2, TIMG0, and the 200 Hz control/watchdog loop.
+static SERVER: Mutex<PassthroughServer<(), (), EspPassthroughBus>> =
+    Mutex::new(PassthroughServer::new((), (), EspPassthroughBus::new()));
 
 #[allow(dead_code)]
 pub fn handle_frame(frame: &[u8], now_ms: u32, out: &mut [u8; MAX_FRAME_LEN]) -> usize {
-    critical_section::with(|cs| {
-        SERVER
-            .borrow_ref_mut(cs)
-            .handle_frame(frame, now_ms, out)
-            .unwrap_or(0)
-    })
+    SERVER
+        .try_lock()
+        .and_then(|mut server| server.handle_frame(frame, now_ms, out).ok())
+        .unwrap_or(0)
 }
 
 #[allow(dead_code)]
 pub fn poll_watchdog(now_ms: u32, out: &mut [u8; MAX_FRAME_LEN]) -> Option<usize> {
-    critical_section::with(|cs| {
-        SERVER
-            .borrow_ref_mut(cs)
-            .poll(now_ms, out)
-            .ok()
-            .flatten()
-    })
+    SERVER
+        .try_lock()
+        .and_then(|mut server| server.poll(now_ms, out).ok().flatten())
 }
 
 #[allow(dead_code)]
 pub fn force_exit() {
-    critical_section::with(|cs| {
-        let _ = SERVER.borrow_ref_mut(cs).force_exit();
-    });
+    if let Some(mut server) = SERVER.try_lock() {
+        let _ = server.force_exit();
+    }
 }
