@@ -8,6 +8,7 @@ use craft_atomic::{NewFilePermissions, WriteOptions};
 use rk_mcp::{HttpServerHandle, mcp_bridge_channel, spawn_http_bridge};
 use rk_ui::{NativeMcpListenerStatus, PlatformSaver, RockyStudioApp};
 
+mod usb_discovery;
 mod v4l2_camera;
 mod yolo_pose;
 
@@ -200,6 +201,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut inner = RockyStudioApp::new(Box::new(DesktopAtomicSaver::new()));
             inner.auto_map_ui.camera = Box::new(v4l2_camera::DesktopV4l2Camera::default());
+            inner.set_discovery_provider(Box::new(usb_discovery::DesktopUsbDiscovery::default()));
             if mcp_config.allow_drive {
                 eprintln!("[rk-desktop] --allow-drive: Agent Drive armed at startup (automation opt-in)");
                 inner.mcp.set_drive_armed(true);

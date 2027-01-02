@@ -3,6 +3,7 @@
 pub mod auto_sweep;
 pub mod discovery;
 pub mod hardware_setup;
+pub mod passthrough_mirror;
 pub mod skill_upload;
 
 pub use auto_sweep::{
@@ -16,6 +17,9 @@ pub use discovery::{
     MockDiscoveryProvider, NullDiscoveryProvider, PairState, WifiHint, evict_stale_devices,
     sort_discovered_devices,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use passthrough_mirror::PassthroughMirrorTransport;
+pub use passthrough_mirror::{DEFAULT_ROCKY_MIRROR_MAP, MirrorJointMap, wrap_angle_rad};
 pub use skill_upload::SkillUploadPlan;
 
 use rk_control::JointCalibration;

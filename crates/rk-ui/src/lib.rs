@@ -614,22 +614,41 @@ impl RockyStudioApp {
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
-            TransportKind::UsbSerialStage2 => match rk_link::SerialTransport::connect_auto() {
-                Ok(tr) => {
-                    let port = tr.port_path().to_string();
-                    self.transport = Box::new(tr);
-                    self.connected = true;
-                    self.model.set_authority_mode(ControlMode::Teach);
-                    self.active_screen = AppScreen::Control;
-                    self.active_tool = None;
-                    self.model.status_message =
-                        format!("Connected over USB Serial ({port}) in safe Teach mode.");
+            TransportKind::UsbSerialStage2 => {
+                // Prefer passive live 9-board mirroring over `if02` passthrough when present,
+                // falling back cleanly to Stage-2 COBS `if00` serial.
+                match rk_link::PassthroughMirrorTransport::connect_auto() {
+                    Ok(tr) => {
+                        let port = tr.port_path().to_string();
+                        self.transport = Box::new(tr);
+                        self.connected = true;
+                        self.model.set_authority_mode(ControlMode::Teach);
+                        self.active_screen = AppScreen::Control;
+                        self.active_tool = None;
+                        self.model.status_message = format!(
+                            "Live-mirroring 9 FishyServo boards over USB ({port}) in safe Teach mode."
+                        );
+                    }
+                    Err(pt_err) => match rk_link::SerialTransport::connect_auto() {
+                        Ok(tr) => {
+                            let port = tr.port_path().to_string();
+                            self.transport = Box::new(tr);
+                            self.connected = true;
+                            self.model.set_authority_mode(ControlMode::Teach);
+                            self.active_screen = AppScreen::Control;
+                            self.active_tool = None;
+                            self.model.status_message =
+                                format!("Connected over USB Serial ({port}) in safe Teach mode.");
+                        }
+                        Err(err) => {
+                            self.connected = false;
+                            self.model.status_message = format!(
+                                "USB connect failed (if02: {pt_err}; if00: {err})"
+                            );
+                        }
+                    },
                 }
-                Err(err) => {
-                    self.connected = false;
-                    self.model.status_message = format!("USB Serial connect failed: {err}");
-                }
-            },
+            }
             #[cfg(not(target_arch = "wasm32"))]
             TransportKind::UsbNetworkingUdp | TransportKind::WifiUdp => {
                 let kind = self.selected_transport_ui;
