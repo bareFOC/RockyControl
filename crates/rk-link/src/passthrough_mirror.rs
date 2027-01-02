@@ -47,19 +47,21 @@ pub struct MirrorJointMap {
 /// clone matches Rocky's real-world posture immediately on connect even when not standing straight.
 /// Excluded from auto-actuation: `0x26` (Abdomen — broken linkage) and `0x21`/`0x27` (2DOF ankles).
 pub const DEFAULT_ROCKY_MIRROR_MAP: &[MirrorJointMap] = &[
-    MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // waist_yaw (Hip M0)
-    MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_pitch (Hip M1)
+    MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // waist_yaw (Hip M0; dB=10.5mT)
+    MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_pitch (Hip M1; side 103k px)
     MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, sign: 1.0,  zero_offset_rad: -0.261 }, // r_hip_roll (-15.0 deg webcam ref)
-    MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_yaw (R_UpperLeg M2)
+    MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_yaw (R_UpperLeg M2; side 86k px)
+    MirrorJointMap { joint_idx: 4,  node_addr: 0x20, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_knee_upper (R_UpperLeg M1; side 169k px)
     MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.777 }, // l_hip_roll (+44.5 deg webcam ref)
-    MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // l_hip_yaw (L_UpperLeg M1)
+    MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // l_hip_yaw (L_UpperLeg M1; side 34.8k px)
+    MirrorJointMap { joint_idx: 11, node_addr: 0x24, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // l_knee_upper (L_UpperLeg M2; front 11.4k / side 5.8k px)
     MirrorJointMap { joint_idx: 20, node_addr: 0x22, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_shoulder_pitch (Chest M1)
-    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, sign: -1.0, zero_offset_rad: -1.307 }, // r_shoulder_roll (-74.9 deg webcam ref; sign verified by sweep)
+    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, sign: -1.0, zero_offset_rad: -1.307 }, // r_shoulder_roll (-74.9 deg webcam ref; sign verified)
     MirrorJointMap { joint_idx: 22, node_addr: 0x25, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_shoulder_yaw (R_UpperArm M1)
     MirrorJointMap { joint_idx: 23, node_addr: 0x25, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_elbow_upper (R_UpperArm M2)
     MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.772 }, // l_shoulder_roll (+44.2 deg webcam ref)
-    MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // l_shoulder_yaw (L_UpperArm M0)
-    MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // l_elbow_upper (L_UpperArm M2)
+    MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // l_shoulder_yaw (L_UpperArm M0; S2 dB=31.0mT dAng=+71.1 deg)
+    MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // l_elbow_upper (L_UpperArm M2; side 19.2k px)
 ];
 
 /// Wraps an angle in radians into `(-PI, PI]`.
