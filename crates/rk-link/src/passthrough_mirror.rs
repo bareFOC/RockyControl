@@ -51,17 +51,17 @@ pub struct MirrorJointMap {
 pub const DEFAULT_ROCKY_MIRROR_MAP: &[MirrorJointMap] = &[
     MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // waist_yaw (dB=8.5mT dAng=+8.7 deg)
     MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_hip_pitch
-    MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, slot_override: Some(0), sign:  1.0, zero_offset_rad: -0.261 }, // r_hip_roll (dB=12.2mT; -15.0 deg ref)
+    MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, slot_override: Some(0), sign:  1.0, zero_offset_rad:  0.000 }, // r_hip_roll (zeroed at standing)
     MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_hip_yaw
     MirrorJointMap { joint_idx: 4,  node_addr: 0x20, motor_ch: 1, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // r_knee_upper (dB=12.9mT dAng=+19.4 deg; fixed S1->S2!)
-    MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, slot_override: Some(0), sign:  1.0, zero_offset_rad:  0.777 }, // l_hip_roll (dB=6.2mT; +44.5 deg ref)
+    MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, slot_override: Some(0), sign:  1.0, zero_offset_rad:  0.000 }, // l_hip_roll (zeroed at standing)
     MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // l_hip_yaw (dB=7.3mT)
     MirrorJointMap { joint_idx: 11, node_addr: 0x24, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // l_knee_upper
     MirrorJointMap { joint_idx: 20, node_addr: 0x22, motor_ch: 1, slot_override: Some(0), sign:  1.0, zero_offset_rad:  0.000 }, // r_shoulder_pitch (dB=10.8mT; fixed S1->S0!)
-    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, slot_override: Some(0), sign: -1.0, zero_offset_rad: -1.307 }, // r_shoulder_roll (dB=16.3mT dAng=+8.5 deg; -74.9 deg ref)
+    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, slot_override: Some(0), sign: -1.0, zero_offset_rad:  0.000 }, // r_shoulder_roll (zeroed at standing)
     MirrorJointMap { joint_idx: 22, node_addr: 0x25, motor_ch: 1, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_shoulder_yaw
     MirrorJointMap { joint_idx: 23, node_addr: 0x25, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_elbow_upper
-    MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, slot_override: Some(0), sign: -1.0, zero_offset_rad:  0.772 }, // l_shoulder_roll (dB=21.4mT dAng=-25.3 deg; inverted sign verified!)
+    MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, slot_override: Some(0), sign: -1.0, zero_offset_rad:  0.000 }, // l_shoulder_roll (zeroed at standing; inverted sign verified)
     MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // l_shoulder_yaw (side dB=31.0mT dAng=+71.1 deg)
     MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // l_elbow_upper
 ];
