@@ -43,25 +43,23 @@ pub struct MirrorJointMap {
 }
 
 /// Verified Rocky Mk1 9-board multi-channel bus map (`0x20..=0x28` on I2C bus 0).
+/// `zero_offset_rad` stores the YOLO11n-Pose webcam-calibrated reference angle so the digital
+/// clone matches Rocky's real-world posture immediately on connect even when not standing straight.
+/// Excluded from auto-actuation: `0x26` (Abdomen — broken linkage) and `0x21`/`0x27` (2DOF ankles).
 pub const DEFAULT_ROCKY_MIRROR_MAP: &[MirrorJointMap] = &[
-    MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // waist_yaw (Hip M0)
-    MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // r_hip_pitch (Hip M1)
-    MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // r_hip_roll (R_UpperLeg M0)
-    MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, sign: 1.0, zero_offset_rad: 0.0 }, // r_hip_yaw (R_UpperLeg M2)
-    MirrorJointMap { joint_idx: 6,  node_addr: 0x21, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // r_ankle_pitch (R_LowerLeg M0)
-    MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // l_hip_roll (L_UpperLeg M0)
-    MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // l_hip_yaw (L_UpperLeg M1)
-    MirrorJointMap { joint_idx: 13, node_addr: 0x27, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // l_ankle_pitch (L_LowerLeg M0)
-    MirrorJointMap { joint_idx: 14, node_addr: 0x27, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // l_toe_pitch (L_LowerLeg M1)
-    MirrorJointMap { joint_idx: 15, node_addr: 0x26, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // waist_roll (Abdomen M1)
-    MirrorJointMap { joint_idx: 16, node_addr: 0x26, motor_ch: 2, sign: 1.0, zero_offset_rad: 0.0 }, // waist_pitch (Abdomen M2)
-    MirrorJointMap { joint_idx: 20, node_addr: 0x22, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // r_shoulder_pitch (Chest M1)
-    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // r_shoulder_roll (R_UpperArm M0)
-    MirrorJointMap { joint_idx: 22, node_addr: 0x25, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // r_shoulder_yaw (R_UpperArm M1)
-    MirrorJointMap { joint_idx: 23, node_addr: 0x25, motor_ch: 2, sign: 1.0, zero_offset_rad: 0.0 }, // r_elbow_upper (R_UpperArm M2)
-    MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, sign: 1.0, zero_offset_rad: 0.0 }, // l_shoulder_roll (L_UpperArm M1)
-    MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, sign: 1.0, zero_offset_rad: 0.0 }, // l_shoulder_yaw (L_UpperArm M0)
-    MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, sign: 1.0, zero_offset_rad: 0.0 }, // l_elbow_upper (L_UpperArm M2)
+    MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // waist_yaw (Hip M0)
+    MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_pitch (Hip M1)
+    MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, sign: 1.0,  zero_offset_rad: -0.261 }, // r_hip_roll (-15.0 deg webcam ref)
+    MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_yaw (R_UpperLeg M2)
+    MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.777 }, // l_hip_roll (+44.5 deg webcam ref)
+    MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // l_hip_yaw (L_UpperLeg M1)
+    MirrorJointMap { joint_idx: 20, node_addr: 0x22, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_shoulder_pitch (Chest M1)
+    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, sign: -1.0, zero_offset_rad: -1.307 }, // r_shoulder_roll (-74.9 deg webcam ref; sign verified by sweep)
+    MirrorJointMap { joint_idx: 22, node_addr: 0x25, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_shoulder_yaw (R_UpperArm M1)
+    MirrorJointMap { joint_idx: 23, node_addr: 0x25, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_elbow_upper (R_UpperArm M2)
+    MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.772 }, // l_shoulder_roll (+44.2 deg webcam ref)
+    MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // l_shoulder_yaw (L_UpperArm M0)
+    MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // l_elbow_upper (L_UpperArm M2)
 ];
 
 /// Wraps an angle in radians into `(-PI, PI]`.
@@ -214,6 +212,7 @@ struct ResolvedSensor {
     slot: u8,
     plane: u8,
     sign: f32,
+    base_rad: f32,
     zero_rad: Option<f32>,
 }
 
@@ -296,6 +295,7 @@ impl PassthroughMirrorTransport {
                             slot,
                             plane,
                             sign: m.sign,
+                            base_rad: m.zero_offset_rad,
                             zero_rad: None, // Captured cleanly from first valid reading on connect.
                         })
                     })
@@ -329,7 +329,7 @@ impl PassthroughMirrorTransport {
                         if let Some((bx, by, bz, _norm)) = ser.read_mag_slot(s.node_addr, s.slot) {
                             let raw_rad = mag_vector_angle_rad(bx, by, bz, s.plane);
                             let zero = *s.zero_rad.get_or_insert(raw_rad);
-                            let delta = wrap_angle_rad((raw_rad - zero) * s.sign);
+                            let delta = wrap_angle_rad(s.base_rad + (raw_rad - zero) * s.sign);
                             last_measured[s.joint_idx] = delta;
                             online_mask |= 1u64 << s.joint_idx;
                         }
