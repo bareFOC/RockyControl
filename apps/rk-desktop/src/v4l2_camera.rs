@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rk_ui::{CameraFrameProvider, LumaFrame, RgbFrame};
+use rk_ui::{CameraFrameProvider, LumaFrame, Pose20Frame, RgbFrame};
+
+use crate::yolo_pose::YoloPoseDetector;
 
 const CAM_W: u32 = 270;
 const CAM_H: u32 = 480;
@@ -32,6 +34,7 @@ pub struct DesktopV4l2Camera {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     latest: Arc<Mutex<Option<RgbFrame>>>,
+    latest_pose: Arc<Mutex<Option<Pose20Frame>>>,
     worker: Option<thread::JoinHandle<()>>,
     hint: Option<String>,
 }
@@ -50,6 +53,7 @@ impl Default for DesktopV4l2Camera {
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             latest: Arc::new(Mutex::new(None)),
+            latest_pose: Arc::new(Mutex::new(None)),
             worker: None,
             hint,
         }
@@ -121,21 +125,30 @@ impl DesktopV4l2Camera {
 
         let stop = Arc::clone(&self.stop);
         let latest = Arc::clone(&self.latest);
+        let latest_pose = Arc::clone(&self.latest_pose);
         self.worker = Some(
             thread::Builder::new()
                 .name("rk-v4l2-cam".to_string())
                 .spawn(move || {
+                    let mut detector = YoloPoseDetector::load_default();
                     let mut buf = vec![0u8; FRAME_BYTES];
                     while !stop.load(Ordering::Relaxed) {
                         if stdout.read_exact(&mut buf).is_err() {
                             break;
                         }
+                        let frame = RgbFrame {
+                            width: CAM_W,
+                            height: CAM_H,
+                            rgb: buf.clone(),
+                        };
+                        if let Some(det) = detector.as_mut() {
+                            let pose = det.detect(&frame);
+                            if let Ok(mut pslot) = latest_pose.lock() {
+                                *pslot = pose;
+                            }
+                        }
                         if let Ok(mut slot) = latest.lock() {
-                            *slot = Some(RgbFrame {
-                                width: CAM_W,
-                                height: CAM_H,
-                                rgb: buf.clone(),
-                            });
+                            *slot = Some(frame);
                         }
                     }
                 })
@@ -183,5 +196,9 @@ impl CameraFrameProvider for DesktopV4l2Camera {
 
     fn poll_latest_rgb_frame(&mut self) -> Option<RgbFrame> {
         self.latest.lock().ok()?.take()
+    }
+
+    fn poll_latest_pose20(&mut self) -> Option<Pose20Frame> {
+        self.latest_pose.lock().ok()?.take()
     }
 }

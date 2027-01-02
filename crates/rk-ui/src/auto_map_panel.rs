@@ -11,7 +11,9 @@
 use egui::{Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
 use rk_model::KinematicRig;
 use rk_model::motion_match::{MatchReport, MotionMask, PinholeCamera, match_moved_joint};
-pub use rk_model::skeleton_vision::RgbFrame;
+pub use rk_model::skeleton_vision::{
+    POSE20_EDGES, POSE20_GROUPS, POSE20_NAMES, Pose20Frame, RgbFrame,
+};
 use rk_model::skeleton_vision::{Skeleton2D, detect_rocky_skeleton};
 use rk_proto::MAX_JOINTS;
 
@@ -46,6 +48,10 @@ pub trait CameraFrameProvider {
     fn poll_latest_frame(&mut self) -> Option<LumaFrame>;
 
     fn poll_latest_rgb_frame(&mut self) -> Option<RgbFrame> {
+        None
+    }
+
+    fn poll_latest_pose20(&mut self) -> Option<Pose20Frame> {
         None
     }
 }
@@ -136,7 +142,9 @@ pub struct AutoMapUiState {
     pub after_frame: Option<LumaFrame>,
     pub live_frame: Option<LumaFrame>,
     pub live_rgb_frame: Option<RgbFrame>,
+    pub live_pose20: Option<Pose20Frame>,
     pub live_skeleton: Option<Skeleton2D>,
+    pub show_yolo_pose: bool,
     pub show_cv_skeleton: bool,
     pub show_urdf_overlay: bool,
     pub last_mask: Option<MotionMask>,
@@ -163,9 +171,11 @@ impl Default for AutoMapUiState {
             after_frame: None,
             live_frame: None,
             live_rgb_frame: None,
+            live_pose20: None,
             live_skeleton: None,
-            show_cv_skeleton: true,
-            show_urdf_overlay: true,
+            show_yolo_pose: true,
+            show_cv_skeleton: false,
+            show_urdf_overlay: false,
             last_mask: None,
             last_report: None,
             status_text: "Ready. Does not command motor torque.".to_string(),
@@ -435,6 +445,9 @@ impl RockyStudioApp {
             .set_active(self.auto_map_ui.expanded);
 
         if self.auto_map_ui.expanded {
+            if let Some(p20) = self.auto_map_ui.camera.poll_latest_pose20() {
+                self.auto_map_ui.live_pose20 = Some(p20);
+            }
             if let Some(rgb) = self.auto_map_ui.camera.poll_latest_rgb_frame() {
                 // Keep a grayscale copy for Before/After/Match compatibility
                 let mut y = Vec::with_capacity((rgb.width * rgb.height) as usize);
@@ -550,7 +563,8 @@ impl RockyStudioApp {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.auto_map_ui.show_cv_skeleton, "CV Skeleton (cyan)");
+                ui.checkbox(&mut self.auto_map_ui.show_yolo_pose, "YOLO11n-Pose (20kp)");
+                ui.checkbox(&mut self.auto_map_ui.show_cv_skeleton, "CV Heuristic");
                 ui.checkbox(&mut self.auto_map_ui.show_urdf_overlay, "URDF 28-DoF (amber)");
             });
             ui.add_space(6.0);
@@ -679,7 +693,61 @@ impl RockyStudioApp {
                     }
                 }
 
-                // Overlay 2: Pure-Rust CV skeleton (cyan bones + orange/green dots)
+                // Overlay 2: YOLO11n-Pose 20-keypoint neural detector (color-coded limbs + bbox)
+                if self.auto_map_ui.show_yolo_pose
+                    && let Some(p20) = &self.auto_map_ui.live_pose20
+                    && p20.width > 0
+                    && p20.height > 0
+                {
+                    let sx = img_rect.width() / p20.width as f32;
+                    let sy = img_rect.height() / p20.height as f32;
+                    let to_pos = |x: f32, y: f32| {
+                        egui::pos2(img_rect.left() + x * sx, img_rect.top() + y * sy)
+                    };
+                    let group_col = |g: u8| -> Color32 {
+                        match g {
+                            0 => Color32::from_rgb(255, 220, 60),  // head
+                            1 => Color32::from_rgb(0, 230, 255),   // torso
+                            2 => Color32::from_rgb(255, 95, 95),   // r_arm
+                            3 => Color32::from_rgb(100, 255, 120), // l_arm
+                            4 => Color32::from_rgb(255, 160, 40),  // r_leg
+                            _ => Color32::from_rgb(160, 130, 255), // l_leg
+                        }
+                    };
+                    let b0 = to_pos(p20.bbox[0], p20.bbox[1]);
+                    let b1 = to_pos(p20.bbox[2], p20.bbox[3]);
+                    painter.rect_stroke(
+                        egui::Rect::from_two_pos(b0, b1),
+                        CornerRadius::same(4),
+                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 255, 180, 180)),
+                        egui::StrokeKind::Inside,
+                    );
+                    for &(a, b) in &POSE20_EDGES {
+                        let (xa, ya, ca) = p20.kpts[a];
+                        let (xb, yb, cb) = p20.kpts[b];
+                        if ca >= 0.30 && cb >= 0.30 {
+                            painter.line_segment(
+                                [to_pos(xa, ya), to_pos(xb, yb)],
+                                Stroke::new(2.8, group_col(POSE20_GROUPS[b])),
+                            );
+                        }
+                    }
+                    for (idx, &(x, y, c)) in p20.kpts.iter().enumerate() {
+                        if c < 0.25 {
+                            continue;
+                        }
+                        let pt = to_pos(x, y);
+                        let col = group_col(POSE20_GROUPS[idx]);
+                        if c >= 0.50 {
+                            painter.circle_filled(pt, 4.2, col);
+                            painter.circle_stroke(pt, 4.2, Stroke::new(1.0, Color32::BLACK));
+                        } else {
+                            painter.circle_stroke(pt, 3.8, Stroke::new(1.8, col));
+                        }
+                    }
+                }
+
+                // Overlay 3: Pure-Rust CV skeleton (cyan bones + orange/green dots)
                 if self.auto_map_ui.show_cv_skeleton
                     && let Some(sk) = &self.auto_map_ui.live_skeleton
                     && sk.width > 0
@@ -704,6 +772,23 @@ impl RockyStudioApp {
                         painter.circle_filled(c, 4.5, fill);
                         painter.circle_stroke(c, 4.5, Stroke::new(1.0, Color32::BLACK));
                     }
+                }
+
+                // Live YOLO11n-Pose status readout strip
+                if self.auto_map_ui.show_yolo_pose
+                    && let Some(p20) = &self.auto_map_ui.live_pose20
+                {
+                    let vis_count = p20.kpts.iter().filter(|k| k.2 >= 0.30).count();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "YOLO11n-Pose  conf {:.2} · {:.1} ms · {}/20 kpts",
+                            p20.conf, p20.latency_ms, vis_count
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::accent_nominal()),
+                    );
                 }
 
                 // Live coronal-plane joint angle strip

@@ -14,6 +14,75 @@
 
 use std::collections::VecDeque;
 
+/// Number of semantic anatomical keypoints predicted by Rocky's custom YOLO11n-Pose model.
+pub const POSE20_COUNT: usize = 20;
+
+/// Canonical 20-keypoint names matching `training/vision_pose/keypoints.json`.
+pub const POSE20_NAMES: [&str; POSE20_COUNT] = [
+    "head_crown",
+    "head_front",
+    "neck",
+    "chest",
+    "waist",
+    "pelvis",
+    "r_shoulder",
+    "r_elbow",
+    "r_wrist",
+    "l_shoulder",
+    "l_elbow",
+    "l_wrist",
+    "r_hip",
+    "r_knee",
+    "r_ankle",
+    "r_toe",
+    "l_hip",
+    "l_knee",
+    "l_ankle",
+    "l_toe",
+];
+
+/// Bone edges `(start_idx, end_idx)` matching `training/vision_pose/keypoints.json`.
+pub const POSE20_EDGES: [(usize, usize); 20] = [
+    (0, 1),
+    (0, 2),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (4, 5),
+    (3, 6),
+    (6, 7),
+    (7, 8),
+    (3, 9),
+    (9, 10),
+    (10, 11),
+    (5, 12),
+    (12, 13),
+    (13, 14),
+    (14, 15),
+    (5, 16),
+    (16, 17),
+    (17, 18),
+    (18, 19),
+];
+
+/// Anatomical group ID per keypoint (0=head, 1=torso, 2=r_arm, 3=l_arm, 4=r_leg, 5=l_leg).
+pub const POSE20_GROUPS: [u8; POSE20_COUNT] = [
+    0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+];
+
+/// Detected 20-keypoint pose from Rocky's synthetic-trained YOLO11n-Pose ONNX model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pose20Frame {
+    pub width: u32,
+    pub height: u32,
+    pub conf: f32,
+    /// Bounding box `[x0, y0, x1, y1]` in pixel coordinates.
+    pub bbox: [f32; 4],
+    /// Keypoints `(x_px, y_px, confidence)`.
+    pub kpts: [(f32, f32, f32); POSE20_COUNT],
+    pub latency_ms: f32,
+}
+
 /// Packed RGB8 frame (row-major, `len == width * height * 3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbFrame {

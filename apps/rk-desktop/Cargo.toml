@@ -12,3 +12,4 @@ eframe = { workspace = true, features = ["x11", "wayland"] }
 glow.workspace = true
 craft-atomic.workspace = true
 craft-quit.workspace = true
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }

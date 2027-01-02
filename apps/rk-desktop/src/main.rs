@@ -9,6 +9,7 @@ use rk_mcp::{HttpServerHandle, mcp_bridge_channel, spawn_http_bridge};
 use rk_ui::{NativeMcpListenerStatus, PlatformSaver, RockyStudioApp};
 
 mod v4l2_camera;
+mod yolo_pose;
 
 const DEFAULT_MCP_PORT: u16 = 7788;
 const MCP_LOOPBACK_HOST: &str = "127.0.0.1";
