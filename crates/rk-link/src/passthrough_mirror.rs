@@ -38,30 +38,32 @@ pub struct MirrorJointMap {
     pub joint_idx: usize,
     pub node_addr: u8,
     pub motor_ch: u8,
+    /// Optional verified 3D Hall slot override (`0..=3`) when NVM `MB_SENSOR_MAP` is stale.
+    pub slot_override: Option<u8>,
     pub sign: f32,
     pub zero_offset_rad: f32,
 }
 
 /// Verified Rocky Mk1 9-board multi-channel bus map (`0x20..=0x28` on I2C bus 0).
-/// `zero_offset_rad` stores the YOLO11n-Pose webcam-calibrated reference angle so the digital
-/// clone matches Rocky's real-world posture immediately on connect even when not standing straight.
+/// `slot_override` locks in physical 3D Hall slots verified via active single-joint sweeps
+/// (`task-2071`), eliminating stale NVM `MB_SENSOR_MAP` swaps.
 /// Excluded from auto-actuation: `0x26` (Abdomen — broken linkage) and `0x21`/`0x27` (2DOF ankles).
 pub const DEFAULT_ROCKY_MIRROR_MAP: &[MirrorJointMap] = &[
-    MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // waist_yaw (Hip M0; dB=10.5mT)
-    MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_pitch (Hip M1; side 103k px)
-    MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, sign: 1.0,  zero_offset_rad: -0.261 }, // r_hip_roll (-15.0 deg webcam ref)
-    MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_hip_yaw (R_UpperLeg M2; side 86k px)
-    MirrorJointMap { joint_idx: 4,  node_addr: 0x20, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_knee_upper (R_UpperLeg M1; side 169k px)
-    MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.777 }, // l_hip_roll (+44.5 deg webcam ref)
-    MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // l_hip_yaw (L_UpperLeg M1; side 34.8k px)
-    MirrorJointMap { joint_idx: 11, node_addr: 0x24, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // l_knee_upper (L_UpperLeg M2; front 11.4k / side 5.8k px)
-    MirrorJointMap { joint_idx: 20, node_addr: 0x22, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_shoulder_pitch (Chest M1)
-    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, sign: -1.0, zero_offset_rad: -1.307 }, // r_shoulder_roll (-74.9 deg webcam ref; sign verified)
-    MirrorJointMap { joint_idx: 22, node_addr: 0x25, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.000 }, // r_shoulder_yaw (R_UpperArm M1)
-    MirrorJointMap { joint_idx: 23, node_addr: 0x25, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // r_elbow_upper (R_UpperArm M2)
-    MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, sign: 1.0,  zero_offset_rad:  0.772 }, // l_shoulder_roll (+44.2 deg webcam ref)
-    MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, sign: 1.0,  zero_offset_rad:  0.000 }, // l_shoulder_yaw (L_UpperArm M0; S2 dB=31.0mT dAng=+71.1 deg)
-    MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, sign: 1.0,  zero_offset_rad:  0.000 }, // l_elbow_upper (L_UpperArm M2; side 19.2k px)
+    MirrorJointMap { joint_idx: 0,  node_addr: 0x23, motor_ch: 0, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // waist_yaw (dB=8.5mT dAng=+8.7 deg)
+    MirrorJointMap { joint_idx: 1,  node_addr: 0x23, motor_ch: 1, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_hip_pitch
+    MirrorJointMap { joint_idx: 2,  node_addr: 0x20, motor_ch: 0, slot_override: Some(0), sign:  1.0, zero_offset_rad: -0.261 }, // r_hip_roll (dB=12.2mT; -15.0 deg ref)
+    MirrorJointMap { joint_idx: 3,  node_addr: 0x20, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_hip_yaw
+    MirrorJointMap { joint_idx: 4,  node_addr: 0x20, motor_ch: 1, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // r_knee_upper (dB=12.9mT dAng=+19.4 deg; fixed S1->S2!)
+    MirrorJointMap { joint_idx: 9,  node_addr: 0x24, motor_ch: 0, slot_override: Some(0), sign:  1.0, zero_offset_rad:  0.777 }, // l_hip_roll (dB=6.2mT; +44.5 deg ref)
+    MirrorJointMap { joint_idx: 10, node_addr: 0x24, motor_ch: 1, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // l_hip_yaw (dB=7.3mT)
+    MirrorJointMap { joint_idx: 11, node_addr: 0x24, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // l_knee_upper
+    MirrorJointMap { joint_idx: 20, node_addr: 0x22, motor_ch: 1, slot_override: Some(0), sign:  1.0, zero_offset_rad:  0.000 }, // r_shoulder_pitch (dB=10.8mT; fixed S1->S0!)
+    MirrorJointMap { joint_idx: 21, node_addr: 0x25, motor_ch: 0, slot_override: Some(0), sign: -1.0, zero_offset_rad: -1.307 }, // r_shoulder_roll (dB=16.3mT dAng=+8.5 deg; -74.9 deg ref)
+    MirrorJointMap { joint_idx: 22, node_addr: 0x25, motor_ch: 1, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_shoulder_yaw
+    MirrorJointMap { joint_idx: 23, node_addr: 0x25, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // r_elbow_upper
+    MirrorJointMap { joint_idx: 25, node_addr: 0x28, motor_ch: 1, slot_override: Some(0), sign: -1.0, zero_offset_rad:  0.772 }, // l_shoulder_roll (dB=21.4mT dAng=-25.3 deg; inverted sign verified!)
+    MirrorJointMap { joint_idx: 26, node_addr: 0x28, motor_ch: 0, slot_override: Some(2), sign:  1.0, zero_offset_rad:  0.000 }, // l_shoulder_yaw (side dB=31.0mT dAng=+71.1 deg)
+    MirrorJointMap { joint_idx: 27, node_addr: 0x28, motor_ch: 2, slot_override: None,    sign:  1.0, zero_offset_rad:  0.000 }, // l_elbow_upper
 ];
 
 /// Wraps an angle in radians into `(-PI, PI]`.
@@ -282,8 +284,14 @@ impl PassthroughMirrorTransport {
                 let mut sensors: Vec<ResolvedSensor> = base_map
                     .into_iter()
                     .filter_map(|m| {
-                        let sm = smap_cache.get(&m.node_addr)?;
-                        let slot = sm.get(m.motor_ch as usize).copied().unwrap_or(255);
+                        let slot = match m.slot_override {
+                            Some(s) => s,
+                            None => smap_cache
+                                .get(&m.node_addr)?
+                                .get(m.motor_ch as usize)
+                                .copied()
+                                .unwrap_or(255),
+                        };
                         if slot >= 4 {
                             return None;
                         }
